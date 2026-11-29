@@ -230,15 +230,28 @@ export class SearchController {
   private get sourceRetirementPending(): boolean {
     return this.retirement.sourceRunning || this.sourceDrains.size>0 || this.sourceDrainFailed || this.retirement.obligations.some(item => item.kind === 'source') || this.retirement.overflow;
   }
-  private get explicitRetirementPending(): boolean {
-    return this.sourceRetirementPending || this.retirement.obligations.some(item => item.kind !== 'source' && !item.role && (item.failed || !this.retirement.running));
+  // Only Graph/scoped revocation enqueues role-less evidence with an exact
+  // abort owner. A completed failed attempt retains its pin and all physical
+  // claims, but does not itself invalidate the current immutable Basic read.
+  private independentBasicPin(item: RetirementObligation): boolean {
+    return item.kind === 'evidence' && !item.role && !!item.owner && item.attempted && !!item.failed && !item.running;
   }
+  private retirementPending(forBasic = false): boolean {
+    return this.sourceRetirementPending || this.retirement.obligations.some(item =>
+      item.kind !== 'source' && !item.role && (item.failed || !this.retirement.running)
+      && (!forBasic || !this.independentBasicPin(item)));
+  }
+  private get explicitRetirementPending(): boolean { return this.retirementPending(); }
+  private get basicRetirementPending(): boolean { return this.retirementPending(true); }
   // Shared-wave origin determines explicit recovery, not failure domain.
   private get sharedOptionalRetirementPending(): boolean {
     return this.retirement.obligations.some(item => item.kind === 'evidence' && !!item.role && item.failed);
   }
   private get sharedAuthorityFault(): boolean {
     return this.retirement.sharedHookFault || this.explicitRetirementPending;
+  }
+  private get basicAuthorityFault(): boolean {
+    return this.retirement.sharedHookFault || this.basicRetirementPending;
   }
   /** Runtime application cannot hand over source owners while concrete
    * retirement work remains unresolved. Generic hook recovery is separate. */
@@ -316,7 +329,7 @@ export class SearchController {
   }
   detach(): void { if (this.disposed) return; this.engine = undefined; this.rerankProfiles.revoke(); this.invalidate(); }
   status(): SearchStatus {
-    const failed = !this.disposed && this.sharedAuthorityFault;
+    const failed = !this.disposed && this.basicAuthorityFault;
     const engine = this.engine?.status();
     return statusSnapshot(failed && engine ? {...engine,status:'failed',generationId:null,error:'INTERNAL_FAILURE'} : engine,
       !this.disposed && this.enabled, this.paused, failed ? 'INTERNAL_FAILURE' : this.error,
@@ -487,7 +500,7 @@ export class SearchController {
   }
   private emit(final = false, retireHost?: RetirementTarget, requireRetirement = false): void {
     if (this.disposed && !final) return;
-    if (!this.disposed && this.explicitRetirementPending && !this.retirement.running && !this.retirement.sourceRunning)
+    if (!this.disposed && this.basicRetirementPending && !this.retirement.running && !this.retirement.sourceRunning)
       this.failRetirement();
     if (requireRetirement && (this.revokingSharedAuthority || (this.sharedAuthorityFault && this.notifying)))
       throw new StandaloneError('INTERNAL_FAILURE');
@@ -506,7 +519,7 @@ export class SearchController {
       if (this.lifecyclePending || this.evidencePending !== undefined) this.drainNotifications();
       return;
     }
-    if (!this.disposed && this.explicitRetirementPending) this.failRetirement();
+    if (!this.disposed && this.basicRetirementPending) this.failRetirement();
     // An observer cannot retry a pinned failed host. Its error snapshot may
     // still be delivered by the hook attempt that already failed.
     if (!this.disposed && this.sharedAuthorityFault && this.pendingHostRetirement && this.notifying) {
@@ -554,11 +567,15 @@ export class SearchController {
       &&!this.generationCredential.exclusiveBusy&&!this.scopedRetrieval&&!this.graphOperation?.inFlight
       &&!this.prepared.generation&&!this.prepared.reranking&&!this.activeEvidence.generation&&!this.activeEvidence.reranking;
   }
-  private sharedRetirementTransition(): boolean {
-    return this.disposed || this.sharedAuthorityFault || this.sharedResetDepth > 0 || this.revokingSharedAuthority || this.deliveringLifecycle || !!this.lifecyclePending;
+  private sharedRetirementTransition(fault = this.sharedAuthorityFault): boolean {
+    return this.disposed || fault || this.sharedResetDepth > 0 || this.revokingSharedAuthority || this.deliveringLifecycle || !!this.lifecyclePending;
   }
   sharedAuthorityTransition(): boolean {
     return this.runtimeSettingsChanging || this.retirement.running || this.sharedRetirementTransition();
+  }
+  /** Only the ordinary lexical result route may ignore a detached optional pin. */
+  basicNavigationTransition(): boolean {
+    return this.runtimeSettingsChanging || this.retirement.running || this.sharedRetirementTransition(this.basicAuthorityFault);
   }
   /** Fence admission before observers or persistence can yield. Failed retirement
    * remains latched independently of the settings transaction's lifetime. */
@@ -717,7 +734,7 @@ export class SearchController {
       reserve?.(revision);
       this.revokeScopedRetrieval();
       this.revokeEvidence();
-      if (!this.disposed && !this.retirement.running && (this.retirement.obligations.some(item => !item.role) || this.retirement.overflow))
+      if (!this.disposed && !this.retirement.running && (this.retirement.obligations.some(item => !item.role && !this.independentBasicPin(item)) || this.retirement.overflow))
         this.failRetirement();
       return revision;
     } finally {
@@ -751,7 +768,7 @@ export class SearchController {
     try { request = parseSearch(input); } catch { return failure('INVALID_REQUEST'); }
     if (this.disposed || !this.enabled) return failure('DISABLED');
     if (this.runtimeSettingsChanging) return failure('SUPERSEDED');
-    if (this.explicitRetirementPending) return failure('INTERNAL_FAILURE');
+    if (this.basicRetirementPending) return failure('INTERNAL_FAILURE');
     if (this.sharedAuthorityFault && this.pendingHostRetirement && this.notifying) return failure('INTERNAL_FAILURE');
     if (!this.engine) return failure(this.error ?? 'INDEX_UNAVAILABLE');
     if (this.sharedResetDepth && this.sharedAuthorityFault) return failure('INTERNAL_FAILURE');
@@ -1651,7 +1668,7 @@ export class SearchController {
       attempted:false,run:()=>operation.abort.abort()});
   }
   private async pump(): Promise<void> {
-    if (this.notifying || this.runtimeSettingsChanging || this.sharedResetDepth || this.retirement.running || this.revokingSharedAuthority || this.lifecyclePending || this.sharedAuthorityFault || this.active || !this.pending) return;
+    if (this.notifying || this.runtimeSettingsChanging || this.sharedResetDepth || this.retirement.running || this.revokingSharedAuthority || this.lifecyclePending || this.basicAuthorityFault || this.active || !this.pending) return;
     const job = this.pending; this.pending = undefined;
     if (this.disposed || job.revision !== this.revision || !this.engine) {
       job.resolve(failure('SUPERSEDED')); return;
@@ -2207,7 +2224,7 @@ export class SearchController {
   }
   async open(index: number, expected?: EvidenceHit): Promise<ApiResult<null>> {
     const hit = this.state.response?.hits[index];
-    if (this.sharedAuthorityTransition() || !this.enabled || !hit || !Number.isInteger(index)
+    if (this.basicNavigationTransition() || !this.enabled || !hit || !Number.isInteger(index)
       || expected && JSON.stringify(expected) !== JSON.stringify(hit)) return failure('NAVIGATION_REJECTED');
     const revision = this.revision;
     try {

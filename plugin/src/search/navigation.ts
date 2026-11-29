@@ -37,17 +37,26 @@ export class SourceNavigator<File> {
   private revision = 0;
   private disposed = false;
   constructor(private readonly provider: Pick<SourceProvider, 'read'>, private readonly port: NavigationPort<File>,
-    private readonly sharedFence: () => boolean = () => false) {}
+    private readonly sharedFence: () => boolean = () => false,
+    private readonly basicFence: () => boolean = sharedFence) {}
   invalidate(): void { this.revision++; }
   dispose(): void { this.disposed = true; this.invalidate(); }
-  async open(hit: EvidenceHit, authority?: NavigationAuthority): Promise<void> {
-    if (this.disposed || this.sharedFence()) throw new StandaloneError('NAVIGATION_REJECTED');
+  open(hit: EvidenceHit, authority?: NavigationAuthority): Promise<void> {
+    return this.openVerified(hit, this.sharedFence, authority);
+  }
+  // The lexical result route uses the same exact-original and editor checks;
+  // Graph, retained history and other callers retain the strict shared fence.
+  openBasic(hit: EvidenceHit): Promise<void> {
+    return this.openVerified(hit, this.basicFence);
+  }
+  private async openVerified(hit: EvidenceHit, fence: () => boolean, authority?: NavigationAuthority): Promise<void> {
+    if (this.disposed || fence()) throw new StandaloneError('NAVIGATION_REJECTED');
     authority?.current();
     // Snapshot caller-owned evidence before crossing an asynchronous boundary.
     const value = structuredClone(hit);
     const revision = ++this.revision;
     const file = validPath(value.sourceId) ? this.port.exact(value.sourceId) : null;
-    const current = (): boolean => !this.disposed && !this.sharedFence() && revision === this.revision;
+    const current = (): boolean => !this.disposed && !fence() && revision === this.revision;
     const guard = (): void => {
       if (!file || !current() || this.port.exact(value.sourceId) !== file || !current())
         throw new StandaloneError('NAVIGATION_REJECTED');

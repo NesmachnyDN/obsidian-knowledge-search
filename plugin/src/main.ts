@@ -186,7 +186,8 @@ export default class SyntheticEvidencePlugin extends Plugin {
   }
   readonly searchController: SearchController = new SearchController(async (hit,authority) => {
     if (this.unloaded || this.denseSettingsChanging || !this.navigator) throw new StandaloneError('NAVIGATION_REJECTED');
-    await this.navigator.open(hit,authority);
+    if (authority) await this.navigator.open(hit,authority);
+    else await this.navigator.openBasic(hit);
   }, () => this.advancedHealth.snapshot(), () => this.advancedIngestion.snapshot(), {
     config: () => this.settings.ai.reranking,
     scopeId: () => this.sourceReader?.rootId,
@@ -839,7 +840,8 @@ export default class SyntheticEvidencePlugin extends Plugin {
       try { engine = new StandaloneEngine(provider, store, parser); }
       catch (error) { await parser.close(); throw error; }
       this.standalone = engine;
-      this.navigator = obsidianNavigator(this.app, provider, () => this.searchController.sharedAuthorityTransition());
+      this.navigator = obsidianNavigator(this.app, provider, () => this.searchController.sharedAuthorityTransition(),
+        () => this.searchController.basicNavigationTransition());
       this.sourceReader = provider;
       try { this.startLifecycleOwner(provider, root, revision); }
       catch { this.retireLifecycleOwner(); /* optional authority remains unavailable */ }
