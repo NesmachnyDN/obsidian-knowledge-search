@@ -2657,3 +2657,75 @@ for(const afterSignal of [false,true])test('GS4 host current Basic open with fai
     assert.ok(!internal.retirement.obligations.includes(pin));
   }finally{fault=false;gate.release();restoreRead?.();await f.cleanup();}
 });
+
+// HS2 prerequisite: logical revocation alone is not the physical host handoff.
+// Keep the existing source-owner barrier until the exact old navigator settles.
+for(const transition of ['disable-reenable','reload'] as const)
+for(const boundary of ['first-read','editor-open'] as const)
+test('HS2 navigation drain: '+transition+' / '+boundary,async()=>{
+  const f=await fixture(),p=f.plugin,c=p.searchController;
+  const raw='# Synthetic\nREQ-LIFE-1: local only.\n';
+  const file=Object.assign(new Empty(),{path:'fixture.md'});
+  const entered=deferredDrain(),gate=deferredDrain(),closed=deferredDrain();
+  let opens=0,selects=0,settled=false,held=false;
+  const editor={getValue:()=>raw,getSelection:()=>'',setSelection:()=>{selects++;},scrollIntoView:()=>{},focus:()=>{}};
+  const view=Object.assign(new Empty(),{file,editor});
+  Object.assign(p.app.vault,{getMarkdownFiles:()=>[file],getAbstractFileByPath:(path:string)=>path===file.path?file:null});
+  const hold=async()=>{if(!held){held=true;entered.release();await gate.promise;settled=true;}};
+  Object.assign(p.app.workspace,{getLeaf:()=>({view,openFile:async()=>{opens++;if(boundary==='editor-open')await hold();}})});
+  let opening:ReturnType<typeof c.open>|undefined,replacement:InstanceType<typeof PluginClass>|undefined;
+  let transitionWork:Promise<unknown>|undefined;
+  try{
+    await p.onload();f.layout();await f.internal.initializing;await p.standalone!.whenIdle();
+    const old=p.standalone!,close=old.close.bind(old);
+    old.close=async()=>{try{await close();}finally{closed.release();}};
+    const {sourceReader:reader}=p as unknown as {sourceReader:BoundedVaultReader};
+    const basic=await c.search(uiRequest('REQ-LIFE-1',1));assert.ok(basic.ok);assert.ok(basic.value.hits.length);
+    if(boundary==='first-read'){
+      const read=reader.read.bind(reader);
+      reader.read=async path=>{const bytes=await read(path);await hold();return bytes;};
+    }
+    opening=c.open(0);
+    await navigationWatchdog(entered.promise);
+    // Superseding ordinary navigation must not turn it into a Basic dependency.
+    const current=await navigationWatchdog(c.search(uiRequest('REQ-LIFE-1',1)));
+    assert.ok(current.ok);assert.ok(current.value.hits.length);assert.equal(settled,false);
+    const barriers=(globalThis as unknown as Record<symbol,Map<string,Promise<void>>>)[Symbol.for('oks.standalone.close-barriers')]!;
+    if(transition==='disable-reenable'){
+      const disabling=p.updateSettings({...p.settings,enabled:false});
+      const enabling=p.updateSettings({...p.settings,enabled:true});
+      transitionWork=Promise.all([disabling,enabling]);
+    }else{
+      p.onunload();
+      replacement=new PluginClass(p.app,{id:p.manifest.id} as never);
+      Object.assign(replacement,{app:p.app,manifest:p.manifest});
+      await replacement.onload();f.layout();
+      transitionWork=(replacement as unknown as {initializing?:Promise<void>}).initializing;
+      assert.ok(transitionWork);
+    }
+    await navigationWatchdog(closed.promise);
+    const barrier=barriers.get(reader.rootId);
+    assert.ok(barrier,'old source handoff barrier must survive writer close');
+    let drained=false;void barrier.then(()=>{drained=true;});
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    assert.equal(drained,false);assert.equal(settled,false);
+    assert.equal(SyntheticWorker.instances.length,1);
+    assert.equal(p.standalone,undefined);
+    assert.equal(replacement?.standalone,undefined);
+    const before=opens;
+    gate.release();
+    assert.equal((await navigationWatchdog(opening)).ok,false);
+    await navigationWatchdog(transitionWork);
+    await navigationWatchdog(barrier);
+    const next=transition==='reload'?replacement!:p;
+    assert.ok(next.standalone);assert.notEqual(next.standalone,old);
+    await next.standalone!.whenIdle();
+    assert.equal(settled,true);assert.equal(selects,0);assert.equal(opens,before);
+    assert.equal(SyntheticWorker.instances.length,2);
+    const result=await next.searchController.search(uiRequest('REQ-LIFE-1',1));
+    assert.ok(result.ok);assert.ok(result.value.hits.length);
+  }finally{
+    gate.release();await opening?.catch(()=>{});await transitionWork?.catch(()=>{});
+    replacement?.onunload();await f.cleanup();
+  }
+});

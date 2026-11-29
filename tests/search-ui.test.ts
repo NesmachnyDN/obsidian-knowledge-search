@@ -247,3 +247,37 @@ test('B-R2-LIFE-06: old navigation failure cannot erase newer search result',asy
   await c.search(uiRequest('new',1));reject();assert.equal((await opening).ok,false);
   assert.equal(c.snapshot().phase,'results');c.dispose();
 });
+
+test('HS2 navigation drain retains both superseded physical opens until exact settlement',async()=>{
+  const gates=[deferred<void>(),deferred<void>()],entered=[deferred<void>(),deferred<void>()];
+  const file={};let opens=0,reads=0,selects=0,drained=false;
+  const nav=new SourceNavigator({read:async()=>{reads++;return Buffer.from(RAW);}},{exact:()=>file,
+    open:async()=>{const index=opens++;entered[index]!.resolve();await gates[index]!.promise;
+      return {text:()=>RAW,select:()=>{selects++;}};}});
+  await assert.rejects(nav.drainDisposed(),/LIFECYCLE_INVALID/);
+  const a=assert.rejects(nav.openBasic(hit()),/NAVIGATION_REJECTED/);
+  await entered[0]!.promise;
+  const b=assert.rejects(nav.open(hit()),/NAVIGATION_REJECTED/);
+  await entered[1]!.promise;
+  nav.dispose();nav.dispose();
+  const drain=nav.drainDisposed();
+  assert.equal(nav.drainDisposed(),drain);
+  void drain.then(()=>{drained=true;});
+  const before=reads;
+  await assert.rejects(nav.openBasic(hit()),/NAVIGATION_REJECTED/);
+  assert.equal(reads,before);
+  gates[1]!.resolve();await b;
+  assert.equal(drained,false);
+  gates[0]!.resolve();await a;await drain;
+  assert.equal(drained,true);assert.equal(opens,2);assert.equal(reads,before);assert.equal(selects,0);
+});
+
+test('HS2 navigation drain is reserved before a reentrant fence disposes the owner',async()=>{
+  const file={};let reads=0,drained:Promise<void>|undefined;
+  const nav=new SourceNavigator({read:async()=>{reads++;return Buffer.from(RAW);}},{exact:()=>file,
+    open:async()=>{throw Error('unexpected open');}},()=>{
+      nav.dispose();drained=nav.drainDisposed();return true;
+    });
+  await assert.rejects(nav.openBasic(hit()),/NAVIGATION_REJECTED/);
+  assert.ok(drained);await drained;assert.equal(reads,0);
+});

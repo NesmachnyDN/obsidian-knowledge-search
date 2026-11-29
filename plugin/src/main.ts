@@ -900,23 +900,30 @@ export default class SyntheticEvidencePlugin extends Plugin {
   private async stopStandalone(): Promise<void> {
     const navigator=this.navigator, engine=this.standalone, rootId=this.rootId;
     this.navigator=undefined;this.sourceReader=undefined;this.standalone=undefined;
-    const lifecycle=this.reserveLifecycleClose();
-    // Reserve Basic's writer barrier before any callback; retain rejected
-    // close, never substitute a new owner for an ambiguous old writer.
-    let complete!:(value:PromiseLike<void>)=>void,fail!:(error:unknown)=>void;
-    const closing=engine?new Promise<void>((resolve,reject)=>{complete=resolve;fail=reject;}):Promise.resolve();
-    if(engine&&rootId){
+    // Reserve the existing source-owner barrier before callbacks. A submitted
+    // navigation belongs to that same handoff even after logical disposal.
+    const hasSourceOwner=!!engine||!!navigator;
+    let complete!:(value:PromiseLike<void>)=>void;
+    const closing=hasSourceOwner?new Promise<void>(resolve=>{complete=resolve;}):Promise.resolve();
+    if(hasSourceOwner&&rootId){
       barriers.set(rootId,closing);
       void closing.then(()=>{if(barriers.get(rootId)===closing)barriers.delete(rootId);},()=>{});
     }
+    const lifecycle=this.reserveLifecycleClose();
     const dense=this.reserveDenseClose();
     const drain=dense.drain.catch(()=>{/* AI storage barrier remains closed */});
     let failure=false;
     try {this.searchController.detach();} catch {failure=true;}
     try {navigator?.dispose();} catch {failure=true;}
     dense.start();
-    if(engine){
-      try {complete(engine.close());}catch(error){fail(error);}
+    if(hasSourceOwner){
+      const settle=async (action:()=>void|Promise<void>):Promise<void>=>{await action();};
+      complete(Promise.allSettled([
+        settle(()=>engine?.close()),
+        settle(()=>navigator?.drainDisposed()),
+      ]).then(results=>{
+        if(results.some(result=>result.status==='rejected'))throw new StandaloneError('INTERNAL_FAILURE');
+      }));
     }
     lifecycle.start();
     // The optional lifecycle drain is tracked separately: its failure or
