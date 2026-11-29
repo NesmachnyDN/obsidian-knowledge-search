@@ -132,7 +132,7 @@ test('06H.2-A2b1: settings/source drift and elapsed deadlines fail closed',async
   }finally{c.dispose();}
 });
 
-test('06H.2-A2b1: failed physical abort latches existing retirement fault until explicit rebuild',async t=>{
+test('06H.2-A2b1: failed physical abort preserves scoped retirement fault until explicit rebuild; Basic stays independent',async t=>{
   const c=new SearchController(async()=>{}),capture=deferred<ChatScopeLease>();
   let signal:AbortSignal|undefined;
   try{
@@ -141,7 +141,9 @@ test('06H.2-A2b1: failed physical abort latches existing retirement fault until 
     const abort=t.mock.method(AbortController.prototype,'abort',()=>{throw new Error('synthetic fault');});
     turn.cancel();
     assert.deepEqual(await turn.result,error('CANCELLED'));assert.equal(signal?.aborted,false);
-    assert.equal((await c.search(uiRequest('synthetic',1))).ok,false);
+    assert.equal((await c.search(uiRequest('synthetic',1))).ok,true);
+    assert.equal(c.sharedAuthorityTransition(),true);
+    assert.throws(()=>c.assertSourceRetirementSettled(),/INTERNAL_FAILURE/);
     assert.equal((await c.startScopedChatRetrieval(selector,request).result).ok,false);
     abort.mock.restore();
     assert.equal(c.control('rebuild').ok,true);

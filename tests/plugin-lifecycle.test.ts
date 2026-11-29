@@ -2572,3 +2572,88 @@ test('B-03 native ChatView observes identity without opening lifecycle admission
     }
   }finally{off();await view?.onClose();await f.cleanup();}
 });
+
+// GS4: real main -> Obsidian navigator adapter; only Basic uses the narrow
+// fence. The default navigator entry remains strict for every other caller.
+for(const afterSignal of [false,true])test('GS4 host current Basic open with failed scoped pin: '+afterSignal,async()=>{
+  const f=await fixture(),p=f.plugin,c=p.searchController;
+  const raw='# Synthetic\nREQ-LIFE-1: local only.\n';
+  const file=Object.assign(new Empty(),{path:'fixture.md'});
+  let selects=0,selection='',fault=true,attempts=0;
+  const editor={
+    getValue:()=>raw,
+    getRange:(from:{line:number;ch:number},to:{line:number;ch:number})=>
+      raw.split('\n')[from.line]!.slice(from.ch,to.ch),
+    setSelection(from:{line:number;ch:number},to:{line:number;ch:number}){
+      selects++;selection=this.getRange(from,to);
+    },
+    getSelection:()=>selection,scrollIntoView:()=>{},focus:()=>{},
+  };
+  const view=Object.assign(new Empty(),{file,editor});
+  Object.assign(p.app.vault,{getMarkdownFiles:()=>[file],getAbstractFileByPath:(path:string)=>path===file.path?file:null});
+  Object.assign(p.app.workspace,{getLeaf:()=>({view,openFile:async()=>{}})});
+  const entered=deferredDrain(),gate=deferredDrain();
+  let restoreRead:undefined|(()=>void);
+  try{
+    await p.onload();f.layout();await f.internal.initializing;await p.standalone!.whenIdle();
+    const host=p as unknown as {sourceReader:BoundedVaultReader;navigator:SourceNavigator<unknown>};
+    const reader=host.sourceReader,read=reader.read.bind(reader);
+    let held=false;
+    reader.read=async path=>{
+      const bytes=await read(path);
+      if(!held){held=true;entered.release();await gate.promise;}
+      return bytes;
+    };
+    restoreRead=()=>{reader.read=read;};
+    const scope={mode:'vault-wide'};
+    const request={requestId:'gs4-host',query:'REQ-LIFE-1',limit:5,matchMode:'literal'};
+    const turn=c.startScopedChatRetrieval(scope,request);
+    await navigationWatchdog(entered.promise);
+    const internal=c as unknown as {scopedRetrieval?:{abort:AbortController};
+      retirement:{obligations:{owner?:AbortController;failed?:boolean}[]}};
+    const owner=internal.scopedRetrieval!.abort,abort=owner.abort.bind(owner);
+    owner.abort=()=>{
+      attempts++;
+      if(fault&&!afterSignal)throw Error('synthetic before signal');
+      abort();
+      if(fault)throw Error('synthetic after signal');
+    };
+    turn.cancel();assert.equal((await turn.result).ok,false);
+    const pin=internal.retirement.obligations.find(item=>item.owner===owner);
+    assert.ok(pin?.failed);
+    const basic=await c.search(uiRequest('REQ-LIFE-1',1));assert.ok(basic.ok);
+    const hit=basic.value.hits[0]!;
+    assert.equal(c.sharedAuthorityTransition(),true);
+    assert.equal(c.basicNavigationTransition(),false);
+    await assert.rejects(host.navigator.open(hit),/NAVIGATION_REJECTED/);
+    assert.equal(selects,0);
+    assert.equal((await c.open(0,hit)).ok,true);
+    assert.equal(selects,1);
+    assert.equal(attempts,1);
+    // A real shared hook fault still denies Basic in the presence of the
+    // independent failed pin; recovering that hook does not retry the pin.
+    const invalidate=host.navigator.invalidate.bind(host.navigator);
+    let hookFault=true;
+    host.navigator.invalidate=()=>{if(hookFault)throw Error('synthetic hook fault');invalidate();};
+    try{
+      assert.equal((await c.search(uiRequest('REQ-LIFE-1',1))).ok,false);
+      assert.equal((await c.open(0,hit)).ok,false);
+      assert.equal(selects,1);
+      hookFault=false;
+      assert.equal((await c.search(uiRequest('REQ-LIFE-1',1))).ok,true);
+      assert.equal((await c.open(0)).ok,true);
+      assert.equal(selects,2);
+      assert.equal(attempts,1);
+      assert.ok(internal.retirement.obligations.includes(pin));
+    }finally{hookFault=false;host.navigator.invalidate=invalidate;}
+    gate.release();await p.standalone!.whenIdle();
+    for(let i=0;i<100&&internal.scopedRetrieval;i++)await new Promise(r=>setTimeout(r,5));
+    assert.equal(internal.scopedRetrieval,undefined);
+    assert.ok(internal.retirement.obligations.includes(pin));
+    // The failed pin is not authority to navigate a changed original.
+    await writeFile(join(f.vault,'fixture.md'),raw.replace('local only','changed'));
+    assert.equal((await c.open(0)).ok,false);assert.equal(selects,2);
+    fault=false;assert.equal(c.control('rebuild').ok,true);assert.equal(attempts,2);
+    assert.ok(!internal.retirement.obligations.includes(pin));
+  }finally{fault=false;gate.release();restoreRead?.();await f.cleanup();}
+});

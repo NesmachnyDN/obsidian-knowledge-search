@@ -408,13 +408,14 @@ test('completion protocol settles '+route+' / '+action,async()=>{
   }finally{armed=false;off();f.read.resolve();c.dispose();await Promise.all(replies);}
 });
 
-/** A source failure may not silently hide a standalone retirement fault. */
+/** Publish the failed optional retirement without falsely reporting a Basic failure. */
 for(const route of ['graph','scoped'] as const)
 test('completion protocol publishes standalone '+route+' retirement failure and recovery',async t=>{
   let armed=false,aborts=0,fail=true;const events:string[]=[];
   const f=fixture(()=>{},()=>{if(armed)events.push('hook');}),c=f.c;
   const off=c.subscribe(()=>{if(armed)events.push('observer');});
-  t.mock.method(console,'warn',()=>{});
+  const diagnostics:string[]=[];
+  t.mock.method(console,'warn',(message:unknown)=>{diagnostics.push(String(message));});
   type Slot={abort:AbortController};
   const internal=c as unknown as {graphOperation?:Slot;scopedRetrieval?:Slot};
   try{
@@ -427,8 +428,14 @@ test('completion protocol publishes standalone '+route+' retirement failure and 
     assert.equal((await (graphTurn??scopedTurn!.result)).ok,false);
     assert.deepEqual(events,['abort','hook','observer']);
     assert.equal(c.captureSourceAuthority(),null);
-    assert.equal(c.snapshot().message,'INTERNAL_FAILURE');
-    assert.equal((await c.search(uiRequest('denied',1))).ok,false);
+    assert.equal(diagnostics.filter(code=>code==='SEARCH_RETIREMENT_OBLIGATION_FAILED').length,1);
+    assert.equal(c.sharedAuthorityTransition(),true);
+    assert.equal(c.basicNavigationTransition(),false);
+    assert.equal(c.status().status,'ready');
+    assert.equal((await c.search(uiRequest('current',1))).ok,true);
+    assert.equal(aborts,1);
+    assert.equal((await c.graphSearch(request)).ok,false);
+    assert.equal((await c.startScopedChatRetrieval(scope,{requestId:'synthetic',query:'synthetic',limit:1}).result).ok,false);
     f.read.resolve();await tick();fail=false;
     assert.equal(c.control('rebuild').ok,true);assert.equal(aborts,2);
     assert.ok(c.captureSourceAuthority());assert.equal(owner.signal.aborted,true);
@@ -526,9 +533,8 @@ test('review: role callback -> ordinary hook -> terminal dispose -> completion, 
  }finally{armed=false;off();f.read.resolve();c.dispose();}
 });
 
-// A role-less cancellation pin can still cover an unproved graph/scoped
-// lease or navigation dependency. Keep the existing conservative admission
-// barrier only on failed retirement, not on ordinary independent drain.
+// GS-01 supersedes only the P0.2 conservative Basic denial. Keep exact
+// pin recovery, strict competing admission and independent physical drain.
 for(const route of ['graph','scoped'] as const)
 for(const fail of [false,true])
 test('P0.2 paired graph/scoped cancellation barrier '+route+'/'+fail,async t=>{
@@ -546,16 +552,19 @@ test('P0.2 paired graph/scoped cancellation barrier '+route+'/'+fail,async t=>{
     const basic=await c.search(uiRequest('current',1));
     assert.equal((await (g??s!.result)).ok,false);
     assert.equal(c.graphSnapshot(),null);
-    assert.equal(basic.ok,!fail);
-    assert.equal(f.dispatches(),fail?0:1);
+    assert.equal(basic.ok,true);
+    assert.equal(f.dispatches(),1);
     assert.equal(attempts,1);
     const pin=i.retirement.obligations.find(p=>p.owner===owner);
     if(fail){
       assert.ok(pin?.failed);
       assert.equal(c.captureSourceAuthority(),null);
-      assert.equal((await c.search(uiRequest('denied',1))).ok,false);
+      assert.equal((await c.search(uiRequest('current',1))).ok,true);
       assert.equal(attempts,1);
-      assert.equal(f.dispatches(),0);
+      assert.equal(f.dispatches(),2);
+      assert.ok(i.retirement.obligations.includes(pin));
+      assert.equal((await c.graphSearch(request)).ok,false);
+      assert.equal((await c.startScopedChatRetrieval(scope,{requestId:'synthetic',query:'synthetic',limit:1}).result).ok,false);
       fault=false;assert.equal(c.control('rebuild').ok,true);assert.equal(attempts,2);
       assert.ok(!i.retirement.obligations.includes(pin));
       assert.ok(c.captureSourceAuthority());
@@ -567,7 +576,7 @@ test('P0.2 paired graph/scoped cancellation barrier '+route+'/'+fail,async t=>{
     if(route==='scoped')assert.equal(i.scopedRetrieval?.abort,owner);
     f.read.resolve();await tick();
     if(route==='scoped')assert.equal(i.scopedRetrieval,undefined);
-    assert.equal(f.dispatches(),1);
+    assert.equal(f.dispatches(),fail?3:1);
   }finally{fault=false;f.read.resolve();c.dispose();}
 });
 

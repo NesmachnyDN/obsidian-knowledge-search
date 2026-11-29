@@ -8,12 +8,14 @@ import { WorkerMarkdownParser, type WorkerPort } from '../plugin/src/standalone/
 import { syntheticNodeWorkerPort } from './helpers/browser-worker-port';
 import {
   BOUNDS, PROTOCOL, StandaloneError, hash, makeGeneration,
-  type SearchRequest, type Predicate,
+  type SearchRequest, type SearchResponse, type Predicate,
 } from '../plugin/src/standalone/contracts';
 import { parseMarkdown, terms } from '../plugin/src/standalone/markdown';
 import { BoundedVaultReader, privateIndexPath } from '../plugin/src/standalone/source';
 import { GenerationStore } from '../plugin/src/standalone/storage';
 import { StandaloneEngine } from '../plugin/src/standalone/engine';
+import { SearchController, uiRequest } from '../plugin/src/search/controller';
+import { SourceNavigator, verifySpan } from '../plugin/src/search/navigation';
 
 function newEngine(reader: BoundedVaultReader, store: GenerationStore, yieldJob?: () => Promise<void>,
   now?: () => number): StandaloneEngine {
@@ -2251,3 +2253,227 @@ test('06B.2b lexical response mutation cannot alter authenticated graph scope or
     assert.deepEqual((await scope.read()).nodes.map(n=>n.sourceId),['a.md']);
   } finally {await cleanup();}
 });
+
+// GS-01: actual reader/store/worker/controller paired failure-domain regression.
+{
+const a='---\nid: A\nversion: 1\ndepends: B\n---\nSynthetic alpha literal.\n';
+const b='---\nid: B\nversion: 2\n---\nSynthetic beta literal.\n';
+const mapping={schemaVersion:'oks-06b-mapping-v1',businessIdKey:'id',rules:[{relationId:'depends-on',propertyKey:'depends',direction:'author-to-target',targetEncoding:'business-id'}]};
+const scoped={requestId:'gs01',query:'Synthetic',limit:10,matchMode:'literal'};
+const all={mode:'vault-wide'};
+const selected={mode:'selected',kind:'files',sourceIds:['a.md']};
+const graph=(scope=all)=>({...scoped,scope,expansion:{depth:0,direction:'outgoing',fanOut:4,maxExpanded:4}});
+const literal=uiRequest('alpha literal',10);
+const typed=uiRequest('Synthetic',10,[{key:'version',valueType:'number',value:1,operator:'eq'}]);
+const wrong=uiRequest('Synthetic',10,[{key:'version',valueType:'string',value:'1',operator:'eq'}]);
+function deferred(){let release!:()=>void;const promise=new Promise<void>(r=>release=r);return {promise,release};}
+async function until(f:()=>boolean){for(let i=0;i<200;i++){if(f())return;await new Promise(r=>setTimeout(r,5));}assert.fail('settlement did not arrive');}
+async function gsFixture(hook?:()=>void,navigate?:ConstructorParameters<typeof SearchController>[0],withGeneration=false){
+ const base=await setup({'a.md':a,'b.md':b});
+ const {root,reader,store,engine}=base;
+ engine.configureGraph(mapping);
+ const cfg={state:"configured",transport:"local",origin:"http://127.0.0.1:1",identity:{model:"synthetic",revision:"v1"},limits:{timeoutMs:1000,maxInputBytes:4096,maxCandidates:3,maxOutputTokens:32,maxConcurrent:1}} as const;
+ const port=withGeneration?{config:()=>cfg,scopeId:()=>reader.rootId,verify:async()=>{}}:undefined;
+ let c!:SearchController;
+ const files=new Map([['a.md',{text:a}],['b.md',{text:b}]]);
+ let selections=0;
+ const nav=new SourceNavigator(reader,{exact:path=>files.get(path)??null,
+   open:async file=>({text:()=>file.text,select:()=>{selections++;}})},
+   ()=>c.sharedAuthorityTransition(),()=>c.basicNavigationTransition());
+ c=new SearchController(navigate??((hit,authority)=>authority?nav.open(hit,authority):nav.openBasic(hit)),
+   undefined,undefined,undefined,port,()=>{nav.invalidate();hook?.();});
+ c.attach(engine);
+ const real=reader.read.bind(reader);
+ const hold=(lateReject=false)=>{const entered=deferred(),gate=deferred();let claimed=false;reader.read=async p=>{if(claimed)return real(p);claimed=true;const bytes=await real(p);entered.release();await gate.promise;if(lateReject)throw new Error('synthetic late reject');return bytes;};return {entered:entered.promise,release:gate.release};};
+ return {root,reader,store,engine,c,real,hold,selections:()=>selections,cleanup:async()=>{reader.read=real;c.dispose();await base.cleanup();}};
+}
+function hits(v:SearchResponse,propertyOnly=false){
+ assert.equal(v.status,'ok');assert.deepEqual(v.hits.map(h=>h.sourceId),['a.md']);
+ const hit=v.hits[0]!;
+ if(!propertyOnly)assert.ok(hit.originalExcerpt.includes('alpha literal'));
+ assert.equal(hit.sourceSha256,hash(Buffer.from(a)));
+ verifySpan(hit,Buffer.from(a));
+}
+async function direct(e:StandaloneEngine){hits(await e.search(literal));hits(await e.search(typed));assert.equal((await e.search(wrong)).hits.length,0);}
+async function basic(c:SearchController){
+ for(const req of [literal,typed,uiRequest('',10,[{key:'version',valueType:'number',value:1,operator:'eq'}])]){
+  const r=await c.search(req);assert.ok(r.ok,JSON.stringify(r));hits(r.value,req.query==='');
+  assert.equal(c.snapshot().phase,'results');assert.deepEqual(c.snapshot().response,r.value);
+  assert.notEqual(c.status().status,'failed');
+ }
+ const r=await c.search(wrong);assert.ok(r.ok);assert.equal(r.value.hits.length,0);
+}
+for(const route of ['graph','scoped','retained'] as const)for(const mode of ['normal','before','after'] as const)for(const transition of ['cancel','basic'] as const)for(const scope of [all,selected]){
+ test('GS1/2/5 '+route+' '+scope.mode+' '+mode+' '+transition,{timeout:15000},async()=>{
+ const f=await gsFixture();let gate:any;const c:any=f.c;const e:any=f.engine;let pending:any,cancel:()=>void;
+ try{
+  if(route==='retained'){const session=c.openRetainedChatSession();const turn=c.startRetainedChatTurn(session,scope,scoped);assert.equal((await turn.result).ok,true);gate=f.hold(mode==='after');pending=c.readRetainedChatTurn(session,turn.owner);cancel=()=>c.cancelRetainedChatTurn(session,turn.owner);}
+  else {gate=f.hold(mode==='after');if(route==='graph'){const p={};pending=c.graphSearch(graph(scope),p);cancel=()=>c.retireGraphPresentation(p);}else{const t=c.startScopedChatRetrieval(scope,scoped);pending=t.result;cancel=t.cancel;}}
+  await gate.entered;const op=route==='graph'?c.graphOperation:c.scopedRetrieval;assert.ok(op?.inFlight);
+  const owner=op.abort;const abort=owner.abort.bind(owner);let attempts=0;let fail=mode!=='normal';
+  owner.abort=()=>{attempts++;if(fail&&mode==='before')throw Error('before signal');abort();if(fail&&mode==='after')throw Error('after signal');};
+  if(transition==='cancel')cancel!();else {const r=await c.search(literal);assert.ok(r.ok,JSON.stringify(r));hits(r.value);}
+  assert.equal((await pending).ok,false);assert.equal(attempts,1);assert.equal(owner.signal.aborted,mode!=='before');
+  assert.equal(c.graphSnapshot(),null);
+  if(route==='graph'){assert.ok(e.localRead);await assert.rejects(e.retrieveLocalGraph(graph(),new AbortController().signal),/GRAPH_BUSY/);await assert.rejects(e.previewPolicyMetadata('a.md',()=>true),/PARSER_BUSY/); }
+  else {assert.equal(c.scopedRetrieval,op);const blocked=await c.startScopedChatRetrieval(scope,scoped).result;assert.equal(blocked.ok,false);if(mode==='normal')assert.equal(blocked.error,'BUSY');}
+  await direct(e);
+  await basic(c);
+  const pin=c.retirement.obligations.find((p:any)=>p.owner===owner);
+  if(mode!=='normal'){
+   assert.ok(pin?.failed);
+   assert.equal(c.sharedAuthorityTransition(),true);
+   assert.equal(c.basicNavigationTransition(),false);
+   assert.throws(()=>c.assertSourceRetirementSettled(),/INTERNAL_FAILURE/);
+   assert.equal((await c.graphSearch(graph(scope),{})).ok,false);
+   assert.equal((await c.startScopedChatRetrieval(scope,scoped).result).ok,false);
+  }
+  const current=await c.search(literal);assert.ok(current.ok);hits(current.value);
+  assert.equal((await c.open(0,current.value.hits[0])).ok,true);
+  assert.equal(f.selections(),1);
+  assert.equal(attempts,1);
+  gate.release();await e.whenIdle();await until(()=>route==='graph'?!e.localRead:!c.scopedRetrieval);assert.equal(c.graphSnapshot(),null);
+  if(mode!=='normal'){assert.ok(c.retirement.obligations.includes(pin));
+   const current=await c.search(literal);assert.ok(current.ok);hits(current.value);
+   assert.equal((await c.open(0,current.value.hits[0])).ok,true);
+   assert.equal(f.selections(),2);assert.equal((await c.graphSearch(graph(scope),{})).ok,false);
+   assert.equal((await c.startScopedChatRetrieval(scope,scoped).result).ok,false);
+   assert.equal(attempts,1);fail=false;const recovered=c.control('rebuild');assert.equal(recovered.ok,true,JSON.stringify(recovered));assert.equal(attempts,2);assert.ok(!c.retirement.obligations.some((p:any)=>p.owner===owner));await e.whenIdle();}
+  await basic(c);
+  if(route==='graph')assert.equal((await c.graphSearch(graph(scope),{})).ok,true);else assert.equal((await c.startScopedChatRetrieval(scope,scoped).result).ok,true);
+ }finally{gate?.release();await f.cleanup();}
+ });
+}
+test('GS2 close awaits exact graph physical settlement',{timeout:15000},async()=>{
+ const f=await gsFixture();const g=f.hold();try{const abort=new AbortController();const p=f.engine.retrieveLocalGraph(graph(),abort.signal);const rejected=assert.rejects(p);await g.entered;abort.abort();await rejected;let closed=false;const closing=f.engine.close().then(()=>{closed=true;});await new Promise(r=>setTimeout(r,30));assert.equal(closed,false);g.release();await closing;assert.equal(closed,true);}finally{g.release();await f.cleanup();}
+});
+test('GS3 missed source event suppresses changed original, sibling remains and reconciliation recovers',{timeout:15000},async()=>{
+ const f=await gsFixture();const g=f.hold();try{const p=f.c.graphSearch(graph(),{});await g.entered;await writeFile(join(f.root,'a.md'),a.replace('alpha literal','changed literal'));const r=await f.engine.search(uiRequest('Synthetic',10));assert.ok(!r.hits.some(h=>h.sourceId==='a.md'));assert.ok(r.hits.some(h=>h.sourceId==='b.md'));g.release();assert.equal((await p).ok,false);await f.engine.whenIdle();const recovered=await f.engine.search(uiRequest('changed literal',10));assert.equal(recovered.hits[0]?.sourceId,'a.md');assert.equal((await f.engine.search(literal)).hits.length,0);}finally{g.release();await f.cleanup();}
+});
+for(const boundary of ['read','open'])test('GS4 navigation '+boundary+' superseded by Basic; current navigation succeeds',{timeout:15000},async()=>{
+ let nav:any;const f=await gsFixture(()=>nav?.invalidate(),(h:any,authority:any)=>nav.open(h,authority));let g:any;const opened=deferred(),release=deferred();let held=boundary==='open',selects=0;const file={};
+ try{nav=new SourceNavigator(f.reader,{exact:()=>file,open:async()=>{if(held){held=false;opened.release();await release.promise;}return {text:()=>a,select:()=>{selects++;}};}});
+ const r=await f.c.search(literal);assert.ok(r.ok);if(!r.ok)return;const hit=r.value.hits[0];if(boundary==='read')g=f.hold();
+ const p=nav.open(hit);const rejected=assert.rejects(p,/NAVIGATION_REJECTED/);await (g?.entered??opened.promise);await basic(f.c);g?.release();release.release();await rejected;assert.equal(selects,0);await nav.open(hit);assert.equal(selects,1);
+ }finally{g?.release();release.release();await f.cleanup();}
+});
+test('GS4 shared hook failure denies Basic, exact hook recovery restores Basic',{timeout:15000},async()=>{
+ let fail=false;let calls=0;const f=await gsFixture(()=>{calls++;if(fail)throw Error('synthetic hook failure');});
+ try{await basic(f.c);fail=true;const r=await f.c.search(literal);assert.equal(r.ok,false);assert.equal((f.c as any).retirement.sharedHookFault,true);fail=false;await basic(f.c);assert.equal((f.c as any).retirement.sharedHookFault,false);assert.ok(calls>1);}finally{await f.cleanup();}
+});
+async function prepared(c:any,session:any){
+ const turn=c.startRetainedChatTurn(session,selected,scoped);const r=await turn.result;assert.equal(r.ok,true);
+ const stamp=await c.bindRetainedGenerationCredential(session,turn.owner,'synthetic');
+ let draft=c.createRetainedChatClassificationDraft(session,turn.owner,stamp);
+ for(const item of [draft.question,...draft.evidence])draft=c.attestRetainedChatClassification(session,turn.owner,draft,item.id,'synthetic');
+ const preview=await c.prepareRetainedChatGeneration(session,turn.owner,draft);
+ return {turn,preview,hit:r.value.hits[0]};
+}
+test('GS2/5 physicalReads survives generation logical settlement; Basic independent, no second scoped admission',{timeout:15000},async()=>{
+ const f=await gsFixture(undefined,undefined,true);let g:any;const c:any=f.c;let verifyDone:Promise<any>|undefined;
+ try{const session=c.openRetainedChatSession();const x=await prepared(c,session);g=f.hold();let generatorCalls=0;
+ c.generator={run:async(_input:any,_token:any,ctx:any,verify:any)=>{generatorCalls++;verifyDone=verify(x.hit).catch(()=>{});await new Promise<void>(r=>ctx.signal.addEventListener('abort',()=>r(),{once:true}));throw Error('synthetic terminal generator');}};
+ const gen=c.confirmRetainedChatGeneration(session,x.turn.owner,x.preview);await g.entered;const op=c.scopedRetrieval;assert.equal(op.physicalReads,1);
+ c.cancelRetainedChatTurn(session,x.turn.owner);assert.equal((await gen).ok,false);assert.equal(op.inFlight,false);assert.equal(op.physicalReads,1);assert.equal(c.scopedRetrieval,op);
+ await basic(c);assert.equal((await c.startScopedChatRetrieval(selected,scoped).result).error,'BUSY');assert.equal(generatorCalls,1);
+ g.release();await verifyDone;await until(()=>!c.scopedRetrieval);assert.equal(op.physicalReads,0);assert.equal((await c.startScopedChatRetrieval(selected,scoped).result).ok,true);assert.equal(c.readRetainedChatHistory(session).length,0);
+ }finally{g?.release();await f.cleanup();}
+});
+test('GS4 retained history citation actual engine + navigator: stale navigation cannot select; new current citation works',{timeout:15000},async()=>{
+ let nav:any;const f=await gsFixture(()=>nav?.invalidate(),(h:any,authority:any)=>nav.open(h,authority),true);const c:any=f.c;const entered=deferred(),release=deferred();let held=false,selects=0;const file={};
+ try{nav=new SourceNavigator(f.reader,{exact:()=>file,open:async()=>{if(held){held=false;entered.release();await release.promise;}return {text:()=>a,select:()=>{selects++;}};}});
+ const session=c.openRetainedChatSession();async function complete(){const x=await prepared(c,session);c.generator={run:async()=>[{kind:'quotation',text:x.hit.originalExcerpt,citations:[x.hit]}]};assert.equal((await c.confirmRetainedChatGeneration(session,x.turn.owner,x.preview)).ok,true);return c.readRetainedChatHistory(session).at(-1).id;}
+ const id=await complete();assert.equal((await c.openRetainedChatCitation(session,id,0,0)).ok,true);assert.equal(selects,1);
+ held=true;const pending=c.openRetainedChatCitation(session,id,0,0);await entered.promise;await basic(c);release.release();assert.equal((await pending).ok,false);assert.equal(selects,1);
+ await until(()=>!c.scopedRetrieval);const next=await complete();assert.equal((await c.openRetainedChatCitation(session,next,0,0)).ok,true);assert.equal(selects,2);
+ await writeFile(join(f.root,'a.md'),a.replace('alpha literal','changed literal'));assert.equal((await c.openRetainedChatCitation(session,next,0,0)).ok,false);assert.equal(selects,2);
+ }finally{release.release();await f.cleanup();}
+});
+for(const route of ['graph','scoped'])for(const after of [false,true])for(const terminal of ['retry','running']){
+ test('GS5 actual '+route+' terminal '+terminal+' afterSignal='+after,{timeout:15000},async t=>{
+  const f=await gsFixture();const c:any=f.c;const g=f.hold();let attempts=0,diagnostics=0;
+  t.mock.method(console,'warn',(message:unknown)=>{if(message==='SEARCH_TERMINAL_RETIREMENT_FAILED')diagnostics++;});
+  try{const presentation={};const turn=route==='scoped'?c.startScopedChatRetrieval(selected,scoped):null;const pending=turn?.result??c.graphSearch(graph(selected),presentation);await g.entered;
+   const owner=(route==='graph'?c.graphOperation:c.scopedRetrieval).abort;const real=owner.abort.bind(owner);
+   owner.abort=()=>{attempts++;if(attempts===1){if(after)real();if(terminal==='running')c.dispose();throw Error('synthetic terminal cut');}real();};
+   if(turn)turn.cancel();else c.retireGraphPresentation(presentation);
+   assert.equal((await pending).ok,false);const pin=c.retirement.obligations.find((p:any)=>p.owner===owner);assert.ok(pin?.failed);
+   g.release();await f.engine.whenIdle();await until(()=>route==='graph'?!(f.engine as any).localRead:!c.scopedRetrieval);
+   assert.ok(c.retirement.obligations.includes(pin));c.dispose();c.dispose();assert.equal(attempts,terminal==='retry'?2:1);
+   assert.equal(c.retirement.obligations.includes(pin),terminal==='running');assert.equal(diagnostics,terminal==='running'?1:0);
+   assert.equal((await c.search(literal)).ok,false);assert.equal(c.graphSnapshot(),null);
+  }finally{g.release();await f.cleanup();}
+ });
+}
+for(const route of ['graph','scoped'])test('GS3/5 '+route+' nested real source change inside abort retains shared denial until recovery',{timeout:15000},async()=>{
+ const f=await gsFixture();const c:any=f.c;const g=f.hold();
+ try{const p={};const turn=route==='scoped'?c.startScopedChatRetrieval(selected,scoped):null;const pending=turn?.result??c.graphSearch(graph(selected),p);await g.entered;
+ const owner=(route==='graph'?c.graphOperation:c.scopedRetrieval).abort;const real=owner.abort.bind(owner);let aborts=0,failSource=true;const sourceRevision=c.sourceAuthorityRevision();let nested:any;
+ owner.abort=()=>{aborts++;if(!failSource){real();return;}c.invalidateSource([()=>{if(failSource)throw Error('synthetic source retirement failure');f.engine.changed('a.md');}]);nested=c.search(literal);real();throw Error('synthetic optional retirement failure');};
+ const r=await c.search(literal);assert.equal(r.ok,false);assert.equal((await pending).ok,false);assert.equal((await nested).ok,false);assert.equal(aborts,1);assert.notEqual(c.sourceAuthorityRevision(),sourceRevision);assert.ok(c.retirement.obligations.some((p:any)=>p.kind==='source'&&p.failed));assert.ok(c.retirement.obligations.some((p:any)=>p.owner===owner&&p.failed));
+ g.release();await f.engine.whenIdle();failSource=false;assert.equal(c.control('rebuild').ok,true);await f.engine.whenIdle();await basic(c);
+ }finally{g.release();await f.cleanup();}
+});
+
+
+test('GS3 failed Graph pin cannot make a changed original current; verified sibling survives',{timeout:15000},async()=>{
+ const f=await gsFixture(),g=f.hold(),c:any=f.c;
+ let fault=true;
+ try{
+  const owner={};const pending=c.graphSearch(graph(),owner);await g.entered;
+  const abort=c.graphOperation.abort,real=abort.abort.bind(abort);
+  abort.abort=()=>{if(fault)throw Error('synthetic optional failure');real();};
+  c.retireGraphPresentation(owner);assert.equal((await pending).ok,false);
+  await writeFile(join(f.root,'a.md'),a.replace('alpha literal','changed literal'));
+  const r=await c.search(uiRequest('Synthetic',10));assert.ok(r.ok);
+  assert.ok(!r.value.hits.some((h:any)=>h.sourceId==='a.md'));
+  assert.ok(r.value.hits.some((h:any)=>h.sourceId==='b.md'));
+  assert.ok(c.retirement.obligations.some((p:any)=>p.owner===abort&&p.failed));
+  g.release();await f.engine.whenIdle();fault=false;
+  assert.equal(c.control('rebuild').ok,true);await f.engine.whenIdle();
+  const recovered=await c.search(uiRequest('changed literal',10));assert.ok(recovered.ok);
+  assert.equal(recovered.value.hits[0]?.sourceId,'a.md');
+ }finally{fault=false;g.release();await f.cleanup();}
+});
+test('GS3/5 nested source overflow with failed scoped owner remains terminal-only',{timeout:15000},async()=>{
+ const f=await gsFixture(),g=f.hold(),c:any=f.c;
+ let fault=true,attempts=0;
+ try{
+  const turn=c.startScopedChatRetrieval(selected,scoped);await g.entered;
+  const owner=c.scopedRetrieval.abort,real=owner.abort.bind(owner);
+  owner.abort=()=>{
+   attempts++;
+   if(fault){c.invalidateSource(Array.from({length:4097},()=>()=>{}));throw Error('synthetic optional failure');}
+   real();
+  };
+  turn.cancel();assert.equal((await turn.result).ok,false);
+  assert.equal(c.retirement.overflow,true);
+  assert.ok(c.retirement.obligations.some((p:any)=>p.owner===owner&&p.failed));
+  assert.equal((await c.search(literal)).ok,false);
+  assert.equal(c.basicNavigationTransition(),true);
+  assert.equal(c.control('rebuild').ok,false);
+  assert.equal(attempts,1);
+  g.release();await f.engine.whenIdle();
+  assert.equal((await c.search(literal)).ok,false);
+ }finally{fault=false;g.release();await f.cleanup();}
+});
+test('GS5 result observer may supersede Basic without clearing or retrying failed pin',{timeout:15000},async()=>{
+ const f=await gsFixture(),g=f.hold(),c:any=f.c;
+ let fault=true,attempts=0;
+ try{
+  const turn=c.startScopedChatRetrieval(selected,scoped);await g.entered;
+  const owner=c.scopedRetrieval.abort,real=owner.abort.bind(owner);
+  owner.abort=()=>{attempts++;if(fault)throw Error('synthetic optional failure');real();};
+  turn.cancel();assert.equal((await turn.result).ok,false);
+  const pin=c.retirement.obligations.find((p:any)=>p.owner===owner);assert.ok(pin?.failed);
+  let next:ReturnType<SearchController['search']>|undefined;
+  const off=f.c.subscribe(()=>{if(!next&&f.c.snapshot().phase==='results')next=f.c.search(typed);});
+  try{
+   assert.deepEqual(await f.c.search(literal),{apiVersion:1,ok:false,error:'SUPERSEDED'});
+   assert.ok(next);const result=await next;assert.ok(result.ok);hits(result.value);
+   assert.deepEqual(f.c.snapshot().response,result.value);
+   assert.equal(attempts,1);assert.ok(c.retirement.obligations.includes(pin));
+  }finally{off();}
+ }finally{fault=false;g.release();await f.cleanup();}
+});
+}
