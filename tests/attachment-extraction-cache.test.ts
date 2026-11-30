@@ -1,0 +1,102 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, writeFile, rm, symlink, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { hash } from '../plugin/src/standalone/contracts';
+import { AttachmentExtractionCache, attachmentRoute, type AttachmentIdentity,
+  type AttachmentExtractor } from '../plugin/src/standalone/attachment-extraction';
+import { trustedVaultRoot, type TrustedVaultRoot } from '../plugin/src/advanced/source';
+import type { ExtractionReply } from '../plugin/src/advanced/extraction-protocol';
+
+const identity=(profileId:AttachmentIdentity['profileId']='docling-native-pdf-2.151.1'):AttachmentIdentity=>
+  ({schema:'oks-p1-attachment-cache-v1',profileId,optionsDigest:hash('options'),
+    buildId:hash('build'),runtimeId:hash('runtime')});
+const authority={current:()=>true,allows:()=>true};
+function empty(root:TrustedVaultRoot,input:Parameters<AttachmentExtractor['extract']>[0]):ExtractionReply{
+  return {protocolVersion:5,requestId:'a'.repeat(48),operation:'extract',status:'empty',
+    source:{sourceId:input.sourceId,vaultRelativePath:input.sourceId,sha256:input.sha256,
+      sourceType:input.profileId.includes('pdf')?'pdf':'docx',scopeId:root.id,profileId:input.profileId,
+      extractionStatus:'empty',properties:[],wikiLinks:[],diagnostics:[],pageCount:null,blocks:[]},error:null};
+}
+async function fixture<T>(action:(root:TrustedVaultRoot,cache:AttachmentExtractionCache,base:string)=>Promise<T>):Promise<T>{
+  const base=await mkdtemp(join(tmpdir(),'oks-p1-cache-'));
+  const vault=join(base,'vault'),xdg=join(base,'xdg');
+  const previous=process.env.XDG_DATA_HOME;
+  try{
+    await mkdir(vault,{mode:0o700});await mkdir(xdg,{mode:0o700});process.env.XDG_DATA_HOME=xdg;
+    await writeFile(join(vault,'a.pdf'),'synthetic first');
+    const root=await trustedVaultRoot(vault);
+    return await action(root,new AttachmentExtractionCache(root,'synthetic'),base);
+  }finally{
+    if(previous===undefined)delete process.env.XDG_DATA_HOME;else process.env.XDG_DATA_HOME=previous;
+    await rm(base,{recursive:true,force:true});
+  }
+}
+test('P1.1b registry is limited to admitted native text PDF and DOCX',()=>{
+  assert.equal(attachmentRoute('a.pdf')?.profileId,'docling-native-pdf-2.151.1');
+  assert.equal(attachmentRoute('a.docx')?.profileId,'docling-docx-2.151.1');
+  for(const path of ['a.md','a.png','../a.pdf','.obsidian/a.pdf'])assert.equal(attachmentRoute(path),null);
+});
+test('P1.1b exact current source and compatible identity reuse across restart',async()=>{
+  await fixture(async(root,cache)=>{
+    let calls=0;const extractor:AttachmentExtractor={extract:async input=>{calls++;return empty(root,input);}};
+    assert.equal((await cache.resolveCurrent('a.pdf',identity(),authority,extractor)).route,'extract');
+    const reopened=new AttachmentExtractionCache(root,'synthetic');
+    assert.equal((await reopened.resolveCurrent('a.pdf',identity(),authority,extractor)).route,'cache');
+    assert.equal(calls,1);
+    await writeFile(join(root.path,'a.pdf'),'changed');
+    assert.equal((await reopened.resolveCurrent('a.pdf',identity(),authority,extractor)).route,'extract');
+    assert.equal((await reopened.resolveCurrent('a.pdf',{...identity(),runtimeId:hash('changed-runtime')},authority,extractor)).route,'extract');
+    assert.equal(calls,3);
+  });
+});
+test('P1.1b corrupt or forged snapshot fails closed without parser fallback',async()=>{
+  await fixture(async(root,cache)=>{
+    let calls=0;const extractor:AttachmentExtractor={extract:async input=>{calls++;return empty(root,input);}};
+    await cache.resolveCurrent('a.pdf',identity(),authority,extractor);
+    const file=join(cache.dir,'snapshot');const bytes=await readFile(file,'utf8');
+    await writeFile(file,bytes.replace(/"mac":"[a-f0-9]{64}"/,'"mac":"'+'0'.repeat(64)+'"'));
+    await assert.rejects(cache.resolveCurrent('a.pdf',identity(),authority,extractor),/INDEX_CORRUPT/);
+    assert.equal(calls,1);
+  });
+});
+test('P1.1b revoked authority and mutation cannot persist or activate a result',async()=>{
+  await fixture(async(root,cache)=>{
+    let calls=0;
+    const changing:AttachmentExtractor={extract:async input=>{calls++;await writeFile(join(root.path,'a.pdf'),'replacement');return empty(root,input);}};
+    await assert.rejects(cache.resolveCurrent('a.pdf',identity(),authority,changing),/SOURCE_CHANGED/);
+    await assert.rejects(readFile(join(cache.dir,'snapshot')),{code:'ENOENT'});
+    const denied={current:()=>true,allows:()=>false};
+    await assert.rejects(cache.resolveCurrent('a.pdf',identity(),denied,changing),/SOURCE_CHANGED/);
+    assert.equal(calls,1);
+    let live=true;
+    const revoked:AttachmentExtractor={extract:async input=>{live=false;return empty(root,input);}};
+    await assert.rejects(cache.resolveCurrent('a.pdf',identity(),{current:()=>live,allows:()=>true},revoked),/SOURCE_CHANGED/);
+    await assert.rejects(readFile(join(cache.dir,'snapshot')),{code:'ENOENT'});
+  });
+});
+test('P1.1b incompatible or unknown writer and symlinked key refused',async()=>{
+  await fixture(async(root,cache,base)=>{
+    const extractor:AttachmentExtractor={extract:async input=>empty(root,input)};
+    await cache.resolveCurrent('a.pdf',identity(),authority,extractor);
+    await writeFile(join(cache.dir,'write-lock'),'unknown',{mode:0o600});
+    await assert.rejects(cache.resolveCurrent('a.pdf',identity(),authority,extractor));
+    await rm(join(cache.dir,'write-lock'));
+    await rm(join(cache.dir,'key'));await symlink(join(base,'outside-key'),join(cache.dir,'key'));
+    await assert.rejects(cache.resolveCurrent('a.pdf',identity(),authority,extractor));
+  });
+});
+test('P1.1b wrong root, malformed reply and failed extraction never reused',async()=>{
+  await fixture(async(root,cache)=>{
+    await assert.rejects(cache.resolveCurrent('a.pdf',identity(),authority,{extract:async input=>{
+      const reply=empty(root,input);reply.source!.scopeId=hash('foreign');return reply;
+    }}));
+    let calls=0;
+    const failed:AttachmentExtractor={extract:async()=>{calls++;return {protocolVersion:5,requestId:'a'.repeat(48),
+      operation:'extract',status:'failed',source:null,error:'EXTRACTION_FAILED'};}};
+    assert.equal((await cache.resolveCurrent('a.pdf',identity(),authority,failed)).value.reply.status,'failed');
+    assert.equal((await cache.resolveCurrent('a.pdf',identity(),authority,failed)).route,'extract');
+    assert.equal(calls,2);
+  });
+});
