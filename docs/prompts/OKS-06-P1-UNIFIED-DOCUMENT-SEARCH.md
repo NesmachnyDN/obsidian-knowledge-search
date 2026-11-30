@@ -1,6 +1,12 @@
 # OKS-06 P1 — initial unified document search vertical
 
-Status: maintainer-authorized aggregated PHASE_RUN candidate; no acceptance or capability claim. Pinned base `10efa1cf0135de0b8c1cdddf223944bcccf233fa` (#165). Authority: AGENTS, SECURITY, SDD, SPEC CAP-01/02/03/06/07/08/09/10/13/17 and applicable AC, ROADMAP P1.1–2, ADR-0011/0017/0023–0026, P0.3 final acceptance, #105/#108/#109/#111/#113. P1.3 remaining format families and #116 full-profile acceptance are separate; do not close their outstanding requirements. #155 remains Draft and unchanged.
+Status: maintainer-authorized aggregated PHASE_RUN candidate; no acceptance or capability claim. Original pinned base `10efa1cf0135de0b8c1cdddf223944bcccf233fa` (#165); refreshed base `54b8aebe37ddf2c0803b9a1635e0934ff9e566b0` (#168, documentation-only ADR-0027). Authority: AGENTS, SECURITY, SDD, SPEC CAP-01/02/03/06/07/08/09/10/13/17 and applicable AC, ROADMAP P1.1–2, ADR-0011/0017/0023–0027, P0.3 final acceptance, #105/#108/#109/#111/#113. P1.3a scale, P1.3b priority formats, P1.4 CLI, P1.5 operational MVP, scan OCR and #116 full-profile acceptance are separate; do not close their outstanding requirements. #155 remains Draft and unchanged.
+
+## Maintainer-approved delivery refinement (ADR-0027, #168)
+
+The current aggregate candidate #166 closes only the bounded Linux native-text Markdown/PDF/DOCX checkpoint P1.1–P1.2. Scan/image OCR remains unavailable and explicitly outside this delivery; do not claim full PDF or desktop document-profile acceptance. The frozen scan experiments and their failed quality/security disposition remain unchanged; no threshold is waived and no unadmitted OCR processing of real documents is permitted. Preserve typed partial/empty/error coverage and explicit scan unavailability. Keep scale, additional formats, CLI and operational installation/real-source acceptance open. The existing pilot limits remain in force in this checkpoint.
+
+A docs-only base refresh does not change the prior executable candidate. Rebuild and compare package hashes against the reviewed native-text head, rerun applicable CI and host validation, and obtain an independent exact-HEAD full-diff review against the refreshed develop before merge. No self-approval or acceptance transfer by assertion.
 
 ## Architecture checkpoint and scope
 - Extend the existing canonical Standalone lexical generation, not a second index or ranking engine. Preserve Markdown byte/line evidence, typed Properties, links, source seals, hard scope, current-source verification and physical retirement. Use versioned format-specific locators; binary text is extracted representation, not Markdown byte spans.
@@ -19,7 +25,7 @@ Status: maintainer-authorized aggregated PHASE_RUN candidate; no acceptance or c
 | Requirement | Observable evidence |
 | --- | --- |
 | CAP-01/08/09, P0 | Current verified version and native scope before extraction, index activation, retrieval and navigation; rename/delete/change/exclusion/reload, physical cancellation, incompatible CURRENT, no stale hits; Basic unaffected by optional parser/AI failure |
-| CAP-02/03/06/17 | Real mixed RU/EN MD/PDF/DOCX; content-only expected hits, exact source and authentic page/item/table locators, zero fabricated spans; no unreported missing content, honest partial/empty/error; applicable scan OCR obligations remain explicit and require real evidence before PDF format claim |
+| CAP-02/03/06/17 | Real mixed RU/EN MD/PDF/DOCX; content-only expected hits, exact source and authentic page/item/table locators, zero fabricated spans; no unreported missing content, honest partial/empty/error; scan OCR remains explicitly unavailable; separate real evidence is required before scan or full PDF-format claim |
 | CAP-13 | Exact compatible cache reuse; corruption/forgery/source/profile drift, private storage, atomic recovery and bounds |
 | CAP-07/10 | One query and ranking across formats, truthful UI format/coverage/locator, authorized linked-card and original navigation; frozen positives/negatives and measured time/resource/quality against existing reviewed thresholds |
 | SDD/SECURITY | License/provenance, process-tree isolation/no egress, no original mutation, unit/integration/Node/Python/build/package/native smoke and applicable GitHub checks; independent exact-head full-diff APPROVE and post-merge CI |
