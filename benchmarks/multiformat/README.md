@@ -24,3 +24,17 @@ python -I -B benchmarks/multiformat/verify_p1_documents.py
 ```
 
 The explicit PDF integrity verifier uses the existing pinned pypdf 7.1.1 and Pillow environment to check actual native PDF page text against authored page expectations, exact embedded JPEG bytes derived from independently authored scan lines, and the empty and encrypted negative cases. Two local materializations matched all thirteen frozen files byte-for-byte; four P1 freeze tests and four unchanged historical multiformat freeze tests passed (eight total). These are author-side fixture integrity checks, not candidate extractor comparison or OCR quality evidence. Independent review of the oracle/fixture freeze remains required before running the new candidate comparison under 06G.1a. No parser selection, Gate C claim, or closure of #108 follows from this checkpoint.
+
+## P1.1a model-free comparison protocol (pre-results)
+
+The independently accepted P1 fixture freeze precedes this candidate experiment. The model-free matrix is generated from that committed oracle, not parser results: two Markdown baseline cases, two native text PDF cases, two DOCX cases, two scanned PDFs each tested with native PDF and explicit Tesseract OCR, two DOCX negatives, and three PDF negatives with both PDF routes. Eighteen case/profile pairs; five independently supervised cold processes per pair. Preserve every raw trial and median/maximum. No post-results adjustment of the oracle or thresholds. Structured layout/table models remain historical alternatives; this pilot does not execute heavyweight inference, admit a new dependency or establish full structure equivalence.
+
+Reuse the exact existing CPU environment and historical dependency lock/inventory and OCR data; verify the installed version closure, recorded file hashes and exact eng/rus artifact identities before execution. The model-free experiment is not a new packaging, dependency vulnerability or release approval. A current dependency/security disposition and independent profile selection review remain required before production admission. No real Vault, downloads, tokenizer, model weights, provider, or source writes.
+
+Run the model-free matrix from the authorized Linux test host using an explicit existing reviewed interpreter, exact local Tesseract assets and a new private evidence file:
+
+```sh
+python3 -I -B scripts/run_p1_bounded.py --python /path/to/verified/python --tessdata /path/to/verified/tessdata --output /path/to/new-evidence.ndjson
+```
+
+The supervisor admits one job at a time, verifies CPU/memory/PID/swap limits, requires an isolated network namespace, monitors reserve, and terminates the named cgroup on failure. The child checks committed fixture bytes and explicit offline policy before extraction. No PASS is inferred from incomplete or failed invocations.
