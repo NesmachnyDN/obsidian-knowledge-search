@@ -1029,6 +1029,8 @@ export class StandaloneEngine {
     if (req.requestedMode !== 'lexical') return response('failed', 'CAPABILITY_UNAVAILABLE', [], 0);
     if (!gen) return denied(this.state.error ?? 'INDEX_UNAVAILABLE');
     if(!this.attachments&&req.scope?.some(path=>!validPath(path)))return denied('INVALID_REQUEST');
+    const unavailableFormats = !this.attachments && req.formats?.some(format => format !== 'markdown');
+    if (unavailableFormats && !req.formats?.includes('markdown')) return denied('CAPABILITY_UNAVAILABLE');
     try {
       // Events alone are insufficient. Every search validates the bounded path
       // list AND cheap filesystem version hints, including when there are no
@@ -1064,15 +1066,21 @@ export class StandaloneEngine {
       if (tokens.length > BOUNDS.termsPerQuery) throw new StandaloneError('QUERY_INVALID');
       const mandatoryIds = literal || metadataOnly ? [] : req.query.toLowerCase().match(/[\p{L}\p{N}]+(?:[._/-][\p{L}\p{N}]+)+/gu) ?? [];
       const scope = req.scope ? new Set(req.scope) : null;
+      // Format admission is part of candidate selection, never a post-Top-K
+      // presentation filter. `sourceType` is authenticated in this generation.
+      const formats = req.formats ? new Set(req.formats) : null;
+      const folderAllows = (path: string) => !req.folders || req.folders.some(folder => path.startsWith(folder + '/'));
+      const selectedPath = (path: string) => (!scope || scope.has(path)) && folderAllows(path);
       const predicates = req.predicates ?? [];
       const nativeCurrent=()=>this.scopeCurrent()&&!this.stopped&&this.generation===gen&&this.revision===rangeRevision;
       const nativeAuthority:AttachmentAuthority={current:nativeCurrent,allows:path=>nativeCurrent()&&(!this.hardSearchScope||this.hardSearchScope.allows(path))};
       const cardIndex=this.attachments&&this.resolveAttachmentLink&&!range&&nativeCurrent()
-        ?collectAttachmentCards(gen.documents,this.resolveAttachmentLink,nativeAuthority.allows,scope):new Map();
+        ?collectAttachmentCards(gen.documents,this.resolveAttachmentLink,path=>nativeAuthority.allows(path)&&folderAllows(path),scope):new Map();
       const cardFilter=predicates.length>0||req.metadata!==undefined;
       const candidates: { doc: SourceVersion; block: LexicalBlock; score: number }[] = [];
       for (const doc of gen.documents) {
-        if (scope&&!scope.has(doc.sourceId))continue;
+        if (!selectedPath(doc.sourceId))continue;
+        if (formats&&!formats.has(doc.sourceType))continue;
         if(doc.sourceType==='markdown'){
           if(!matches(doc.properties,predicates))continue;
         }else if(metadataOnly||cardFilter&&!filterAttachmentCards(cardIndex.get(doc.sourceId)??[],predicates,req.metadata).length)continue;
@@ -1247,10 +1255,10 @@ export class StandaloneEngine {
       const revoked = visibilityFailure();
       if (revoked) return denied(revoked);
       const switched = this.generation !== gen;
-      const degraded = drift || due || switched || this.state.status !== 'ready'
+      const degraded = unavailableFormats || drift || due || switched || this.state.status !== 'ready'
         || this.work !== null || stale > 0;
       return response(degraded ? 'degraded' : 'ok',
-        degraded ? (drift || due || switched ? 'RECONCILING'
+        degraded ? (unavailableFormats ? 'CAPABILITY_UNAVAILABLE' : drift || due || switched ? 'RECONCILING'
           : this.state.error ?? (stale ? 'SOURCE_STALE' : 'RECONCILING')) : null,
         hits, stale);
     } catch (error) {

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { BOUNDS, SCHEMA, PROTOCOL, StandaloneError } from './shared';
-import { attachmentFormat, type AttachmentFormat } from './document-formats';
+import { attachmentFormat, ATTACHMENT_PROFILES, type AttachmentFormat } from './document-formats';
 import type { AttachmentCardRef } from './attachment-cards';
 import { validateAttachmentDocument, type AttachmentSourceVersion, type NativeParsedBlock, type NativeLocator } from './native-document';
 export { BOUNDS, SCHEMA, PROTOCOL, StandaloneError } from './shared';
@@ -37,6 +37,8 @@ export type IndexGeneration = {
   lexicalIndexId: GenerationSchema; readiness: 'ready'; documents: SourceVersion[];
 };
 export type SearchMetadata = { tag?: string; linkTarget?: string };
+/** An allowlisted source-family selector, applied before lexical ranking. */
+export type SearchFormat = 'markdown' | AttachmentFormat;
 /** Canonical half-open range over one exact source version, never an editor buffer. */
 export type OriginalRange = {
   sourceId: string; sourceSha256: string;
@@ -45,7 +47,7 @@ export type OriginalRange = {
 export type SearchRequest = {
   protocolVersion: typeof PROTOCOL; requestId: string; query: string;
   requestedMode: 'lexical' | 'dense' | 'hybrid'; matchMode?: 'terms' | 'literal'; scope?: string[];
-  limit: number; predicates?: Predicate[]; metadata?: SearchMetadata; range?: OriginalRange;
+  limit: number; predicates?: Predicate[]; metadata?: SearchMetadata; formats?: SearchFormat[]; folders?: string[]; range?: OriginalRange;
 };
 export type EvidenceHit = {
   sourceId: string; sourceSha256: string; originalExcerpt: string;
@@ -142,12 +144,17 @@ export function validateRequest(value: unknown): asserts value is SearchRequest 
         || value.scope[0] !== value.range.sourceId))
       || (value.scope !== undefined && (!Array.isArray(value.scope)
         || value.scope.length > BOUNDS.sources || !value.scope.every(validDocumentPath)))
+      || (value.formats !== undefined && (value.requestedMode !== 'lexical' || !Array.isArray(value.formats) || !value.formats.length || value.formats.length > 8
+        || !value.formats.every(format => typeof format === 'string' && (format === 'markdown' || Object.hasOwn(ATTACHMENT_PROFILES, format)))
+        || new Set(value.formats).size !== value.formats.length))
+      || (value.folders !== undefined && (value.requestedMode !== 'lexical' || !Array.isArray(value.folders) || !value.folders.length || value.folders.length > BOUNDS.sources
+        || !value.folders.every(folder => validVaultRelativePath(folder) && !/[\r\n]/.test(folder)) || new Set(value.folders).size !== value.folders.length))
       || (value.predicates !== undefined && (!Array.isArray(value.predicates)
         || value.predicates.length > BOUNDS.predicates
         || !value.predicates.every(p => validProperty(p, true))))) {
     throw new StandaloneError('INVALID_REQUEST');
   }
-  if (Object.keys(value).some(key => !['protocolVersion','requestId','query','requestedMode','matchMode','scope','limit','predicates','metadata','range'].includes(key))) {
+  if (Object.keys(value).some(key => !['protocolVersion','requestId','query','requestedMode','matchMode','scope','limit','predicates','metadata','formats','folders','range'].includes(key))) {
     throw new StandaloneError('INVALID_REQUEST');
   }
 }

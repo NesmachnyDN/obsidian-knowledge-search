@@ -141,8 +141,23 @@ def documents() -> dict[str, bytes]:
     }
 
 
+def assistant_documents() -> dict[str, bytes]:
+    """Additional shared synthetic query, without altering P1.3b frozen fixtures."""
+    result = documents()
+    workbook = workbook_parts()
+    workbook['xl/worksheets/hidden.xml'] = workbook['xl/worksheets/hidden.xml'].replace('XLSX-HIDDEN', 'XLSX-HIDDEN CIRCUIT-440')
+    result['book.xlsx'] = archive(workbook)
+    slides = presentation_parts()
+    slides['ppt/slides/second.xml'] = slides['ppt/slides/second.xml'].replace('PPTX-SECOND-SLIDE', 'PPTX-SECOND-SLIDE CIRCUIT-440')
+    result['deck.pptx'] = archive(slides)
+    result['model.archimate'] = NATIVE.replace(b'Actor documentation', b'Actor documentation CIRCUIT-440')
+    result['table.csv'] += b'shared,CIRCUIT-440\r\n'
+    result['notes.txt'] += b'CIRCUIT-440\r\n'
+    return result
+
+
 if __name__ == '__main__':
     directory = Path(argv[1])
     directory.mkdir(parents=True, exist_ok=True)
-    for name, data in documents().items():
+    for name, data in (assistant_documents() if argv[2:] == ['--assistant'] else documents()).items():
         (directory / name).write_bytes(data)

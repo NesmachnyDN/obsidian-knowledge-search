@@ -2477,3 +2477,15 @@ test('GS5 result observer may supersede Basic without clearing or retrying faile
  }finally{fault=false;g.release();await f.cleanup();}
 });
 }
+
+test('canonical source selectors apply before Top-K and never widen an intersection', async () => {
+  const {engine,cleanup}=await setup({'a.md':'ARCH-CLI-921\n','project/a.md':'ARCH-CLI-921\n','project-other/a.md':'ARCH-CLI-921\n'});
+  try {
+    const filtered=await engine.search(search('ARCH-CLI-921',{limit:1,formats:['markdown'],folders:['project']}));
+    assert.deepEqual(filtered.hits.map(hit=>hit.sourceId),['project/a.md']);
+    const excluded=await engine.search(search('ARCH-CLI-921',{scope:['a.md'],folders:['project']}));
+    assert.equal(excluded.hits.length,0);
+    const unavailable=await engine.search(search('ARCH-CLI-921',{formats:['pdf']}));
+    assert.equal(unavailable.status,'failed');assert.equal(unavailable.error,'CAPABILITY_UNAVAILABLE');
+  }finally{await cleanup();}
+});
