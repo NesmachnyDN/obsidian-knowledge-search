@@ -10,15 +10,21 @@ Dependency-order plan. Consult merged PRs for completion state; listed outcomes 
 
 **2026-11-28 post-audit priority overlay (ADR-0025):** [Decision](adr/0025-search-first-delivery-and-ownership.md). This supersedes earlier P0–P3 scheduling and historical "high priority" labels where they conflict, not CAP/AC or dependency/acceptance obligations. Keep #155 Draft; SIMPLIFY_BEFORE_CONTINUATION.
 
+**2026-11-30 practical MVP overlay (ADR-0027):** [Decision](adr/0027-practical-mvp-first.md). Maintainer authorizes bounded native-text delivery, separate OCR admission, practical scale, XLSX/PPTX/ArchiMate/CSV/TXT and shared local CLI before optional AI work. This changes scheduling and the practical MVP milestone, not historical gates or full-profile requirements.
+
 | Priority | Deliverable and exit gate |
 |---|---|
 | P0.1 | Reconcile #155 review evidence; [minimum ownership design](prompts/OKS-06-P0-OWNERSHIP-DESIGN.md), independent DOCS_ONLY acceptance before code. |
 | P0.2 | Smallest justified ownership/completion simplification, independently accepted bounded PR; retain source seal and existing safety tests. |
 | P0.3 | Complete native hard scope (#149), all-route freshness/retirement and cumulative Basic regression; reconcile read-only policy (#78/#79) before affected role activation, never gate Basic on AI. |
 | P1.1 | Minimum common extraction registry/cache/source/chunk/evidence and retrieval integration (#108/#109/#111), qualified reuse, no parallel active engine. |
-| P1.2 | Unified Markdown + PDF/DOCX local content search, authentic locators, original and authorized card navigation, per-format Gate C and Basic non-regression. |
-| P1.3 | Expand Office and other format families (#113/#116) incrementally; complete initial P1.2 before P2, remaining formats may follow independently. |
-| P2 | Scoped lexical RAG/chat (#70), applicable policy/corpus (#78/#79/#136–138), independently admitted actual generation and host. No mandatory dense/rerank/graph or full format breadth. |
+| P1.2 | Deliver #166 bounded native-text Markdown/PDF/DOCX checkpoint; exact-head native host/review/CI gates, explicit scan OCR unavailable and no full-PDF claim. |
+| P1.3a | Practical scale: measured safe document/page/cache/index envelope, incremental lifecycle and failure isolation; replace experimental caps only after evidence. |
+| P1.3b | XLSX/PPTX/ArchiMate/CSV/TXT local text/structure adapters (#113/#116), authentic locators and independent per-format acceptance. |
+| P1.4 | Local assistant CLI through the same authoritative retrieval API, bounded evidence, existing Properties/status/project filters and offline operation. |
+| P1.5 | Practical document MVP installation, realistic corpus and workflow measurements; real deployment separately authorized. |
+| Deferred | OCR scans/images and remaining ADR-0017 format families; preserve their independent quality, security and full-profile gates. |
+| P2 | After practical MVP: scoped lexical RAG/chat (#70), applicable policy/corpus (#78/#79/#136–138), independently admitted actual generation and host. |
 | P3 | Optional dense/hybrid/rerank/graph extensions, remaining format/cache/runtime/portability and portable artifacts; independent per-claim gates, one active dense generation. Scale and incremental correctness are prerequisites wherever required by the claimed vertical. |
 
 
