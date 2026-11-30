@@ -81,7 +81,7 @@ def ingest(value: dict) -> dict:
         from engine.document import ParsedDocument
         from engine.token_budget import ExactTokenizer, TokenBudgetError
         from engine.chunking import ChunkPolicy, plan_chunks, coverage_report
-        from engine.extraction import extract
+        from engine.extraction import extract_verified
         from engine.markdown import parse_markdown
 
         root = Path(req["rootPath"])
@@ -104,7 +104,7 @@ def ingest(value: dict) -> dict:
                                          doc.diagnostics, doc.properties,
                                          extraction_profile=profile)
                 else:
-                    doc = extract(reader, req["sourcePath"], profile,
+                    doc = extract_verified(source, req["sourcePath"], profile,
                                   tessdata=Path(req["tessdataPath"]) if req["tessdataPath"] else None,
                                   artifacts=Path(req["artifactsPath"]) if req["artifactsPath"] else None)
                 check_deadline(deadline)
@@ -127,20 +127,10 @@ def ingest(value: dict) -> dict:
             if doc.digest is not None and doc.digest != source.digest:
                 raise ValueError("extractor source hash mismatch")
             check_deadline(deadline)
-            result_source = wire.project_document(doc, source.data, req["scopeId"], profile)
+            result_source = wire.project_bound_document(
+                doc, source.data, req["scopeId"], profile, req["sourcePath"], req["expectedSha256"])
             result_chunks = wire.project_chunks(chunks, result_source)
             result_status = result_source["extractionStatus"]
-            # Native missing page/geometry/derived text cannot be silently ready.
-            incomplete = any(
-                block["locator"]["diagnostics"] and
-                any(item in block["locator"]["diagnostics"] for item in
-                    ("native-page-location-missing", "source-locator-missing", "native-text-not-verbatim"))
-                for block in result_source["blocks"])
-            if incomplete and result_status == "ok":
-                result_status = "partial"
-                result_source["extractionStatus"] = "partial"
-                result_source["diagnostics"] = sorted(
-                    set(result_source["diagnostics"]) | {"native-provenance-incomplete"})
             return wire.response(nonce, result_status, result_source, result_chunks,
                                  result_source["diagnostics"])
         finally:

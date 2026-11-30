@@ -6,6 +6,8 @@ import { readFile, statfs } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { modelRequest, parseModelFrame, ModelError, type ModelReply, type ModelRequest } from './model-protocol';
 import { checkedPath } from './health';
+import { extractionRequest, parseExtractionFrame, EXTRACTION_VERSION, type ExtractionConfig,
+  type ExtractionRequest, type ExtractionReply, type ExtractionProfile } from './extraction-protocol';
 import { canonicalFrame, IngestError, INGEST_VERSION, MAX_REQUEST, MAX_RESPONSE,
   parseIngestFrame, validRequest, type IngestRequest, type IngestResponse,
   type IngestProfile } from './protocol';
@@ -82,6 +84,32 @@ export class AdvancedIngestRunner {
 
   async ingest(config: IngestionConfig, root: TrustedVaultRoot, sourcePath: string,
     sha256: string, profileId: IngestProfile, deadlineMs = UNIT_LIMIT): Promise<IngestResponse> {
+    return this.runDocument(config,deadlineMs,()=>{
+      const request: IngestRequest = {
+        protocolVersion:INGEST_VERSION,
+        requestId:randomBytes(24).toString('hex'), operation:'ingest',
+        rootPath:root.path, scopeId:root.id, sourcePath, expectedSha256:sha256,
+        profileId, deadlineUnixMs:Date.now()+deadlineMs,
+        tokenizerSnapshot:config.tokenizerSnapshot,
+        tessdataPath:config.tessdataPath || null,
+        artifactsPath:config.artifactsPath || null,
+      };
+      validRequest(request);
+      return {payload:canonicalFrame(request,MAX_REQUEST),parse:(b:Buffer)=>parseIngestFrame(b,request)};
+    });
+  }
+  /** Same physical admission slot and retirement owner, but no tokenizer or model. */
+  async extract(config:ExtractionConfig,root:TrustedVaultRoot,sourcePath:string,
+    sha256:string,profileId:ExtractionProfile,deadlineMs=UNIT_LIMIT):Promise<ExtractionReply> {
+    return this.runDocument(config,deadlineMs,()=>{
+      const request:ExtractionRequest={protocolVersion:EXTRACTION_VERSION,operation:'extract',
+        requestId:randomBytes(24).toString('hex'),rootPath:root.path,scopeId:root.id,
+        sourcePath,expectedSha256:sha256,profileId,deadlineUnixMs:Date.now()+deadlineMs};
+      return {payload:extractionRequest(request),parse:(b:Buffer)=>parseExtractionFrame(b,request)};
+    });
+  }
+  private async runDocument<R>(config:ExtractionConfig,deadlineMs:number,
+    prepare:()=>{payload:Buffer;parse:(b:Buffer)=>R}):Promise<R> {
     if (this.poison) throw new IngestError('ADVANCED_UNAVAILABLE');
     if (this.running) throw new IngestError('ADVANCED_BUSY');
     if (!config.enabled) throw new IngestError('ADVANCED_UNAVAILABLE');
@@ -97,17 +125,7 @@ export class AdvancedIngestRunner {
         await checkedPath(config.entry,false);
       } catch { throw new IngestError('ADVANCED_RESOURCE_REFUSED'); }
       if ((job.retired||job.controller.signal.aborted)) throw new IngestError('ADVANCED_CANCELLED');
-      const request: IngestRequest = {
-        protocolVersion:INGEST_VERSION,
-        requestId:randomBytes(24).toString('hex'), operation:'ingest',
-        rootPath:root.path, scopeId:root.id, sourcePath, expectedSha256:sha256,
-        profileId, deadlineUnixMs:Date.now()+deadlineMs,
-        tokenizerSnapshot:config.tokenizerSnapshot,
-        tessdataPath:config.tessdataPath || null,
-        artifactsPath:config.artifactsPath || null,
-      };
-      validRequest(request);
-      const payload=canonicalFrame(request,MAX_REQUEST);
+      const {payload,parse}=prepare();
       const argv=[
         '--user','--quiet','--collect','--wait','--pipe','--service-type=exec',
         '--unit='+job.unit,
@@ -121,7 +139,7 @@ export class AdvancedIngestRunner {
       });
       job.child=child;
       if ((job.retired||job.controller.signal.aborted)) throw new IngestError('ADVANCED_CANCELLED');
-      const response = await this.exchange(job,payload,b=>parseIngestFrame(b,request),deadlineMs+5000);
+      const response = await this.exchange(job,payload,parse,deadlineMs+5000);
       if ((job.retired||job.controller.signal.aborted)) throw new IngestError('ADVANCED_CANCELLED');
       // --wait covers all child unit exit; explicitly verify no active cgroup.
       if (!(await stopped(job.unit))) throw new IngestError('ADVANCED_UNAVAILABLE');

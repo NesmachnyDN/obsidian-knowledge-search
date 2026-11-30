@@ -378,6 +378,33 @@ def project_document(doc: Any, raw: bytes, scope_id: str, profile: str) -> dict:
             "pageCount": doc.page_count, "blocks": blocks}
 
 
+def project_bound_document(doc: Any, raw: bytes, scope_id: str, profile: str,
+                           expected_path: str, expected_digest: str) -> dict:
+    """Canonical source-only projection of an already authorized parse.
+
+    It binds the parse to exact original bytes and the selected profile, but
+    does not establish access permission or current filesystem authority.
+    Callers retain the existing root, scope, source freshness and lifetime gates.
+    No tokenizer or chunking dependency.
+    """
+    if (profile not in PROFILE or not digest(scope_id) or not digest(expected_digest)
+            or not allowed_path(expected_path)
+            or not expected_path.lower().endswith("." + PROFILE[profile].replace("markdown", "md"))
+            or doc.path != expected_path or doc.digest != expected_digest
+            or doc.extraction_profile != profile or type(raw) is not bytes
+            or len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != expected_digest):
+        raise ValueError("extractor source version mismatch")
+    source = project_document(doc, raw, scope_id, profile)
+    incomplete = any(
+        any(item in block["locator"]["diagnostics"] for item in
+            ("native-page-location-missing", "source-locator-missing", "native-text-not-verbatim"))
+        for block in source["blocks"])
+    if incomplete and source["extractionStatus"] == "ok":
+        source["extractionStatus"] = "partial"
+        source["diagnostics"] = sorted(set(source["diagnostics"]) | {"native-provenance-incomplete"})
+    return source
+
+
 def project_chunks(chunks: tuple, source: dict) -> list[dict]:
     output = []
     blocks = source["blocks"]

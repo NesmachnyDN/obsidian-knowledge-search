@@ -83,6 +83,59 @@ class CanonicalWireTests(unittest.TestCase):
             self.assertNotEqual(chunk['contextualText'],'')
             self.assertEqual(chunk['sourceSha256'],sha256(raw).hexdigest())
 
+    def test_bound_source_projection_preserves_existing_markdown_contract(self):
+        case = FIXTURES[0]
+        req = case["request"]
+        raw = base64.b64decode(case["rawBase64"])
+        doc = replace(parse_markdown(req["sourcePath"], raw),
+                      extraction_profile=req["profileId"])
+        result = wire.project_bound_document(doc, raw, req["scopeId"], req["profileId"],
+                                             req["sourcePath"], req["expectedSha256"])
+        self.assertEqual(result, case["response"]["source"])
+
+    def test_bound_source_projection_rejects_mismatched_identity(self):
+        case = FIXTURES[0]
+        req = case["request"]
+        raw = base64.b64decode(case["rawBase64"])
+        profile = req["profileId"]
+        path = req["sourcePath"]
+        doc = replace(parse_markdown(path, raw), extraction_profile=profile)
+        version = req["expectedSha256"]
+        scope = req["scopeId"]
+        cases = [
+            (doc, raw + b"changed", scope, profile, path, version),
+            (replace(doc, path="different.md"), raw, scope, profile, path, version),
+            (replace(doc, extraction_profile=None), raw, scope, profile, path, version),
+            (doc, raw, "invalid", profile, path, version),
+            (doc, raw, scope, "unknown", path, version),
+            (doc, raw, scope, profile, "different.md", version),
+            (doc, raw, scope, profile, path, sha256(b"other").hexdigest()),
+        ]
+        for args in cases:
+            with self.subTest(case=cases.index(args)), self.assertRaises(ValueError):
+                wire.project_bound_document(*args)
+
+    def test_bound_source_projection_marks_unverified_native_text_partial(self):
+        from engine.document import NativeAnchor, NativeLocation, ParsedBlock, ParsedDocument
+        raw = b"synthetic bytes, not a parsed PDF"
+        version = sha256(raw).hexdigest()
+        profile = "docling-native-pdf-2.151.1"
+        path = "synthetic.pdf"
+        scope = FIXTURES[0]["request"]["scopeId"]
+        native = NativeAnchor("item-1", "body", "native-text",
+                              (NativeLocation(1, (0, 0, 10, 10), "TOPLEFT"),))
+        block = ParsedBlock(path, version, 0, "paragraph", "Extracted representation",
+                            None, (), native=native)
+        doc = ParsedDocument(path, version, "ok", (block,), extraction_profile=profile, page_count=1)
+        result = wire.project_bound_document(doc, raw, scope, profile, path, version)
+        self.assertEqual(result["extractionStatus"], "partial")
+        self.assertIn("native-provenance-incomplete", result["diagnostics"])
+        locator = result["blocks"][0]["locator"]
+        self.assertEqual(locator["locatorKind"], "native")
+        self.assertIsNone(locator["byteStart"])
+        self.assertIsNone(locator["byteEnd"])
+        self.assertIn("native-text-not-verbatim", locator["diagnostics"])
+
     def test_native_no_fabricated_binary_byte_offsets_and_cell_structure(self):
         for case in FIXTURES[1:]:
             blocks=case['response']['source']['blocks']

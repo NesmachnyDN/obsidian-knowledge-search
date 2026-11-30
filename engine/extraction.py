@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 from engine.document import ParsedDocument
 from engine.native_document import furniture_kind, map_document
-from engine.scope import ScopedReader
+from engine.scope import ScopedReader, Source
 
 # PoC input budget matches the existing scoped-reader ceiling, not a proposed
 # production PDF/DOCX maximum. Larger files require a separate scope decision.
@@ -122,6 +122,15 @@ def extract(reader: ScopedReader, path: str, profile: str, tessdata=None, artifa
     except (OSError, ValueError):
         return ParsedDocument(path, None, 'failed', (), ('source-read-rejected',),
                               extraction_profile=profile)
+
+    return extract_verified(source, path, profile, tessdata, artifacts)
+
+
+def extract_verified(source: Source, path: str, profile: str, tessdata=None, artifacts=None) -> ParsedDocument:
+    """Parse exactly the supplied verified bytes, never reopen the source."""
+    if (type(source.data) is not bytes or len(source.data) > MAX_BYTES
+            or sha256(source.data).hexdigest() != source.digest):
+        raise ValueError('invalid verified source')
     if (profile == DOCX and not path.lower().endswith('.docx')
             or profile in (PDF, OCR, OCR_RUS_FIRST, STRUCTURED_PDF, STRUCTURED_SCAN) and not path.lower().endswith('.pdf')
             or profile not in (DOCX, PDF, OCR, OCR_RUS_FIRST, STRUCTURED_PDF, STRUCTURED_SCAN)):

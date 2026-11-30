@@ -81,7 +81,7 @@ class ScopedReader:
                 if os.fstat(current).st_dev != self.device:
                     raise ValueError('cross-device source unsupported')
             before = os.fstat(current)
-            if not stat.S_ISREG(before.st_mode) or before.st_size > maximum:
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > maximum:
                 raise ValueError('nonregular or oversize source')
             data = bytearray()
             while len(data) <= maximum:
@@ -90,7 +90,7 @@ class ScopedReader:
                     break
                 data.extend(block)
             after = os.fstat(current)
-            stamp = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+            stamp = lambda s: (s.st_dev, s.st_ino, s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
             if len(data) > maximum or stamp(before) != stamp(after):
                 raise ValueError('source changed or oversize')
             # Re-walk from the anchored root: renamed/replaced path components
