@@ -20,7 +20,9 @@ function run(operation,args=[],expected=[0,6]){
 }
 const search=(query,args=[],expected)=>run('search',['--query',query,...args],expected);
 const ids=result=>[...new Set(result.envelope.value.response.hits.map(hit=>hit.sourceId))].sort();
-const transientCodes=new Set(['SUPERSEDED','SOURCE_STALE','SOURCE_CHANGED','INDEX_UNAVAILABLE','SEARCH_SCOPE_INVALID','SEARCH_SCOPE_RESTRICTED','SCOPE_CHANGED','RECONCILING','LIFECYCLE_INVALID','CANCELLED','BUSY','INDEX_PUBLICATION_UNCERTAIN']);
+// Native IO_FAILURE can occur when a file disappears between list and versionHints.
+// Only evidence-free failures during explicit mutations are admitted; recovery is mandatory.
+const transientCodes=new Set(['SUPERSEDED','SOURCE_STALE','SOURCE_CHANGED','INDEX_UNAVAILABLE','SEARCH_SCOPE_INVALID','SEARCH_SCOPE_RESTRICTED','SCOPE_CHANGED','RECONCILING','LIFECYCLE_INVALID','CANCELLED','BUSY','INDEX_PUBLICATION_UNCERTAIN','IO_FAILURE']);
 function transitionSearch(query,args=[]){
   const r=search(query,args,[0,5,6]);
   if(r.exit===5){
