@@ -24,6 +24,7 @@ import { ProbeController } from './controller';
 import { FIXTURE_PATH, type Response } from './protocol';
 import { Supervisor } from './supervisor';
 import { StandaloneEngine } from './standalone/engine';
+import { createVerifiedAttachmentPort,type AttachmentPort } from './standalone/attachment-port';
 import { BoundedVaultReader, privateIndexPath } from './standalone/source';
 import { GenerationStore } from './standalone/storage';
 import { WorkerMarkdownParser } from './standalone/worker';
@@ -40,7 +41,7 @@ import { editorChatScope } from './search/chat-native-scope';
 import { settingsLocale } from './search/settings-i18n';
 import { renderProviderSettings, type AiDrafts } from './ai/settings-ui';
 import { applySettingsLayout } from './search/settings-layout';
-import { obsidianNavigator } from './search/obsidian-navigation';
+import { obsidianNavigator,obsidianAttachmentLinks } from './search/obsidian-navigation';
 import { verifySpan, type SourceNavigator } from './search/navigation';
 import { captureNativeExclusions, type NativeExclusionLease, type NativeExclusionRetirement } from './search/native-exclusions';
 
@@ -120,7 +121,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
   });
   private readonly denseMachine = new DenseMachine(this.denseUi,{
     host:()=>this.unloaded||this.denseSettingsChanging||!this.settings.enabled||this.settings.paused
-      ||this.settings.ingestion.enabled||this.embeddingPolicyHost.selected()?undefined:this.denseHost,
+      ||this.settings.ingestion.enabled||this.settings.attachments?.enabled||this.embeddingPolicyHost.selected()?undefined:this.denseHost,
     preference:()=>this.settings.ai.embedding,
   });
   // All prospective AI roles share one transient credential authority.  The
@@ -224,7 +225,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
     });
   }
   private async verifyAiEvidence(hit: EvidenceHit): Promise<void> {
-    if (this.unloaded || !this.nativePathAllowed(hit.sourceId)) throw new StandaloneError('SOURCE_REJECTED');
+    if (this.unloaded || this.settings.attachments?.enabled || !this.nativePathAllowed(hit.sourceId)) throw new StandaloneError('SOURCE_REJECTED');
     const reader = this.sourceReader, file = this.app.vault.getAbstractFileByPath(hit.sourceId);
     if (!reader || !(file instanceof TFile) || file.path !== hit.sourceId) throw new StandaloneError('SOURCE_REJECTED');
     verifySpan(hit, await reader.read(hit.sourceId));
@@ -545,6 +546,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
         // retirement; publish the persisted preferences before any fallible
         // teardown so recovery cannot resurrect the previous configuration.
         const before = this.settingsRuntimeBase;
+        const documentChanged=JSON.stringify(before.attachments)!==JSON.stringify(settings.attachments);
         this.settingsApplyInterrupted = true;
         this.settings = settings;
         this.standaloneError = null;
@@ -553,7 +555,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
         this.searchController.configure(settings.enabled, settings.paused);
         if (this.unloaded) return;
         this.searchController.assertSourceRetirementSettled();
-        if (repairing || before.ingestion.enabled !== settings.ingestion.enabled) {
+        if (repairing || documentChanged || before.ingestion.enabled !== settings.ingestion.enabled) {
           await this.stopDenseHost();
         }
         if (this.unloaded) return;
@@ -562,7 +564,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
           await this.stopIngestion();
         if (this.unloaded) return;
         this.searchController.assertSourceRetirementSettled();
-        if (!repairing && !settings.ingestion.enabled && this.standalone && !this.denseHost)
+        if (!repairing && !documentChanged && !settings.ingestion.enabled && this.standalone && !this.denseHost)
           this.attachDenseHost();
         if (repairing || JSON.stringify(before.advanced) !== JSON.stringify(settings.advanced)) {
           await this.stopAdvanced();
@@ -571,7 +573,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
         }
         if (this.unloaded) return;
         this.searchController.assertSourceRetirementSettled();
-        if (repairing || before.enabled !== settings.enabled) {
+        if (repairing || documentChanged || before.enabled !== settings.enabled) {
           this.lifecycleRevision++;
           await this.stopStandalone();
           await this.initializing;
@@ -927,8 +929,10 @@ export default class SyntheticEvidencePlugin extends Plugin {
       if(!valid()){exclusions.dispose();return;}
       this.nativeExclusions=exclusions;
       const live=()=>valid()&&this.nativeExclusions===exclusions&&exclusions!.scope.current();
+      const documentConfig=this.settings.attachments?.enabled?structuredClone(this.settings.attachments):undefined;
       const provider=await BoundedVaultReader.openWithScope(root,
-        ()=>this.app.vault.getMarkdownFiles().map(file=>file.path),exclusions.scope);
+        ()=>documentConfig?this.app.vault.getFiles().filter(file=>/\.(md|pdf|docx)$/i.test(file.path)).map(file=>file.path)
+          :this.app.vault.getMarkdownFiles().map(file=>file.path),exclusions.scope,!!documentConfig);
       if(!live())return;
       this.rootId=provider.rootId;
       await barriers.get(provider.rootId);
@@ -937,16 +941,31 @@ export default class SyntheticEvidencePlugin extends Plugin {
       if(!live())return;
       const store=await GenerationStore.open(privateIndexPath(root,provider.rootId,this.manifest.id),provider.rootId);
       if(!live())return;
+      let attachments:AttachmentPort|undefined;
+      if(documentConfig){
+        try{
+          const trusted=await trustedVaultRoot(root);
+          if(trusted.id!==provider.rootId)throw new StandaloneError('VAULT_IDENTITY_CHANGED');
+          if(!live())return;
+          attachments=createVerifiedAttachmentPort(trusted,this.manifest.id,documentConfig);
+        }catch{
+          if(!live())return;
+          const unavailable=async()=>{throw new StandaloneError('ATTACHMENT_UNAVAILABLE');};
+          attachments={parse:unavailable,verify:unavailable,close:async()=>{}};
+        }
+      }
       const parser=new WorkerMarkdownParser(join(root,this.app.vault.configDir,'plugins',this.manifest.id,'standalone-worker.js'));
       let engine:StandaloneEngine;
-      try{engine=new StandaloneEngine(provider,store,parser);}
-      catch(error){await parser.close();throw error;}
+      try{engine=new StandaloneEngine(provider,store,parser,undefined,undefined,attachments,
+        documentConfig?obsidianAttachmentLinks(this.app,path=>live()&&exclusions!.scope.allows(path)):undefined);}
+      catch(error){await Promise.allSettled([parser.close(),attachments?.close()]);throw error;}
       // Worker construction is an effectful boundary.
       if(!live()){await engine.close();return;}
       this.standalone=engine;
       this.navigator=obsidianNavigator(this.app,provider,
         ()=>!live()||this.searchController.sharedAuthorityTransition(),
-        ()=>!live()||this.searchController.basicNavigationTransition());
+        ()=>!live()||this.searchController.basicNavigationTransition(),
+        hit=>engine.verifyAttachmentHit(hit));
       this.sourceReader=provider;
       // A scoped inventory is never historical full-domain lifecycle proof.
       // Keep that optional owner unavailable rather than opening a second reader.
@@ -971,12 +990,12 @@ export default class SyntheticEvidencePlugin extends Plugin {
   private attachDenseHost(): void {
     const engine = this.standalone, reader = this.sourceReader, adapter = this.app.vault.adapter;
     if (!engine || !reader || this.denseHost || this.unloaded || !this.settings.enabled
-        || this.settings.ingestion.enabled || !(adapter instanceof FileSystemAdapter)) return;
+        || this.settings.ingestion.enabled || this.settings.attachments?.enabled || !(adapter instanceof FileSystemAdapter)) return;
     this.denseHost = new ApiDenseHost(engine, resolve(adapter.getBasePath()), reader.rootId, this.manifest.id, {
       config: () => this.settings.ai.embedding,
       admitStorage: async () => { await ingestionBarriers.get(resolve(adapter.getBasePath())); },
       enabled: () => this.denseUi.authority.ownershipVisible() && !this.unloaded && !this.denseSettingsChanging && this.settings.enabled && !this.settings.paused
-        && !this.settings.ingestion.enabled && this.standalone === engine && this.sourceReader === reader
+        && !this.settings.ingestion.enabled && !this.settings.attachments?.enabled && this.standalone === engine && this.sourceReader === reader
         && this.app.vault.adapter === adapter && this.nativeExclusions?.scope.current()===true,
       allowedPath: path => {
         if(!this.nativePathAllowed(path))return false;

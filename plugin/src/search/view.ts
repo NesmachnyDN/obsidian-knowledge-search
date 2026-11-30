@@ -3,6 +3,7 @@ import { propertyInput, uiRequest, type SearchController } from './controller';
 import type { SearchSettings } from './settings';
 import { diagnostics } from './status';
 import { textElement } from './render';
+import type { EvidenceHit } from '../standalone/contracts';
 import { mountGraphPanel } from './graph-ui';
 import { settingsLocale } from './settings-i18n';
 import { renderRerankConfirmation } from '../ai/rerank-confirm';
@@ -10,6 +11,14 @@ import { ProviderFailure } from '../ai/contracts';
 import { mountDensePanel } from '../ai/dense-ui';
 import type { DenseMachine } from '../ai/dense-machine';
 import type { DenseUiController } from '../ai/dense-ui-controller';
+
+export function sourceLabel(hit:EvidenceHit):string{
+  const loc=hit.sourceLocators[0];
+  if(!loc||loc.locatorKind==='markdown')return hit.sourceId+':'+(loc?.lineStart??'?');
+  const pages=[...new Set(loc.locations.map(value=>value.page))].sort((a,b)=>a-b);
+  const position=pages.length?'page '+pages.join(', '):loc.nativeItemRef??'file-level evidence';
+  return hit.sourceId+' — '+position+' ('+(hit.attachmentStatus??'unknown')+')';
+}
 
 export const SEARCH_VIEW = 'oks-standalone-search';
 export class SearchView extends ItemView {
@@ -34,7 +43,7 @@ export class SearchView extends ItemView {
     const add = <K extends keyof HTMLElementTagNameMap>(tag: K, text: string, cls?: string): HTMLElementTagNameMap[K] => {
       const el = textElement(doc, tag, text, cls); root.appendChild(el); return el;
     };
-    add('h2', 'Standalone Markdown search');
+    add('h2', this.settings().attachments?.enabled?'Standalone document search':'Standalone Markdown search');
     const status = add('pre', '', 'oks-status'); status.setAttribute('aria-live', 'polite');
     const input = add('input', '', 'oks-query'); input.type = 'search';
     input.placeholder = 'Query (maximum 512 UTF-8 bytes)'; input.setAttribute('aria-label', 'Search query');
@@ -167,6 +176,10 @@ export class SearchView extends ItemView {
       status.textContent = `Lexical: ${s.capabilityReadiness.lexical} | API v1 Dense: unavailable | API v1 Hybrid: unavailable\n`
         + `Generation: ${s.generationId ?? 'none'}\nSources: ${s.sources} | Records: ${s.records} | Busy: ${s.busy} | Paused: ${s.paused}\n`
         + `Status: ${s.error ?? 'none'} | Maintenance: ${s.maintenanceWarning ?? 'none'}`;
+      if(s.attachmentCoverage){
+        const c=s.attachmentCoverage;
+        status.textContent+='\nPDF: '+JSON.stringify(c.pdf)+' | DOCX: '+JSON.stringify(c.docx)+' | Scan OCR: unavailable';
+      }
       filters.disabled = !this.settings().propertiesEnabled;
       this.graphPanel?.refresh();
       rerankPanel.clearStale();generationPanel.clearStale();
@@ -200,9 +213,17 @@ export class SearchView extends ItemView {
       state.response?.hits.forEach((hit, index) => {
         const row = textElement(doc, 'li', '');
         row.appendChild(textElement(doc, 'pre', hit.originalExcerpt));
-        const open = textElement(doc, 'button', `${hit.sourceId}:${hit.sourceLocators[0]?.lineStart ?? '?'} — verify and open`, 'oks-open-source');
+        if(hit.sourceFormat)row.appendChild(textElement(doc,'p','Extracted '+hit.sourceFormat.toUpperCase()+' text; original file navigation, not a byte-exact span.'));
+        const open = textElement(doc, 'button', sourceLabel(hit)+' — verify and open'+(hit.sourceFormat?' file':''), 'oks-open-source');
         open.onclick = () => { if (!this.disposed) void this.controller.open(index, hit); };
-        row.appendChild(open); results.appendChild(row);
+        row.appendChild(open);
+        hit.linkedCards?.forEach((card,cardIndex)=>{
+          const link=textElement(doc,'button','Related card: '+card.sourceId+':'+card.locator.lineStart,'oks-open-related-card');
+          link.onclick=()=>{if(!this.disposed)void this.controller.openRelatedCard(index,cardIndex,hit);};
+          row.appendChild(link);
+        });
+        if(hit.linkedCardsOmitted)row.appendChild(textElement(doc,'p','Additional linked cards omitted: '+hit.linkedCardsOmitted));
+        results.appendChild(row);
       });
     };
     const unsubscribe = this.controller.subscribe(()=>{generationPanel.clearDraft();render();});

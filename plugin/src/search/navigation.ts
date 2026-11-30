@@ -1,4 +1,4 @@
-import { BOUNDS, hash, isDigest, StandaloneError, validPath, type EvidenceHit } from '../standalone/contracts';
+import { BOUNDS, hash, isDigest, StandaloneError, validPath, validDocumentPath, type EvidenceHit } from '../standalone/contracts';
 import type { SourceProvider } from '../standalone/source';
 
 export type Position = { line: number; ch: number };
@@ -31,6 +31,7 @@ export function verifySpan(hit: EvidenceHit, bytes: Uint8Array): VerifiedSpan {
 export type NavigationAuthority = Readonly<{current():void; verify():Promise<void>}>;
 export interface NavigationPort<File> {
   exact(path: string): File | null;
+  openAttachment?(file:File,guard:()=>void):Promise<void>;
   open(file: File, guard: () => void): Promise<{ text(): string; select(from: Position, to: Position, guard: () => void): void }>;
 }
 export class SourceNavigator<File> {
@@ -42,7 +43,8 @@ export class SourceNavigator<File> {
   private physical?: {count: number; drain: Promise<void>; finish: () => void};
   constructor(private readonly provider: Pick<SourceProvider, 'read'>, private readonly port: NavigationPort<File>,
     private readonly sharedFence: () => boolean = () => false,
-    private readonly basicFence: () => boolean = sharedFence) {}
+    private readonly basicFence: () => boolean = sharedFence,
+    private readonly verifyAttachment?: (hit:EvidenceHit)=>Promise<void>) {}
   invalidate(): void { this.revision++; }
   dispose(): void { this.disposed = true; this.invalidate(); }
   /** Only a sealed owner can promise that no new work will join this drain. */
@@ -56,9 +58,9 @@ export class SourceNavigator<File> {
   // The lexical result route uses the same exact-original and editor checks;
   // Graph, retained history and other callers retain the strict shared fence.
   openBasic(hit: EvidenceHit): Promise<void> {
-    return this.openTracked(hit, this.basicFence);
+    return this.openTracked(hit, this.basicFence, undefined, true);
   }
-  private openTracked(hit: EvidenceHit, fence: () => boolean, authority?: NavigationAuthority): Promise<void> {
+  private openTracked(hit: EvidenceHit, fence: () => boolean, authority?: NavigationAuthority, basic=false): Promise<void> {
     if (this.disposed) return Promise.reject(new StandaloneError('NAVIGATION_REJECTED'));
     // Reserve before any fence, native accessor or authority callback can reenter.
     if (!this.physical) {
@@ -68,20 +70,22 @@ export class SourceNavigator<File> {
     }
     const slot = this.physical;
     slot.count++;
-    return this.openVerified(hit, fence, authority).finally(() => {
+    return this.openVerified(hit, fence, authority,basic).finally(() => {
       if (--slot.count === 0) {
         if (this.physical === slot) this.physical = undefined;
         slot.finish();
       }
     });
   }
-  private async openVerified(hit: EvidenceHit, fence: () => boolean, authority?: NavigationAuthority): Promise<void> {
+  private async openVerified(hit: EvidenceHit, fence: () => boolean, authority?: NavigationAuthority, basic=false): Promise<void> {
     if (this.disposed || fence()) throw new StandaloneError('NAVIGATION_REJECTED');
     authority?.current();
     // Snapshot caller-owned evidence before crossing an asynchronous boundary.
     const value = structuredClone(hit);
     const revision = ++this.revision;
-    const file = validPath(value.sourceId) ? this.port.exact(value.sourceId) : null;
+    const native=basic&&value.sourceLocators?.length===1&&value.sourceLocators[0]?.locatorKind!=='markdown'
+      &&!!value.sourceFormat&&validDocumentPath(value.sourceId)&&!validPath(value.sourceId);
+    const file = (native||validPath(value.sourceId)) ? this.port.exact(value.sourceId) : null;
     const current = (): boolean => !this.disposed && !fence() && revision === this.revision;
     const guard = (): void => {
       if (!file || !current() || this.port.exact(value.sourceId) !== file || !current())
@@ -91,6 +95,14 @@ export class SourceNavigator<File> {
       if (!current() || this.port.exact(value.sourceId) !== file || !current())
         throw new StandaloneError('NAVIGATION_REJECTED');
     };
+    if(native){
+      if(!this.verifyAttachment||!this.port.openAttachment)throw new StandaloneError('NAVIGATION_REJECTED');
+      const verify=async()=>{guard();await this.verifyAttachment!(value);guard();};
+      await verify();guard();
+      await this.port.openAttachment(file!,guard);guard();
+      await verify();guard();
+      return;
+    }
     const read = async (): Promise<VerifiedSpan> => {
       guard();
       const bytes = await this.provider.read(value.sourceId);

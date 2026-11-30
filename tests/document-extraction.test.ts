@@ -27,3 +27,15 @@ test('source-only contract accepts PDF/DOCX native evidence without model or chu
     assert.throws(()=>parseExtractionFrame(canonicalFrame({...reply,status:'failed'},MAX_RESPONSE),req));
   }
 });
+
+test('P1 runtime identity reply is bound to the exact nonce and carries no source request',async()=>{
+  const {identityRequest,parseIdentityFrame}=await import('../plugin/src/advanced/extraction-protocol');
+  const req={protocolVersion:5 as const,requestId:'a'.repeat(48),operation:'identity' as const,deadlineUnixMs:1};
+  const {deadlineUnixMs,...base}=req;
+  const reply={...base,status:'ok',buildId:'b'.repeat(64),runtimeId:'c'.repeat(64)};
+  assert.ok(identityRequest(req).length);
+  assert.deepEqual(parseIdentityFrame(canonicalFrame(reply,1024),req),{buildId:reply.buildId,runtimeId:reply.runtimeId});
+  for(const invalid of [{...reply,requestId:'d'.repeat(48)},{...reply,source:'untrusted'},
+    {...reply,buildId:'invalid'},{...reply,status:'failed'},{...reply,status:'failed',buildId:null,runtimeId:null}])
+    assert.throws(()=>parseIdentityFrame(canonicalFrame(invalid,1024),req));
+});

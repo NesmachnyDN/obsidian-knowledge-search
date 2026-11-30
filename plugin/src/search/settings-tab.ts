@@ -9,7 +9,8 @@ import { renderProviderSettings, refreshProviderOperationStatus, type AiDrafts, 
 import { translateSettings, formatSettings, localizeSettingsState, type SettingsDisplayState } from './settings-i18n';
 import { applySettingsLayout, restoreSettingsFocus, settingsDisclosure } from './settings-layout';
 import { advancedDraft, ingestionDraft, needsOcr, needsStructure, probeDraft, topKDraft } from './settings-draft';
-import type { IngestionConfig, SearchSettings } from './settings';
+import { validAttachmentSettings,type IngestionConfig,type SearchSettings } from './settings';
+import type { ExtractionConfig } from '../advanced/extraction-protocol';
 import { configuredGraph, parseGraphDraft } from './graph-settings';
 import type { SearchResponse } from '../standalone/contracts';
 import type { SearchStatus } from './status';
@@ -43,6 +44,7 @@ export class SearchSettingsTab extends PluginSettingTab {
   private graphDraft?: string;
   private advancedInput?: AdvancedConfig;
   private ingestionInput?: IngestionConfig;
+  private attachmentInput?:ExtractionConfig;
   private probeInput?: ProbeConfig;
   private readonly aiInputs: AiDrafts = {};
   private readonly openEditors = new Set<string>();
@@ -168,6 +170,32 @@ export class SearchSettingsTab extends PluginSettingTab {
     const section = heading(root, 'Documents');
     new Setting(section).setName(t('Local document processing (optional)'))
       .setDesc(t('Markdown search never depends on Python, OCR or structured extraction. PDF/DOCX/OCR readiness is not claimed by turning on a preference.'));
+    const attachment=this.attachmentInput??structuredClone(this.current().attachments??{enabled:false,interpreter:'',entry:''});
+    new Setting(section).setName(t('Native document text search'))
+      .setDesc(t('Optional local PDF/DOCX text in the same lexical search. Scan OCR unavailable; AI and legacy ingestion are not admitted together with this mode.'));
+    const native=settingsDisclosure(section,this.openEditors,'native-documents',
+      'Native document runtime','Configure native document search',()=>{this.attachmentInput=attachment;}).form;
+    const nativeError=alert(native);
+    new Setting(native).setName(t('Enable native document search after Save')).addToggle(toggle=>toggle
+      .setValue(attachment.enabled).onChange(value=>{attachment.enabled=value;this.attachmentInput=attachment;}));
+    for(const [key,title] of [['interpreter','Trusted local Python interpreter'],
+      ['entry','Extraction script (document_extraction.py)']] as const){
+      new Setting(native).setName(t(title)).addText(text=>{
+        text.inputEl.setAttribute('aria-label',t(title));
+        return text.setValue(attachment[key]).onChange(value=>{attachment[key]=value;this.attachmentInput=attachment;});
+      });
+    }
+    new Setting(native).setName(t('Native document setup draft'))
+      .addButton(button=>button.setButtonText(t('Save setup')).onClick(async()=>{
+        if(!validAttachmentSettings(attachment)||attachment.enabled&&this.current().ingestion.enabled){
+          nativeError.textContent=t('Use an existing trusted local runtime and disable legacy ingestion first.');return;
+        }
+        if(await this.commit(settings=>{settings.attachments={...attachment};},nativeError)){
+          this.attachmentInput=undefined;this.openEditors.delete('native-documents');this.display('native-documents');
+        }
+      })).addButton(button=>button.setButtonText(t('Cancel')).onClick(()=>{
+        this.attachmentInput=undefined;this.openEditors.delete('native-documents');this.display('native-documents');
+      }));
     const ingest = this.ingestionStatus?.();
     new Setting(section).setName(t('Last processing state'))
       .setDesc(f('{status}; format: {format}; error: {error}. Not proof of search readiness.', {

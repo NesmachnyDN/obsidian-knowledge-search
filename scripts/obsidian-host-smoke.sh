@@ -9,6 +9,21 @@ for bin in "$app" "$cli"; do
   test -x "$bin" || { echo "HOST_SMOKE_UNAVAILABLE: Obsidian binary missing" >&2; exit 2; }
 done
 command -v xvfb-run >/dev/null || { echo "HOST_SMOKE_UNAVAILABLE: xvfb-run missing" >&2; exit 2; }
+# P1 native document text candidate: real UID, direct socket denial plus
+# independently bounded parser units; never combine with other host scenarios.
+if [[ "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then
+  [[ -n "${OKS_STANDALONE_PACKAGE_DIR:-}" && -z "${OKS_STANDALONE_PREVIOUS_PACKAGE_DIR:-}" &&
+     "${OKS_HOST_NO_ROUTE:-0}" == 0 && "${OKS_NATIVE_SCOPE_TEST:-0}" == 0 &&
+     "${OKS_POLICY_2E3A_TEST:-0}" == 0 && "${OKS_AI_RERANK_TEST:-0}" == 0 &&
+     "${OKS_NATIVE_CHAT_TEST:-0}" == 0 && "${OKS_06B_GRAPH_TEST:-0}" == 0 &&
+     "${OKS_ADVANCED_HEALTH_TEST:-0}" == 0 && "${OKS_ADVANCED_INGESTION_TEST:-0}" == 0 &&
+     "${OKS_ADVANCED_RETRIEVAL_TEST:-0}" == 0 && "${OKS_06UX_TEST:-0}" == 0 &&
+     "${OKS_06UX_L10N_SWITCH_TEST:-0}" == 0 && "${OKS_06UX_L10N_RU_TEST:-0}" == 0 ]] ||
+    { echo "HOST_SMOKE_FAILURE: P1 requires separate verified package and direct-IP denial mode" >&2; exit 2; }
+  : "${OKS_P1_PYTHON:?explicit existing verified interpreter required}"
+  export OKS_P1_NATIVE_TEST OKS_P1_PYTHON
+  umask 077
+fi
 # Native hard scope acceptance must be a separate no-route synthetic profile.
 if [[ "${OKS_NATIVE_SCOPE_TEST:-0}" == 1 ]]; then
   [[ "${OKS_HOST_NO_ROUTE:-0}" == 1 && -z "${OKS_STANDALONE_PREVIOUS_PACKAGE_DIR:-}" &&
@@ -146,6 +161,13 @@ for asset in main.js manifest.json standalone-worker.js; do
 done
 printf '%s\n' '["oks-synthetic-evidence"]' > "$tmp/vault/.obsidian/community-plugins.json"
 printf '%s\n' '{"safeMode":false}' > "$tmp/vault/.obsidian/app.json"
+if [[ "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then
+  for name in m11.md m12.md b11.pdf b12.docx b13.pdf b14.pdf b15.docx n15.pdf; do
+    cp "$repo/benchmarks/multiformat/fixtures-p1-documents/$name" "$tmp/vault/$name"
+  done
+  cp "$tmp/vault/b11.pdf" "$tmp/vault/hidden.pdf"
+  printf '%s\n' '---' 'project: synthetic' '---' '[[b11.pdf]]' '![[b12.docx]]' > "$tmp/vault/card.md"
+fi
 # Separate opt-in tests use *only* synthetic sources and existing local artifacts.
 if [[ "${OKS_ADVANCED_INGESTION_TEST:-0}" == 1 || "${OKS_ADVANCED_RETRIEVAL_TEST:-0}" == 1 ]]; then
   : "${OKS_05C_PYTHON:?set trusted offline test interpreter}"
@@ -165,6 +187,10 @@ fi
 export XDG_RUNTIME_DIR="$tmp/runtime" XDG_SESSION_TYPE=x11 ELECTRON_OZONE_PLATFORM_HINT=x11
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+if [[ "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then
+  test -S "/run/user/$(id -u)/bus" || { echo "HOST_SMOKE_FAILURE: user manager unavailable" >&2; exit 2; }
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+fi
 ru_visual_dir="${OKS_06UX_L10N_RU_VISUAL_DIR:-}"
 if [[ -n "$ru_visual_dir" ]]; then
   [[ "$ru_visual_dir" = /* && ! -e "$ru_visual_dir" && ! -L "$ru_visual_dir" &&
@@ -207,7 +233,7 @@ fi
 if [[ "${OKS_HOST_NO_ROUTE:-0}" == 1 ]]; then
   command -v unshare >/dev/null || { echo "HOST_SMOKE_UNAVAILABLE: unshare missing" >&2; exit 2; }
   host_isolation=(unshare -Urn --)
-elif [[ "${OKS_POLICY_2E3A_NO_IP:-0}" == 1 ]]; then
+elif [[ "${OKS_POLICY_2E3A_NO_IP:-0}" == 1 || "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then
   host_isolation=(python3 -I -B "$repo/scripts/obsidian-lifecycle-no-ip.py" --)
 fi
 env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolation[@]}" xvfb-run -a -e "$tmp/display.log" -s '-screen 0 1280x800x24' bash -c '
@@ -260,8 +286,24 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
   timeout 8s "$cli" plugins:restrict off >/dev/null
   sleep 3
   initial="$(timeout 8s "$cli" eval "code=JSON.stringify({plugin:!!app.plugins.plugins[\"oks-synthetic-evidence\"],status:app.plugins.plugins[\"oks-synthetic-evidence\"]?.standalone?.status(),error:app.plugins.plugins[\"oks-synthetic-evidence\"]?.standaloneError})")"
-  [[ "$initial" == *"\"status\":\"ready\""* && "$initial" == *"\"sources\":2"* ]] ||
+  expected_sources=2
+  if [[ "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then expected_sources=5; fi
+  [[ "$initial" == *"\"status\":\"ready\""* && "$initial" == *"\"sources\":$expected_sources"* ]] ||
     { printf "HOST_SMOKE_FAILURE: native plugin not indexed; result=%s\n" "$initial" >&2; exit 1; }
+  if [[ "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then
+    python3 -I -B "$repo/scripts/obsidian-lifecycle-no-ip.py" --verify-inherited
+    p1="$(timeout 145s "$cli" eval "code=$(cat "$repo/scripts/obsidian-p1-native-smoke.js")(\"initial\")")"
+    [[ "$p1" == *"OBSIDIAN_P1_NATIVE_PASS: initial"* ]] ||
+      { echo "HOST_SMOKE_FAILURE: P1 native candidate ($p1)" >&2; exit 1; }
+    printf "%s\n" "$p1"
+    timeout 8s "$cli" plugin:reload id=oks-synthetic-evidence >/dev/null
+    sleep 3
+    p1="$(timeout 80s "$cli" eval "code=$(cat "$repo/scripts/obsidian-p1-native-smoke.js")(\"reload\")")"
+    [[ "$p1" == *"OBSIDIAN_P1_NATIVE_PASS: reload"* ]] ||
+      { echo "HOST_SMOKE_FAILURE: P1 native reload ($p1)" >&2; exit 1; }
+    printf "%s\n" "$p1"
+    exit 0
+  fi
   if [[ "${OKS_NATIVE_SCOPE_TEST:-0}" == 1 ]]; then
     printf "OBSIDIAN_NATIVE_SCOPE_HOST: version=%s
 " "$version"

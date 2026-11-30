@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { BOUNDS, SCHEMA, PROTOCOL, StandaloneError } from './shared';
+import type { AttachmentCardRef } from './attachment-cards';
 import { validateAttachmentDocument, type AttachmentSourceVersion, type NativeParsedBlock, type NativeLocator } from './native-document';
 export { BOUNDS, SCHEMA, PROTOCOL, StandaloneError } from './shared';
 
@@ -51,6 +52,7 @@ export type EvidenceHit = {
   retrievalMode: 'lexical'; indexGenerationId: string; score: number;
   headings: string[]; wikiLinks: string[]; properties: TypedProperty[];
   sourceFormat?:'pdf'|'docx'; attachmentStatus?:ExtractionStatus;
+  linkedCards?:AttachmentCardRef[]; linkedCardsOmitted?:number;
 };
 export type SearchResponse = {
   protocolVersion: typeof PROTOCOL; requestId: string; requestedMode: SearchRequest['requestedMode'];

@@ -29,11 +29,17 @@ function nativeLocator(loc:IngestLocator):NativeLocator{
   if(loc.locatorKind==='markdown'||[loc.byteStart,loc.byteEnd,loc.charStart,loc.charEnd,loc.lineStart,loc.lineEnd].some(v=>v!==null))invalid();
   return {...structuredClone(loc),locatorVersion:NATIVE_LOCATOR_VERSION} as NativeLocator;
 }
+// Cache snapshots use canonical key order; a fresh route must have exactly the
+// same representation in the existing JSON-based generation identity.
+function stableIdentity(identity:AttachmentIdentity):AttachmentIdentity{
+  const {schema,profileId,optionsDigest,buildId,runtimeId}=identity;
+  return {schema,profileId,optionsDigest,buildId,runtimeId};
+}
 function projected(source:IngestSource,identity:AttachmentIdentity):AttachmentSourceVersion{
   if(source.sourceType==='markdown'||source.profileId!==identity.profileId||source.properties.length||source.wikiLinks.length
     ||source.blocks.length>BOUNDS.blocksPerSource)invalid();
   return {...source,sourceType:source.sourceType as 'pdf'|'docx',profileId:identity.profileId,
-    properties:[],wikiLinks:[],attachmentIdentity:structuredClone(identity),
+    properties:[],wikiLinks:[],attachmentIdentity:stableIdentity(identity),
     blocks:source.blocks.map(block=>{
       if(block.wikiLinks.length)invalid();
       return {...structuredClone(block),locator:nativeLocator(block.locator),
@@ -49,7 +55,7 @@ export function attachmentDocument(entry:CachedExtraction,rootId:string,raw:Uint
     const failed:AttachmentSourceVersion={sourceId:entry.sourceId,vaultRelativePath:entry.sourceId,sha256:entry.sha256,
       sourceType:type,scopeId:rootId,extractionStatus:reply.status,profileId:entry.identity.profileId,
       properties:[],wikiLinks:[],diagnostics:[reply.error??'EXTRACTION_FAILED'],blocks:[],pageCount:null,
-      attachmentIdentity:structuredClone(entry.identity)};
+      attachmentIdentity:stableIdentity(entry.identity)};
     validateAttachmentDocument(failed,rootId);return failed;
   }
   const doc=projected(reply.source,entry.identity);

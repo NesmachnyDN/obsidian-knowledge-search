@@ -15,10 +15,10 @@ export type AttachmentPort=Readonly<{
   close():Promise<void>;
 }>;
 export function createAttachmentPort(root:TrustedVaultRoot,pluginId:string,config:ExtractionConfig,
-  buildId:string,runtimeId:string,runner=new AdvancedIngestRunner()):AttachmentPort {
+  buildId:string,runtimeId:string,runner=new AdvancedIngestRunner(),verified=false):AttachmentPort {
   const exact=Object.freeze({...config}),cache=new AttachmentExtractionCache(root,pluginId);
   let closed=false;
-  const adapter=runnerAttachmentExtractor(runner,exact,root);
+  const adapter=runnerAttachmentExtractor(runner,exact,root,undefined,verified?{buildId,runtimeId}:undefined);
   const identity=(path:string):AttachmentIdentity=>{
     const route=attachmentRoute(path);
     if(closed||!exact.enabled||!route)throw new StandaloneError('CAPABILITY_UNAVAILABLE');
@@ -57,5 +57,37 @@ export function createAttachmentPort(root:TrustedVaultRoot,pluginId:string,confi
         throw new StandaloneError('EVIDENCE_INCOMPLETE');
     },
     async close(){closed=true;await runner.stop();},
+  });
+}
+
+/** Production-host candidate: lazily admit actual local code and dependency
+ * identity, without delaying Markdown startup or requiring OCR/tokenizer. */
+export function createVerifiedAttachmentPort(root:TrustedVaultRoot,pluginId:string,
+  config:ExtractionConfig,runner=new AdvancedIngestRunner()):AttachmentPort{
+  const exact=Object.freeze({...config});
+  let port:AttachmentPort|undefined,closed=false,failed=false;
+  return Object.freeze({
+    async parse(path,raw,authority,signal){
+      if(closed||failed||signal.aborted||!authority.current()||!authority.allows(path))
+        throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
+      if(!port){
+        let drain:Promise<void>|undefined;
+        const retire=()=>{drain??=runner.stop();void drain.catch(()=>{});};
+        signal.addEventListener('abort',retire,{once:true});
+        try{
+          const identity=await runner.verifyExtractionRuntime(exact);
+          if(closed||signal.aborted||!authority.current()||!authority.allows(path))
+            throw new StandaloneError('SOURCE_CHANGED');
+          port=createAttachmentPort(root,pluginId,exact,identity.buildId,identity.runtimeId,runner,true);
+        }catch(error){if(!signal.aborted&&!closed)failed=true;throw error;}
+        finally{signal.removeEventListener('abort',retire);if(drain)await drain;}
+      }
+      return port.parse(path,raw,authority,signal);
+    },
+    async verify(doc,raw,authority){
+      if(closed||!port)throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
+      await port.verify(doc,raw,authority);
+    },
+    async close(){closed=true;if(port)await port.close();else await runner.stop();},
   });
 }

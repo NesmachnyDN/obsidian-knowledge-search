@@ -6,7 +6,7 @@ import { isDigest, isRecord, StandaloneError, validVaultRelativePath } from './c
 import { privateIndexPath } from './source';
 import { canonical, canonicalFrame, MAX_RESPONSE } from '../advanced/protocol';
 import { parseExtractionFrame, type ExtractionConfig, type ExtractionProfile,
-  type ExtractionReply, type ExtractionRequest } from '../advanced/extraction-protocol';
+  type ExtractionReply, type ExtractionRequest,type RuntimeIdentity } from '../advanced/extraction-protocol';
 import { verifyProvenance } from '../advanced/provenance';
 import { readSource, type TrustedVaultRoot } from '../advanced/source';
 import { AdvancedIngestRunner } from '../advanced/runner';
@@ -31,8 +31,8 @@ export function attachmentRoute(path:string):AttachmentRoute|null{
   return null;
 }
 export function runnerAttachmentExtractor(runner:AdvancedIngestRunner,config:ExtractionConfig,
-  root:TrustedVaultRoot,deadlineMs?:number):AttachmentExtractor{
-  return Object.freeze({extract:input=>runner.extract(config,root,input.sourceId,input.sha256,input.profileId,deadlineMs)});
+  root:TrustedVaultRoot,deadlineMs?:number,identity?:RuntimeIdentity):AttachmentExtractor{
+  return Object.freeze({extract:input=>runner.extract(config,root,input.sourceId,input.sha256,input.profileId,deadlineMs,identity)});
 }
 function current(authority:AttachmentAuthority,path:string):void{
   if(authority.current()!==true||authority.allows(path)!==true||authority.current()!==true)

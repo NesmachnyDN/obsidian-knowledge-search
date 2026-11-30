@@ -7,7 +7,8 @@ import { dirname, join } from 'node:path';
 import { modelRequest, parseModelFrame, ModelError, type ModelReply, type ModelRequest } from './model-protocol';
 import { checkedPath } from './health';
 import { extractionRequest, parseExtractionFrame, EXTRACTION_VERSION, type ExtractionConfig,
-  type ExtractionRequest, type ExtractionReply, type ExtractionProfile } from './extraction-protocol';
+  type ExtractionRequest, type ExtractionReply, type ExtractionProfile,
+  identityRequest,parseIdentityFrame,type IdentityRequest,type RuntimeIdentity } from './extraction-protocol';
 import { canonicalFrame, IngestError, INGEST_VERSION, MAX_REQUEST, MAX_RESPONSE,
   parseIngestFrame, validRequest, type IngestRequest, type IngestResponse,
   type IngestProfile } from './protocol';
@@ -100,12 +101,20 @@ export class AdvancedIngestRunner {
   }
   /** Same physical admission slot and retirement owner, but no tokenizer or model. */
   async extract(config:ExtractionConfig,root:TrustedVaultRoot,sourcePath:string,
-    sha256:string,profileId:ExtractionProfile,deadlineMs=UNIT_LIMIT):Promise<ExtractionReply> {
+    sha256:string,profileId:ExtractionProfile,deadlineMs=UNIT_LIMIT,identity?:RuntimeIdentity):Promise<ExtractionReply> {
     return this.runDocument(config,deadlineMs,()=>{
       const request:ExtractionRequest={protocolVersion:EXTRACTION_VERSION,operation:'extract',
         requestId:randomBytes(24).toString('hex'),rootPath:root.path,scopeId:root.id,
-        sourcePath,expectedSha256:sha256,profileId,deadlineUnixMs:Date.now()+deadlineMs};
+        sourcePath,expectedSha256:sha256,profileId,deadlineUnixMs:Date.now()+deadlineMs,...identity};
       return {payload:extractionRequest(request),parse:(b:Buffer)=>parseExtractionFrame(b,request)};
+    });
+  }
+  /** No Vault path or original bytes enter the runtime preflight. */
+  async verifyExtractionRuntime(config:ExtractionConfig,deadlineMs=UNIT_LIMIT):Promise<RuntimeIdentity>{
+    return this.runDocument(config,deadlineMs,()=>{
+      const request:IdentityRequest={protocolVersion:5,requestId:randomBytes(24).toString('hex'),
+        operation:'identity',deadlineUnixMs:Date.now()+deadlineMs};
+      return {payload:identityRequest(request),parse:(b:Buffer)=>parseIdentityFrame(b,request)};
     });
   }
   private async runDocument<R>(config:ExtractionConfig,deadlineMs:number,
