@@ -13,7 +13,8 @@ test('P1 attachment card requires an authored, resolved, authorized link and kee
   const denied=parseMarkdown('excluded.md',raw,rootId);
   const fenced=parseMarkdown('fenced.md',Buffer.from('```\n[[a.pdf]]\n```'),rootId);
   const comment=parseMarkdown('comment.md',Buffer.from('%%\n[[a.pdf]]\n%%'),rootId);
-  const refs=collectAttachmentCards([attachment,card,denied,fenced,comment],resolve,path=>path!=='excluded.md',null);
+  const htmlCommentEnd=parseMarkdown('html-end.md',Buffer.from('--!>\n[[a.pdf]]'),rootId);
+  const refs=collectAttachmentCards([attachment,card,denied,fenced,comment,htmlCommentEnd],resolve,path=>path!=='excluded.md',null);
   const rows=refs.get('a.pdf')!;
   assert.deepEqual(rows.map(row=>row.ref.sourceId),['card.md']);
   assert.equal(rows[0]!.ref.properties[0]?.value,'test');

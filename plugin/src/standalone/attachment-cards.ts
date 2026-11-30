@@ -29,7 +29,7 @@ export function collectAttachmentCards(docs:readonly SourceVersion[],resolve:Att
     if(card.sourceType!=='markdown'||!['ok','partial'].includes(card.extractionStatus)
       ||!allowed(card.sourceId)||(scope&&!scope.has(card.sourceId)))continue;
     // Do not infer standalone links inside unsupported multiline markup.
-    if(card.blocks.some(block=>/%%|<!--|-->|<\/?(?:script|style|pre)\b/i.test(block.originalText))
+    if(card.blocks.some(block=>/%%|<!--|--!?>|<\/?(?:script|style|pre)\b/i.test(block.originalText))
       ||card.diagnostics.includes('unterminated-front-matter'))continue;
     let fence:string|null=null;
     const seen=new Set<string>();
