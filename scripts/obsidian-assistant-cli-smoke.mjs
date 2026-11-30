@@ -20,6 +20,17 @@ function run(operation,args=[],expected=[0,6]){
 }
 const search=(query,args=[],expected)=>run('search',['--query',query,...args],expected);
 const ids=result=>[...new Set(result.envelope.value.response.hits.map(hit=>hit.sourceId))].sort();
+const transientCodes=new Set(['SUPERSEDED','SOURCE_STALE','SOURCE_CHANGED','INDEX_UNAVAILABLE','SEARCH_SCOPE_INVALID','SCOPE_CHANGED','RECONCILING','LIFECYCLE_INVALID','CANCELLED','BUSY','INDEX_PUBLICATION_UNCERTAIN']);
+function transitionSearch(query,args=[]){
+  const r=search(query,args,[0,5,6]);
+  if(r.exit===5){
+    const response=r.envelope.value?.response;
+    assert(transientCodes.has(response?.error??r.envelope.error),'UNEXPECTED_TRANSITION_ERROR_'+(response?.error??r.envelope.error));
+    if(r.envelope.ok)assert(response.status==='failed'&&response.executedMode==='none'&&response.hits.length===0,'FAILED_WITH_EVIDENCE');
+  }
+  return r;
+}
+const transitionIds=r=>r.exit===5?[]:ids(r);
 function evalHost(code){
   const child=spawnSync(cli,['vault=oks04a','eval','code='+code],{env,encoding:'utf8',timeout:12000});
   assert.equal(child.status,0,'HOST_EVAL');
@@ -64,8 +75,8 @@ const renamed=join(vault,'current','assistant-renamed.md');
 const eventually=(query,expectedPath)=>{
   const deadline=Date.now()+14000;
   while(Date.now()<deadline){
-    const r=search(query);
-    if(ids(r).includes(expectedPath))return r;
+    const r=transitionSearch(query);
+    if(r.exit!==5&&ids(r).includes(expectedPath))return r;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,120);
   }
   assert.fail('LIFECYCLE_NOT_READY');
@@ -76,17 +87,31 @@ const clipped=search('CLI-FRESH-100',['--max-excerpt-bytes','128'],[6]);
 assert.equal(clipped.envelope.value.output.excerptOmissions,1);
 assert.deepEqual(ids(clipped),[]);
 writeFileSync(path,'CLI-FRESH-200\n');
-assert.deepEqual(ids(search('CLI-FRESH-100')),[],'STALE_MODIFY');
+assert.deepEqual(transitionIds(transitionSearch('CLI-FRESH-100')),[],'STALE_MODIFY');
 eventually('CLI-FRESH-200','current/assistant-lifecycle.md');
 renameSync(path,renamed);
-assert(!ids(search('CLI-FRESH-200')).includes('current/assistant-lifecycle.md'),'STALE_RENAME');
+assert(!transitionIds(transitionSearch('CLI-FRESH-200')).includes('current/assistant-lifecycle.md'),'STALE_RENAME');
 eventually('CLI-FRESH-200','current/assistant-renamed.md');
 unlinkSync(renamed);
-assert.deepEqual(ids(search('CLI-FRESH-200')),[],'STALE_DELETE');
+assert.deepEqual(transitionIds(transitionSearch('CLI-FRESH-200')),[],'STALE_DELETE');
 evalHost('(async()=>{await app.vault.setConfig("userIgnoreFilters",["hidden.pdf","other/decision.md"]);return JSON.stringify(true)})()');
-assert.deepEqual(ids(search('ARCH-CLI-921',['--folder','other'])),[],'SCOPE_CHANGED');
-const final=run('status',[ ],[0,5,6]);
+assert.deepEqual(transitionIds(transitionSearch('ARCH-CLI-921',['--folder','other'])),[],'SCOPE_CHANGED');
+eventually('ARCH-CLI-921','current/decision.md');
+assert.deepEqual(ids(search('ARCH-CLI-921',['--folder','other'])),[],'SCOPE_RECOVERY');
+assert.deepEqual(ids(search('CLI-FRESH-200')),[],'DELETE_RECOVERY');
+const final=run('status',[],[0,6]);
 assert(final.envelope.ok,'FINAL_STATUS');
+// Disable the document profile only in this disposable Vault, then disable OKS.
+evalHost('(async()=>{const p=app.plugins.plugins["oks-synthetic-evidence"];await p.updateSettings({...p.settings,attachments:{...p.settings.attachments,enabled:false}});return JSON.stringify(true)})()');
+eventually('ARCH-CLI-921','current/decision.md');
+const noRuntime=search('CIRCUIT-440',['--format','pdf'],[5]);
+assert.equal(noRuntime.envelope.value.response.error,'CAPABILITY_UNAVAILABLE');
+assert.deepEqual(ids(noRuntime),[]);
+evalHost('(async()=>{const p=app.plugins.plugins["oks-synthetic-evidence"];await p.updateSettings({...p.settings,enabled:false});return JSON.stringify(true)})()');
+const disabled=run('status',[],[5]);
+assert(disabled.envelope.ok&&disabled.envelope.value.status==='unavailable'&&!disabled.envelope.value.enabled,'DISABLED_STATUS');
+const disabledSearch=search('ARCH-CLI-921',[],[5]);
+assert(!disabledSearch.envelope.ok&&disabledSearch.envelope.error==='DISABLED','DISABLED_SEARCH');
 console.log('OBSIDIAN_P1_ASSISTANT_CLI_PASS: '+JSON.stringify({mixedSources:8,judgmentSources:8,
   firstMs:Math.round(first.ms),warmMs:Math.round(warm.ms),jsonBytes:first.bytes,calls,apiParity:true,
   bounded:true,typedFilters:true,staleSuppression:true,hardScope:true,generationStable:first.envelope.value.response.indexGenerationId===warm.envelope.value.response.indexGenerationId}));
