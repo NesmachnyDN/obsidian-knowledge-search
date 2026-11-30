@@ -160,8 +160,33 @@
   if(phase==='restart'){
     let p=await ready();nativeParity();await expect(p,allowed);await checkReader(p);
     await preview(p,names[0],false);await preview(p,names[5],true);
+    // Local read-only Settings interaction on the disposable Markdown file.
+    const source=app.vault.getAbstractFileByPath(names[5]),original=await app.vault.read(source);
+    app.setting.open();await delay(400);app.setting.openTabById(p.manifest.id);await delay(400);
+    try{
+      const section=()=>[...app.setting.activeTab.containerEl.querySelectorAll('section')].find(el=>
+        ['Read-only processing policy','Политика обработки без изменения заметок'].includes(el.getAttribute('aria-label')));
+      const action=()=>[...section().querySelectorAll('button')].find(el=>
+        ['Preview active note','Проверить активную заметку'].includes(el.textContent));
+      const edit=decision=>{
+        const draft=section()?.querySelector('textarea');assert(draft,'POLICY_UI_DRAFT');
+        draft.value=JSON.stringify({...policy,verifiedAbsent:decision});
+        draft.dispatchEvent(new Event('input',{bubbles:true}));
+      };
+      const expectDecision=async reason=>{
+        const button=action();assert(button,'POLICY_UI_BUTTON');button.click();
+        for(let i=0;i<80&&!section()?.textContent.includes(reason);i++)await delay(50);
+        assert(section()?.textContent.includes(reason),'POLICY_UI_'+reason);
+      };
+      assert(section(),'POLICY_UI_SECTION');
+      edit('denied');await expectDecision('default-denied');
+      edit('eligible');assert(!section().textContent.includes('default-denied'),'POLICY_UI_CLEAR_OLD');
+      await expectDecision('eligible-absent');
+      edit('denied');assert(!section().textContent.includes('eligible-absent'),'POLICY_UI_CLEAR_ELIGIBLE');
+      assert(await app.vault.read(source)===original,'POLICY_UI_ORIGINAL_UNCHANGED');
+    }finally{app.setting.close();}
     const prior=p.standalone;await set([]);p=await ready(prior);await expect(p,[...names].sort());
-    return 'OBSIDIAN_NATIVE_SCOPE_RESTART_PASS: persisted native restriction recovered generation and newly eligible originals';
+    return 'OBSIDIAN_NATIVE_SCOPE_RESTART_PASS: persisted native restriction recovered generation and newly eligible originals; settings UI local read-only preview and draft invalidation';
   }
   throw Error('HS_NATIVE_UNKNOWN_PHASE');
 })
