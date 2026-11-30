@@ -28,7 +28,7 @@ import { createVerifiedAttachmentPort,type AttachmentPort } from './standalone/a
 import { BoundedVaultReader, privateIndexPath } from './standalone/source';
 import { GenerationStore } from './standalone/storage';
 import { WorkerMarkdownParser } from './standalone/worker';
-import { hash, StandaloneError, type EvidenceHit } from './standalone/contracts';
+import { hash, StandaloneError, validDocumentPath, type EvidenceHit } from './standalone/contracts';
 import { join, resolve } from 'node:path';
 import { SearchController, StandaloneApi } from './search/controller';
 import { purgeDerivedIndex } from './search/purge';
@@ -931,7 +931,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
       const live=()=>valid()&&this.nativeExclusions===exclusions&&exclusions!.scope.current();
       const documentConfig=this.settings.attachments?.enabled?structuredClone(this.settings.attachments):undefined;
       const provider=await BoundedVaultReader.openWithScope(root,
-        ()=>documentConfig?this.app.vault.getFiles().filter(file=>/\.(md|pdf|docx)$/i.test(file.path)).map(file=>file.path)
+        ()=>documentConfig?this.app.vault.getFiles().filter(file=>validDocumentPath(file.path)).map(file=>file.path)
           :this.app.vault.getMarkdownFiles().map(file=>file.path),exclusions.scope,!!documentConfig);
       if(!live())return;
       this.rootId=provider.rootId;

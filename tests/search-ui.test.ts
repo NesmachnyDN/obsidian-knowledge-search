@@ -129,6 +129,16 @@ test('diagnostics reconstruct allowlisted metadata and reject injected source/pa
   assert.equal(status.error, 'INTERNAL_FAILURE'); assert.equal(status.maintenanceWarning, 'INTERNAL_FAILURE');
   assert.equal(JSON.parse(output).generationId, hash('generation'));
 });
+test('attachment diagnostics preserve and sanitize every admitted coverage format',()=>{
+  const counts={ok:1,partial:0,empty:0,failed:0,unsupported:0,unavailable:0};
+  const attachmentCoverage={pdf:counts,docx:counts,xlsx:counts,pptx:counts,archimate:counts,csv:counts,txt:counts,ocr:'unavailable' as const};
+  const status=statusSnapshot({...state(),attachmentCoverage},true,false,null);
+  const value=JSON.parse(diagnostics(status));
+  for(const format of ['pdf','docx','xlsx','pptx','archimate','csv','txt'])assert.equal(value.attachmentCoverage[format].ok,1);
+  assert.equal(value.attachmentCoverage.ocr,'unavailable');
+  const poisoned=statusSnapshot({...state(),attachmentCoverage:{...attachmentCoverage,xlsx:{...counts,ok:NaN}}},true,false,null);
+  assert.equal(JSON.parse(diagnostics(poisoned)).attachmentCoverage.xlsx.ok,0);
+});
 test('text rendering uses textContent only for malicious HTML and Markdown', () => {
   const events: string[] = [];
   const document = { createElement(tag: string) { events.push(tag); return {

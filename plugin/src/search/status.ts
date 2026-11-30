@@ -34,6 +34,11 @@ export function statusSnapshot(engine: EngineState | undefined, enabled: boolean
   const safeCoverage=coverage?{
     pdf:Object.fromEntries(['ok','partial','empty','failed','unsupported','unavailable'].map(key=>[key,count(coverage.pdf?.[key as keyof AttachmentCoverage['pdf']])])),
     docx:Object.fromEntries(['ok','partial','empty','failed','unsupported','unavailable'].map(key=>[key,count(coverage.docx?.[key as keyof AttachmentCoverage['docx']])])),
+    xlsx:Object.fromEntries(['ok','partial','empty','failed','unsupported','unavailable'].map(key=>[key,count(coverage.xlsx?.[key as keyof AttachmentCoverage['xlsx']])])),
+    pptx:Object.fromEntries(['ok','partial','empty','failed','unsupported','unavailable'].map(key=>[key,count(coverage.pptx?.[key as keyof AttachmentCoverage['pptx']])])),
+    archimate:Object.fromEntries(['ok','partial','empty','failed','unsupported','unavailable'].map(key=>[key,count(coverage.archimate?.[key as keyof AttachmentCoverage['archimate']])])),
+    csv:Object.fromEntries(['ok','partial','empty','failed','unsupported','unavailable'].map(key=>[key,count(coverage.csv?.[key as keyof AttachmentCoverage['csv']])])),
+    txt:Object.fromEntries(['ok','partial','empty','failed','unsupported','unavailable'].map(key=>[key,count(coverage.txt?.[key as keyof AttachmentCoverage['txt']])])),
     ocr:'unavailable',
   } as AttachmentCoverage:undefined;
   return { ...(safeCoverage?{attachmentCoverage:safeCoverage}:{}),status, generationId: isDigest(state.generationId) ? state.generationId : null,

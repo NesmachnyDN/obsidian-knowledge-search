@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { BOUNDS, SCHEMA, PROTOCOL, StandaloneError } from './shared';
+import { attachmentFormat, type AttachmentFormat } from './document-formats';
 import type { AttachmentCardRef } from './attachment-cards';
 import { validateAttachmentDocument, type AttachmentSourceVersion, type NativeParsedBlock, type NativeLocator } from './native-document';
 export { BOUNDS, SCHEMA, PROTOCOL, StandaloneError } from './shared';
@@ -51,7 +52,7 @@ export type EvidenceHit = {
   sourceLocators: LexicalLocator[]; rank: number; lexicalRank: number;
   retrievalMode: 'lexical'; indexGenerationId: string; score: number;
   headings: string[]; wikiLinks: string[]; properties: TypedProperty[];
-  sourceFormat?:'pdf'|'docx'; attachmentStatus?:ExtractionStatus;
+  sourceFormat?:AttachmentFormat; attachmentStatus?:ExtractionStatus;
   linkedCards?:AttachmentCardRef[]; linkedCardsOmitted?:number;
 };
 export type SearchResponse = {
@@ -75,7 +76,7 @@ export function validPath(path: unknown): path is string {
   return validVaultRelativePath(path) && path.toLowerCase().endsWith('.md');
 }
 export function validDocumentPath(path: unknown): path is string {
-  return validVaultRelativePath(path) && /\.(md|pdf|docx)$/i.test(path);
+  return validVaultRelativePath(path) && (validPath(path) || attachmentFormat(path) !== null);
 }
 export function markdownGeneration(value:IndexGeneration):boolean {
   return value.schemaVersion===SCHEMA && value.documents.every(doc=>doc.sourceType==='markdown');

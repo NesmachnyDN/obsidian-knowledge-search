@@ -12,9 +12,9 @@ if __name__ == "__main__":
 
 from engine import advanced_protocol as wire
 from engine.advanced_ingest import resource_preflight, check_deadline
+from engine.document_profiles import EXTRACTION_PROFILES as PROFILES
 
 VERSION = 5
-PROFILES = {"docling-docx-2.151.1": "docx", "docling-native-pdf-2.151.1": "pdf"}
 KEYS = {"protocolVersion", "requestId", "operation", "rootPath", "sourcePath",
         "scopeId", "expectedSha256", "profileId", "deadlineUnixMs"}
 

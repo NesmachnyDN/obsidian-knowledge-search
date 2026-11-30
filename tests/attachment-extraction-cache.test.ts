@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm, symlink, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { hash } from '../plugin/src/standalone/contracts';
+import { hash, validDocumentPath } from '../plugin/src/standalone/contracts';
 import { AttachmentExtractionCache, attachmentRoute, type AttachmentIdentity,
   type AttachmentExtractor } from '../plugin/src/standalone/attachment-extraction';
 import { trustedVaultRoot, type TrustedVaultRoot } from '../plugin/src/advanced/source';
@@ -33,10 +33,16 @@ async function fixture<T>(action:(root:TrustedVaultRoot,cache:AttachmentExtracti
     await rm(base,{recursive:true,force:true});
   }
 }
-test('P1.1b registry is limited to admitted native text PDF and DOCX',()=>{
+test('P1.3b registry and canonical document path gate admit exactly supported native formats',()=>{
   assert.equal(attachmentRoute('a.pdf')?.profileId,'docling-native-pdf-2.151.1');
   assert.equal(attachmentRoute('a.docx')?.profileId,'docling-docx-2.151.1');
-  for(const path of ['a.md','a.png','../a.pdf','.obsidian/a.pdf'])assert.equal(attachmentRoute(path),null);
+  for(const [path,profile] of [['a.xlsx','oks-xlsx-native-v1'],['a.pptx','oks-pptx-native-v1'],
+    ['a.archimate','oks-archimate-xml-v1'],['a.csv','oks-csv-native-v1'],['a.txt','oks-txt-native-v1']] as const)
+    assert.equal(attachmentRoute(path)?.profileId,profile);
+  for(const path of ['a.md','a.pdf','a.docx','a.xlsx','a.pptx','a.archimate','a.csv','a.txt'])assert.equal(validDocumentPath(path),true);
+  for(const path of ['a.png','a.exe','a.doc','a.zip','../a.pdf','.obsidian/a.pdf','a.PDF.exe']){
+    assert.equal(attachmentRoute(path),null);assert.equal(validDocumentPath(path),false);
+  }
 });
 test('P1.1b exact current source and compatible identity reuse across restart',async()=>{
   await fixture(async(root,cache)=>{

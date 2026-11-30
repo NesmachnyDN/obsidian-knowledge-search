@@ -11,6 +11,7 @@ import stat
 from zipfile import ZipFile
 
 from engine.document import ParsedDocument
+from engine.document_profiles import PRACTICAL_PROFILES
 from engine.native_document import furniture_kind, map_document
 from engine.scope import ScopedReader, Source
 
@@ -164,6 +165,9 @@ def extract_verified(source: Source, path: str, profile: str, tessdata=None, art
     if (type(source.data) is not bytes or len(source.data) > limits.input_bytes
             or sha256(source.data).hexdigest() != source.digest):
         raise ValueError('invalid verified source')
+    if profile in PRACTICAL_PROFILES:
+        from engine.practical_formats import extract as practical_extract
+        return practical_extract(source.data,path,source.digest,profile)
     if (profile == DOCX and not path.lower().endswith('.docx')
             or profile in (PDF, OCR, OCR_RUS_FIRST, STRUCTURED_PDF, STRUCTURED_SCAN) and not path.lower().endswith('.pdf')
             or profile not in (DOCX, PDF, OCR, OCR_RUS_FIRST, STRUCTURED_PDF, STRUCTURED_SCAN)):

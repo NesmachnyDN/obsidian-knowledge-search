@@ -1,16 +1,25 @@
 /** OKS-05C production ingestion v3. Not health v2 or Standalone search API v1. */
 import { createHash } from 'node:crypto';
 import { isDigest, validProperty } from '../standalone/contracts';
+import { formatForProfile, type AttachmentFormat, type ExtractionProfile } from '../standalone/document-formats';
 
 export const INGEST_VERSION = 3 as const;
 export const MAX_REQUEST = 8192;
 export const MAX_RESPONSE = 8 * 1024 * 1024;
 export type IngestStatus = 'ok' | 'partial' | 'empty' | 'failed' | 'unsupported';
-export type IngestProfile =
-  'oks-advanced-markdown-v1' | 'docling-docx-2.151.1' |
+type LegacyIngestProfile = 'oks-advanced-markdown-v1' | 'docling-docx-2.151.1' |
   'docling-native-pdf-2.151.1' | 'tesseract-cli-5.3.4-eng-rus' |
-  'docling-heron-tableformer-fast-2.151.1' |
-  'docling-heron-tableformer-fast-tesseract-2.151.1';
+  'docling-heron-tableformer-fast-2.151.1' | 'docling-heron-tableformer-fast-tesseract-2.151.1';
+export type IngestProfile = LegacyIngestProfile | ExtractionProfile;
+const LEGACY_PROFILES = Object.freeze({
+  'oks-advanced-markdown-v1':'markdown', 'docling-docx-2.151.1':'docx',
+  'docling-native-pdf-2.151.1':'pdf','tesseract-cli-5.3.4-eng-rus':'pdf',
+  'docling-heron-tableformer-fast-2.151.1':'pdf','docling-heron-tableformer-fast-tesseract-2.151.1':'pdf',
+} as const);
+function projectedFormat(profile:IngestProfile): 'markdown' | AttachmentFormat | null {
+  return formatForProfile(profile) ?? (Object.hasOwn(LEGACY_PROFILES,profile)
+    ? LEGACY_PROFILES[profile as LegacyIngestProfile] : null);
+}
 export type IngestRequest = {
   protocolVersion: typeof INGEST_VERSION; requestId: string; operation: 'ingest';
   rootPath: string; sourcePath: string; scopeId: string; expectedSha256: string;
@@ -39,7 +48,7 @@ export type IngestBlock = {
 };
 export type IngestSource = {
   sourceId: string; vaultRelativePath: string; sha256: string;
-  sourceType: 'markdown' | 'pdf' | 'docx'; scopeId: string; profileId: IngestProfile;
+  sourceType: 'markdown' | AttachmentFormat; scopeId: string; profileId: IngestProfile;
   extractionStatus: IngestStatus; properties: {key: string; valueType: string; value: unknown}[];
   wikiLinks: string[]; diagnostics: string[]; pageCount: number | null; blocks: IngestBlock[];
 };
@@ -143,17 +152,15 @@ export function validRequest(v: unknown): asserts v is IngestRequest {
     || v.operation !== 'ingest' || !/^[0-9a-f]{48}$/.test(String(v.requestId))
     || !validRelative(v.sourcePath) || !isDigest(v.scopeId) || !isDigest(v.expectedSha256)
     || !uint(v.deadlineUnixMs) || v.deadlineUnixMs >= Number.MAX_SAFE_INTEGER
-    || !['oks-advanced-markdown-v1','docling-docx-2.151.1','docling-native-pdf-2.151.1',
-        'tesseract-cli-5.3.4-eng-rus','docling-heron-tableformer-fast-2.151.1',
-        'docling-heron-tableformer-fast-tesseract-2.151.1'].includes(String(v.profileId))) bad();
+    || typeof v.profileId !== 'string' || !Object.hasOwn(LEGACY_PROFILES,v.profileId)) bad();
   for (const key of ['rootPath','tokenizerSnapshot','tessdataPath','artifactsPath'] as const) {
     const value = v[key];
     if (value === null && (key === 'tessdataPath' || key === 'artifactsPath')) continue;
     if (!str(value) || !value.startsWith('/') || value === '/'
       || value.includes('\\') || value.split('/').slice(1).some(p => p === '.' || p === '..')) bad();
   }
-  const suffix = v.profileId === 'oks-advanced-markdown-v1' ? '.md'
-    : v.profileId === 'docling-docx-2.151.1' ? '.docx' : '.pdf';
+  const format=LEGACY_PROFILES[v.profileId as LegacyIngestProfile];
+  const suffix=format==='markdown'?'.md':'.'+format;
   if (!v.sourcePath.toLowerCase().endsWith(suffix)) bad();
 }
 function validLocator(v: unknown, sha256: string, order: number, sourceType: string): v is IngestLocator {
@@ -225,9 +232,8 @@ export function validateProjectedSource(s:unknown,
         'extractionStatus','properties','wikiLinks','diagnostics','pageCount','blocks'])
     || s.sourceId !== req.sourcePath || s.vaultRelativePath !== req.sourcePath
     || s.sha256 !== req.expectedSha256 || s.scopeId !== req.scopeId
-    || s.profileId !== req.profileId || !['markdown','pdf','docx'].includes(String(s.sourceType))
-    || s.sourceType !== (req.profileId === 'oks-advanced-markdown-v1' ? 'markdown'
-      : req.profileId === 'docling-docx-2.151.1' ? 'docx' : 'pdf')
+    || s.profileId !== req.profileId || projectedFormat(req.profileId) === null
+    || s.sourceType !== projectedFormat(req.profileId)
     || s.extractionStatus !== status || !strs(s.wikiLinks,8192,1024)
     || !strs(s.diagnostics,256,128) || !maybe(s.pageCount,x=>uint(x) && x>0)
     || !Array.isArray(s.properties) || s.properties.length > 64
