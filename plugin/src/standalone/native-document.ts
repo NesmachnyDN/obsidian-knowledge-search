@@ -14,7 +14,7 @@ export type NativeLocator=IngestLocator & {
 };
 export type NativeParsedBlock=Omit<IngestBlock,'locator'>&{locator:NativeLocator;terms:string[]};
 export type AttachmentSourceVersion={
-  sourceId:string;vaultRelativePath:string;sha256:string;sourceType:'pdf'|'docx';scopeId:string;
+  sourceId:string;vaultRelativePath:string;sha256:string;sourceType:'pdf'|'docx'|'xlsx'|'pptx'|'archimate'|'csv'|'txt';scopeId:string;
   extractionStatus:ExtractionStatus;profileId:ExtractionProfile;properties:TypedProperty[];
   wikiLinks:string[];diagnostics:string[];blocks:NativeParsedBlock[];pageCount:number|null;
   attachmentIdentity:AttachmentIdentity;
@@ -22,7 +22,7 @@ export type AttachmentSourceVersion={
 const invalid=():never=>{throw new StandaloneError('INDEX_INCOMPATIBLE');};
 export function validAttachmentIdentity(value:unknown):value is AttachmentIdentity {
   return isRecord(value)&&Object.keys(value).length===5&&value.schema==='oks-p1-attachment-cache-v1'
-    &&['docling-native-pdf-2.151.1','docling-docx-2.151.1'].includes(String(value.profileId))
+    &&['docling-native-pdf-2.151.1','docling-docx-2.151.1','oks-xlsx-native-v1','oks-pptx-native-v1','oks-archimate-xml-v1','oks-csv-native-v1','oks-txt-native-v1'].includes(String(value.profileId))
     &&[value.optionsDigest,value.buildId,value.runtimeId].every(isDigest);
 }
 function nativeLocator(loc:IngestLocator):NativeLocator{
@@ -38,7 +38,7 @@ function stableIdentity(identity:AttachmentIdentity):AttachmentIdentity{
 function projected(source:IngestSource,identity:AttachmentIdentity):AttachmentSourceVersion{
   if(source.sourceType==='markdown'||source.profileId!==identity.profileId||source.properties.length||source.wikiLinks.length
     ||source.blocks.length>BOUNDS.blocksPerSource)invalid();
-  return {...source,sourceType:source.sourceType as 'pdf'|'docx',profileId:identity.profileId,
+  return {...source,sourceType:source.sourceType as AttachmentSourceVersion['sourceType'],profileId:identity.profileId,
     properties:[],wikiLinks:[],attachmentIdentity:stableIdentity(identity),
     blocks:source.blocks.map(block=>{
       if(block.wikiLinks.length)invalid();
@@ -49,7 +49,7 @@ function projected(source:IngestSource,identity:AttachmentIdentity):AttachmentSo
 export function attachmentDocument(entry:CachedExtraction,rootId:string,raw:Uint8Array):AttachmentSourceVersion{
   if(hash(raw)!==entry.sha256||!validAttachmentIdentity(entry.identity))invalid();
   const reply=entry.reply;
-  const type=entry.identity.profileId==='docling-docx-2.151.1'?'docx':'pdf';
+  const type=({ 'docling-docx-2.151.1':'docx','docling-native-pdf-2.151.1':'pdf','oks-xlsx-native-v1':'xlsx','oks-pptx-native-v1':'pptx','oks-archimate-xml-v1':'archimate','oks-csv-native-v1':'csv','oks-txt-native-v1':'txt'} as const)[entry.identity.profileId];
   if(reply.source===null){
     if(reply.status!=='failed'&&reply.status!=='unsupported')invalid();
     const failed:AttachmentSourceVersion={sourceId:entry.sourceId,vaultRelativePath:entry.sourceId,sha256:entry.sha256,
@@ -73,7 +73,7 @@ export function validateAttachmentDocument(input:unknown,rootId:string):asserts 
     ||!Array.isArray(input.wikiLinks)||input.wikiLinks.length
     ||!Array.isArray(input.diagnostics)||input.diagnostics.length>256)invalid();
   const doc=input as AttachmentSourceVersion;
-  if(doc.sourceType!==(doc.profileId==='docling-docx-2.151.1'?'docx':'pdf')
+  if(doc.sourceType!==({'docling-docx-2.151.1':'docx','docling-native-pdf-2.151.1':'pdf','oks-xlsx-native-v1':'xlsx','oks-pptx-native-v1':'pptx','oks-archimate-xml-v1':'archimate','oks-csv-native-v1':'csv','oks-txt-native-v1':'txt'} as const)[doc.profileId]
     ||!doc.sourceId.toLowerCase().endsWith('.'+doc.sourceType))invalid();
   if(doc.extractionStatus==='failed'||doc.extractionStatus==='unsupported'){
     if(doc.blocks.length||doc.pageCount!==null||doc.diagnostics.length!==1

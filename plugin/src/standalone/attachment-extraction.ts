@@ -16,7 +16,7 @@ import { strictFile, parseCanonical, persist, syncDirectory } from '../advanced/
 const SCHEMA='oks-p1-attachment-cache-v1';
 const MAX_BYTES=16*1024*1024;
 const MAX_ENTRIES=32;
-export type AttachmentRoute=Readonly<{profileId:ExtractionProfile;sourceType:'pdf'|'docx'}>;
+export type AttachmentRoute=Readonly<{profileId:ExtractionProfile;sourceType:'pdf'|'docx'|'xlsx'|'pptx'|'archimate'|'csv'|'txt'}>;
 export type AttachmentAuthority=Readonly<{current():boolean;allows(path:string):boolean}>;
 export type AttachmentIdentity=Readonly<{schema:typeof SCHEMA;profileId:ExtractionProfile;
   optionsDigest:string;buildId:string;runtimeId:string}>;
@@ -28,6 +28,11 @@ export function attachmentRoute(path:string):AttachmentRoute|null{
   if(!validVaultRelativePath(path))return null;
   if(path.toLowerCase().endsWith('.pdf'))return {sourceType:'pdf',profileId:'docling-native-pdf-2.151.1'};
   if(path.toLowerCase().endsWith('.docx'))return {sourceType:'docx',profileId:'docling-docx-2.151.1'};
+  if(path.toLowerCase().endsWith('.xlsx'))return {sourceType:'xlsx',profileId:'oks-xlsx-native-v1'};
+  if(path.toLowerCase().endsWith('.pptx'))return {sourceType:'pptx',profileId:'oks-pptx-native-v1'};
+  if(path.toLowerCase().endsWith('.archimate'))return {sourceType:'archimate',profileId:'oks-archimate-xml-v1'};
+  if(path.toLowerCase().endsWith('.csv'))return {sourceType:'csv',profileId:'oks-csv-native-v1'};
+  if(path.toLowerCase().endsWith('.txt'))return {sourceType:'txt',profileId:'oks-txt-native-v1'};
   return null;
 }
 export function runnerAttachmentExtractor(runner:AdvancedIngestRunner,config:ExtractionConfig,
@@ -40,7 +45,7 @@ function current(authority:AttachmentAuthority,path:string):void{
 }
 function validIdentity(value:unknown):value is AttachmentIdentity{
   return isRecord(value)&&Object.keys(value).length===5&&value.schema===SCHEMA
-    &&['docling-native-pdf-2.151.1','docling-docx-2.151.1'].includes(String(value.profileId))
+    &&['docling-native-pdf-2.151.1','docling-docx-2.151.1','oks-xlsx-native-v1','oks-pptx-native-v1','oks-archimate-xml-v1','oks-csv-native-v1','oks-txt-native-v1'].includes(String(value.profileId))
     &&[value.optionsDigest,value.buildId,value.runtimeId].every(isDigest);
 }
 const corrupt=():never=>{throw new StandaloneError('INDEX_CORRUPT');};

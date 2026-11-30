@@ -14,7 +14,9 @@ from engine import advanced_protocol as wire
 from engine.advanced_ingest import resource_preflight, check_deadline
 
 VERSION = 5
-PROFILES = {"docling-docx-2.151.1": "docx", "docling-native-pdf-2.151.1": "pdf"}
+PROFILES = {"docling-docx-2.151.1": "docx", "docling-native-pdf-2.151.1": "pdf",
+            "oks-xlsx-native-v1":"xlsx", "oks-pptx-native-v1":"pptx",
+            "oks-archimate-xml-v1":"archimate", "oks-csv-native-v1":"csv", "oks-txt-native-v1":"txt"}
 KEYS = {"protocolVersion", "requestId", "operation", "rootPath", "sourcePath",
         "scopeId", "expectedSha256", "profileId", "deadlineUnixMs"}
 

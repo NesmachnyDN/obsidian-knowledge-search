@@ -178,7 +178,8 @@ export class SearchView extends ItemView {
         + `Status: ${s.error ?? 'none'} | Maintenance: ${s.maintenanceWarning ?? 'none'}`;
       if(s.attachmentCoverage){
         const c=s.attachmentCoverage;
-        status.textContent+='\nPDF: '+JSON.stringify(c.pdf)+' | DOCX: '+JSON.stringify(c.docx)+' | Scan OCR: unavailable';
+        status.textContent+='\n'+(['pdf','docx','xlsx','pptx','archimate','csv','txt'] as const)
+          .map(format=>format.toUpperCase()+': '+JSON.stringify(c[format])).join(' | ')+' | Scan OCR: unavailable';
       }
       filters.disabled = !this.settings().propertiesEnabled;
       this.graphPanel?.refresh();

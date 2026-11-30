@@ -9,6 +9,7 @@ export type IngestStatus = 'ok' | 'partial' | 'empty' | 'failed' | 'unsupported'
 export type IngestProfile =
   'oks-advanced-markdown-v1' | 'docling-docx-2.151.1' |
   'docling-native-pdf-2.151.1' | 'tesseract-cli-5.3.4-eng-rus' |
+  'oks-xlsx-native-v1' | 'oks-pptx-native-v1' | 'oks-archimate-xml-v1' | 'oks-csv-native-v1' | 'oks-txt-native-v1' |
   'docling-heron-tableformer-fast-2.151.1' |
   'docling-heron-tableformer-fast-tesseract-2.151.1';
 export type IngestRequest = {
@@ -39,7 +40,7 @@ export type IngestBlock = {
 };
 export type IngestSource = {
   sourceId: string; vaultRelativePath: string; sha256: string;
-  sourceType: 'markdown' | 'pdf' | 'docx'; scopeId: string; profileId: IngestProfile;
+  sourceType: 'markdown' | 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'archimate' | 'csv' | 'txt'; scopeId: string; profileId: IngestProfile;
   extractionStatus: IngestStatus; properties: {key: string; valueType: string; value: unknown}[];
   wikiLinks: string[]; diagnostics: string[]; pageCount: number | null; blocks: IngestBlock[];
 };
@@ -143,7 +144,7 @@ export function validRequest(v: unknown): asserts v is IngestRequest {
     || v.operation !== 'ingest' || !/^[0-9a-f]{48}$/.test(String(v.requestId))
     || !validRelative(v.sourcePath) || !isDigest(v.scopeId) || !isDigest(v.expectedSha256)
     || !uint(v.deadlineUnixMs) || v.deadlineUnixMs >= Number.MAX_SAFE_INTEGER
-    || !['oks-advanced-markdown-v1','docling-docx-2.151.1','docling-native-pdf-2.151.1',
+    || !['oks-advanced-markdown-v1','docling-docx-2.151.1','docling-native-pdf-2.151.1','oks-xlsx-native-v1','oks-pptx-native-v1','oks-archimate-xml-v1','oks-csv-native-v1','oks-txt-native-v1',
         'tesseract-cli-5.3.4-eng-rus','docling-heron-tableformer-fast-2.151.1',
         'docling-heron-tableformer-fast-tesseract-2.151.1'].includes(String(v.profileId))) bad();
   for (const key of ['rootPath','tokenizerSnapshot','tessdataPath','artifactsPath'] as const) {
@@ -152,8 +153,11 @@ export function validRequest(v: unknown): asserts v is IngestRequest {
     if (!str(value) || !value.startsWith('/') || value === '/'
       || value.includes('\\') || value.split('/').slice(1).some(p => p === '.' || p === '..')) bad();
   }
-  const suffix = v.profileId === 'oks-advanced-markdown-v1' ? '.md'
-    : v.profileId === 'docling-docx-2.151.1' ? '.docx' : '.pdf';
+  const profile=v.profileId as IngestProfile;
+  const suffix=({'oks-advanced-markdown-v1':'.md','docling-docx-2.151.1':'.docx','docling-native-pdf-2.151.1':'.pdf',
+    'oks-xlsx-native-v1':'.xlsx','oks-pptx-native-v1':'.pptx','oks-archimate-xml-v1':'.archimate',
+    'oks-csv-native-v1':'.csv','oks-txt-native-v1':'.txt','tesseract-cli-5.3.4-eng-rus':'.pdf',
+    'docling-heron-tableformer-fast-2.151.1':'.pdf','docling-heron-tableformer-fast-tesseract-2.151.1':'.pdf'} as const)[profile];
   if (!v.sourcePath.toLowerCase().endsWith(suffix)) bad();
 }
 function validLocator(v: unknown, sha256: string, order: number, sourceType: string): v is IngestLocator {
@@ -225,9 +229,10 @@ export function validateProjectedSource(s:unknown,
         'extractionStatus','properties','wikiLinks','diagnostics','pageCount','blocks'])
     || s.sourceId !== req.sourcePath || s.vaultRelativePath !== req.sourcePath
     || s.sha256 !== req.expectedSha256 || s.scopeId !== req.scopeId
-    || s.profileId !== req.profileId || !['markdown','pdf','docx'].includes(String(s.sourceType))
-    || s.sourceType !== (req.profileId === 'oks-advanced-markdown-v1' ? 'markdown'
-      : req.profileId === 'docling-docx-2.151.1' ? 'docx' : 'pdf')
+    || s.profileId !== req.profileId || !['markdown','pdf','docx','xlsx','pptx','archimate','csv','txt'].includes(String(s.sourceType))
+    || s.sourceType !== ({'oks-advanced-markdown-v1':'markdown','docling-docx-2.151.1':'docx','docling-native-pdf-2.151.1':'pdf',
+      'oks-xlsx-native-v1':'xlsx','oks-pptx-native-v1':'pptx','oks-archimate-xml-v1':'archimate','oks-csv-native-v1':'csv','oks-txt-native-v1':'txt',
+      'tesseract-cli-5.3.4-eng-rus':'pdf','docling-heron-tableformer-fast-2.151.1':'pdf','docling-heron-tableformer-fast-tesseract-2.151.1':'pdf'} as const)[req.profileId]
     || s.extractionStatus !== status || !strs(s.wikiLinks,8192,1024)
     || !strs(s.diagnostics,256,128) || !maybe(s.pageCount,x=>uint(x) && x>0)
     || !Array.isArray(s.properties) || s.properties.length > 64

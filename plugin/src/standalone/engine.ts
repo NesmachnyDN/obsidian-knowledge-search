@@ -6,7 +6,7 @@ import {
 } from './contracts';
 import { terms } from './markdown';
 import type { AttachmentPort } from './attachment-port';
-import type { AttachmentAuthority } from './attachment-extraction';
+import { attachmentRoute, type AttachmentAuthority } from './attachment-extraction';
 import { collectAttachmentCards,filterAttachmentCards,verifyAttachmentCard,MAX_LINKED_CARDS,
   type AttachmentLinkResolver,type AttachmentCardRef } from './attachment-cards';
 import { containsLocator, verifyOriginalRange } from './selection-range';
@@ -28,7 +28,7 @@ import { authenticateGraphCatalog, buildAuthenticatedGraph, scopeGraph, type Gra
 import { parseGraphQuery } from './graph-expansion';
 import { graphDeadline, materializeGraph, verifyRetainedGraph, type GraphDeadline, type LocalGraphLease, type LocalGraphResult } from './graph-retrieval';
 
-export type AttachmentCoverage=Record<'pdf'|'docx',Record<'ok'|'partial'|'empty'|'failed'|'unsupported'|'unavailable',number>>
+export type AttachmentCoverage=Record<'pdf'|'docx'|'xlsx'|'pptx'|'archimate'|'csv'|'txt',Record<'ok'|'partial'|'empty'|'failed'|'unsupported'|'unavailable',number>>
   & {ocr:'unavailable'};
 export type EngineState = {
   status: 'initializing' | 'ready' | 'degraded' | 'failed' | 'unavailable';
@@ -138,12 +138,12 @@ export class StandaloneEngine {
   }
   private attachmentCoverage():AttachmentCoverage{
     const counts=()=>({ok:0,partial:0,empty:0,failed:0,unsupported:0,unavailable:0});
-    const result:AttachmentCoverage={pdf:counts(),docx:counts(),ocr:'unavailable'};
+    const result:AttachmentCoverage={pdf:counts(),docx:counts(),xlsx:counts(),pptx:counts(),archimate:counts(),csv:counts(),txt:counts(),ocr:'unavailable'};
     for(const doc of this.generation?.documents??[]){
       if(doc.sourceType!=='markdown')result[doc.sourceType][doc.extractionStatus]++;
     }
     if(!this.scopeRetired)for(const path of this.unavailableAttachments){
-      const format=path.toLowerCase().endsWith('.pdf')?'pdf':'docx';
+      const format=attachmentRoute(path)?.sourceType;if(!format)continue;
       result[format].unavailable++;
     }
     return result;

@@ -51,7 +51,7 @@ export type EvidenceHit = {
   sourceLocators: LexicalLocator[]; rank: number; lexicalRank: number;
   retrievalMode: 'lexical'; indexGenerationId: string; score: number;
   headings: string[]; wikiLinks: string[]; properties: TypedProperty[];
-  sourceFormat?:'pdf'|'docx'; attachmentStatus?:ExtractionStatus;
+  sourceFormat?:'pdf'|'docx'|'xlsx'|'pptx'|'archimate'|'csv'|'txt'; attachmentStatus?:ExtractionStatus;
   linkedCards?:AttachmentCardRef[]; linkedCardsOmitted?:number;
 };
 export type SearchResponse = {
@@ -75,7 +75,7 @@ export function validPath(path: unknown): path is string {
   return validVaultRelativePath(path) && path.toLowerCase().endsWith('.md');
 }
 export function validDocumentPath(path: unknown): path is string {
-  return validVaultRelativePath(path) && /\.(md|pdf|docx)$/i.test(path);
+  return validVaultRelativePath(path) && /\.(md|pdf|docx|xlsx|pptx|archimate|csv|txt)$/i.test(path);
 }
 export function markdownGeneration(value:IndexGeneration):boolean {
   return value.schemaVersion===SCHEMA && value.documents.every(doc=>doc.sourceType==='markdown');
