@@ -64,7 +64,7 @@ export function propertyInput(key: string, valueType: string, operator: string, 
   return predicate as Predicate;
 }
 type Engine = Pick<StandaloneEngine, 'search' | 'status' | 'cancel' | 'resume' | 'rebuild'>
-  & Partial<Pick<StandaloneEngine, 'captureChatScope' | 'captureLocalGraph'>>;
+  & Partial<Pick<StandaloneEngine, 'captureChatScope' | 'captureLocalGraph' | 'sourceScopeCurrent' | 'sourceScopeSealCurrent'>>;
 // The concrete trusted owner is retained, not a callback resolving a mutable host.
 type RetirementTarget = { invalidate(): void };
 type RetirementObligation = {
@@ -258,13 +258,24 @@ export class SearchController {
   assertSourceRetirementSettled():void {
     if(this.explicitRetirementPending)throw new StandaloneError('INTERNAL_FAILURE');
   }
+  /** Exact host handoff: the outer synchronous retirement wave has returned.
+   * Wait for existing source-owned physical drains, not independent roles. */
+  async drainSourceRetirement():Promise<void>{
+    const outcomes=await Promise.allSettled([...this.sourceDrains]);
+    if(outcomes.some(result=>result.status==='rejected'))throw new StandaloneError('INTERNAL_FAILURE');
+    this.assertSourceRetirementSettled();
+  }
   /** Advanced source authorization is independent of ordinary lexical revisions. */
   sourceAuthorityRevision(): number { return this.sourceRevision; }
+  private observeSourceScope():boolean {
+    const engine=this.engine;
+    return (engine?.sourceScopeCurrent?.()??true)&&this.engine===engine;
+  }
   /** Observational source identity for presentation only. This is not an
    * admission, read or disclosure grant; ordinary lexical publication can
    * close admission without changing the existing source identity. */
   sourceIdentityCurrent(revision: number): boolean {
-    return !this.disposed && revision === this.sourceRevision && !this.sourceRetirementPending;
+    return this.observeSourceScope() && !this.disposed && revision === this.sourceRevision && !this.sourceRetirementPending;
   }
   sourceAuthorityCurrent(revision: number): boolean {
     // Do not expose a fresh revision for admission inside synchronous
@@ -279,8 +290,10 @@ export class SearchController {
     const revision=this.sourceRevision;
     if(!this.sourceAuthorityCurrent(revision)||this.sharedAuthorityTransition()||this.retirement.running)return null;
     if(!this.sourceSeal){
-      const state={retired:false};
-      const seal=Object.freeze({revision,get retired(){return state.retired;}});
+      const state={retired:false},engine=this.engine;
+      // The exact native owner's passive signal is already sealed when
+      // its synchronous abort observers run, before host retirement callbacks.
+      const seal=Object.freeze({revision,get retired(){return state.retired||engine?.sourceScopeSealCurrent?.()===false;}});
       this.sourceSeal={seal,state};
     }
     return this.sourceSeal.seal;
@@ -336,9 +349,11 @@ export class SearchController {
       this.advancedStatus?.(), this.ingestionStatus?.());
   }
   snapshot(): UiState {
+    const unavailable=():UiState=>({phase:'idle',message:'Results cleared; search to verify current sources.',response:null});
+    if(!this.observeSourceScope())return unavailable();
     this.rerankProfiles.checkLifetime();
     this.currentPreview('reranking'); this.currentPreview('generation');
-    return structuredClone(this.state);
+    return this.observeSourceScope()?structuredClone(this.state):unavailable();
   }
   /** No query, passages, source IDs, grants or tokens cross this metadata boundary. */
   evidenceOperationStatus(role: EvidenceRole): AiOperationStatus {
@@ -937,6 +952,7 @@ export class SearchController {
   }
   /** Presentation-only ownership check; never grants disclosure or reads sources. */
   retainedChatTurnCurrent(session:RetainedChatSessionOwner,owner:RetainedChatTurnOwner):boolean {
+    if(!this.observeSourceScope())return false;
     const operation=this.ownedRetainedTurn(session,owner);
     if(!operation||operation.revision!==this.revision||operation.sourceRevision!==this.sourceRevision)return false;
     try{return remainingOperationMs(operation.context)>0;}catch{return false;}
@@ -947,6 +963,7 @@ export class SearchController {
   }
   /** Metadata only. Content requires the fresh, local verified read below. */
   readRetainedChatHistory(session:RetainedChatSessionOwner):readonly Pick<CompletedChatTurn,'id'|'questionDigest'|'completedAt'>[] {
+    if(!this.observeSourceScope())return [];
     const entry=this.retainedSessions.get(session);
     if (!entry || this.disposed) throw new ProviderFailure('CANCELLED');
     entry.lastUsed=Date.now();
@@ -1680,7 +1697,7 @@ export class SearchController {
       const response = structuredClone(await this.engine.search(job.request));
       result = { apiVersion: 1, ok: true, value: response };
     } catch (error) { result = failure(error instanceof StandaloneError ? error.code : 'INTERNAL_FAILURE'); }
-    if (job.revision !== this.revision || this.disposed) result = failure('SUPERSEDED');
+    if (!this.observeSourceScope() || job.revision !== this.revision || this.disposed) result = failure('SUPERSEDED');
     else {
       this.lastQuery = result.ok && result.value.status === 'ok' && result.value.executedMode === 'lexical' ? job.request.query : '';
       this.state = !result.ok ? { phase: 'error', message: result.error, response: null }
@@ -1690,7 +1707,7 @@ export class SearchController {
     }
     // Keep the active slot until publication finishes. A callback may have
     // superseded this result while receiving it.
-    if (job.revision !== this.revision || this.disposed) result = failure('SUPERSEDED');
+    if (!this.observeSourceScope() || job.revision !== this.revision || this.disposed) result = failure('SUPERSEDED');
     this.active = false; job.resolve(result); void this.pump();
   }
   private port(role: EvidenceRole): RerankPort | undefined {
@@ -1812,6 +1829,7 @@ export class SearchController {
     } catch { return false; }
   }
   private currentPreview(role: EvidenceRole, checkConfig = true): PendingEvidencePreview | undefined {
+    if(!this.observeSourceScope())return undefined;
     const pending = this.prepared[role];
     const credentialRead=role==='generation'||!!pending?.credential;
     if(!pending||credentialRead&&this.generationPreviewReading)return undefined;

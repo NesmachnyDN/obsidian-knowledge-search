@@ -5,8 +5,10 @@ import { SourceNavigator } from './navigation';
 export function obsidianNavigator(app: App, reader: SourceProvider, sharedFence: () => boolean, basicFence: () => boolean = sharedFence): SourceNavigator<TFile> {
   return new SourceNavigator(reader, {
     exact: path => {
+      if(reader.hardSearchScope&&!reader.hardSearchScope.allows(path))return null;
       const file = app.vault.getAbstractFileByPath(path);
-      return file instanceof TFile && file.path === path ? file : null;
+      return file instanceof TFile && file.path === path
+        &&(!reader.hardSearchScope||reader.hardSearchScope.allows(path)) ? file : null;
     },
     open: async (file, guard) => {
       guard();

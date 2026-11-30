@@ -17,6 +17,7 @@ type NativeMetadata={
 };
 export type NativeExclusionHost=Readonly<{vault:unknown;metadataCache:unknown}>;
 export type NativeExclusionPlatform=Readonly<{version:string;desktop:boolean;linux:boolean}>;
+export type NativeExclusionRetirement='event'|'invalid'|'dispose';
 export type NativeExclusionLease=Readonly<{
   scope:RevocableHardSearchScope;
   dispose():void;
@@ -40,7 +41,7 @@ function snapshotRules(vault:NativeVault,get:NativeVault['getConfig']):{serializ
 /** The live native matcher is usable only under a revocable captured revision.
  * Even an empty native scope must be checked for currency by its owner. */
 export function captureNativeExclusions(host:NativeExclusionHost,platform:NativeExclusionPlatform,
-  onRetired:()=>void,base?:HardSearchScope):NativeExclusionLease{
+  onRetired:(reason:NativeExclusionRetirement)=>void,base?:HardSearchScope):NativeExclusionLease{
   const native=(()=>{
     try{
       const vault=host.vault,metadata=host.metadataCache;
@@ -57,20 +58,20 @@ export function captureNativeExclusions(host:NativeExclusionHost,platform:Native
   const retirementSignal=retirement.signal;
   const retired=()=>!liveRevocationSignal(retirementSignal);
   let disposed=false,ref:unknown;
-  const retire=():void=>{
+  const retire=(reason:NativeExclusionRetirement):void=>{
     if(retired())return;
     retirement.abort();
     // The logical seal precedes any possibly reentrant host callback.
-    try{onRetired();}catch{/* The seal still holds if the observer fails. */}
+    try{onRetired(reason);}catch{/* The seal still holds if the observer fails. */}
   };
   const dispose=():void=>{
     if(disposed)return;
     disposed=true;
-    retire();
+    retire('dispose');
     if(ref!==undefined&&ref!==null){try{off.call(vault,ref);}catch{throw invalid();}}
   };
   try{
-    ref=on.call(vault,'config-changed',retire);
+    ref=on.call(vault,'config-changed',()=>retire('event'));
     if(ref===undefined||ref===null||retired())throw invalid();
     const rules=snapshotRules(vault,get);
     const filters=metadata.userIgnoreFilters;
@@ -95,7 +96,7 @@ export function captureNativeExclusions(host:NativeExclusionHost,platform:Native
             &&entries.every((entry,i)=>filters[i]===entry))
           &&next.serialized===rules.serialized&&!retired())return true;
       }catch{/* Unknown native state is never permission. */}
-      retire();
+      retire('invalid');
       return false;
     };
     const scope=Object.freeze({
@@ -108,7 +109,7 @@ export function captureNativeExclusions(host:NativeExclusionHost,platform:Native
           if(typeof excluded!=='boolean')throw invalid();
           return current()&&excluded===false;
         }catch{
-          retire();
+          retire('invalid');
           return false;
         }
       },

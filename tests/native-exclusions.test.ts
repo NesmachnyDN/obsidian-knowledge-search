@@ -303,3 +303,59 @@ test('native retirement seal is the same irreversible owner state, including mis
   f.update(null);assert.equal(lease.scope.current(),false);
   lease.dispose();assert.equal(observations,1);
 });
+
+test('HS2 exact reader drain waits for a physically held descriptor read and a sibling hint after rejection',async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'oks-native-physical-')));
+  try{
+    await writeFile(join(root,'note.md'),'# synthetic');
+    await writeFile(join(root,'other.md'),'# sibling');
+    const f=hostFixture([]);f.behavior(()=>false);
+    const l=f.capture();
+    let release!:()=>void,entered!:()=>void;
+    const gate=new Promise<void>(resolve=>{release=resolve;});
+    const started=new Promise<void>(resolve=>{entered=resolve;});
+    try{
+      const r=await BoundedVaultReader.openWithScope(root,()=>['note.md','other.md'],l.scope);
+      const original=fs.open;
+      t.mock.method(fs,'open',async (...args:Parameters<typeof fs.open>)=>{
+        const handle=await original(...args);
+        if(String(args[0]).endsWith('/note.md')){
+          const read=handle.read.bind(handle);
+          t.mock.method(handle,'read',async (...readArgs:unknown[])=>{
+            const result=await Reflect.apply(read,handle,readArgs);
+            entered();await gate;return result;
+          });
+        }
+        return handle;
+      });
+      const pending=r.read('note.md');
+      const denied=assert.rejects(pending,/SEARCH_SCOPE_INVALID/);
+      await started;
+      f.notify();
+      let drained=false;const drain=r.drainRetired().then(()=>{drained=true;});
+      await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(drained,false);
+      await assert.rejects(r.read('other.md'),/SEARCH_SCOPE_INVALID/);
+      release();await denied;await drain;assert.equal(drained,true);
+    }finally{release();t.mock.restoreAll();l.dispose();}
+
+    const f2=hostFixture([]);f2.behavior(()=>false);const l2=f2.capture();
+    let release2!:()=>void,entered2!:()=>void;
+    const gate2=new Promise<void>(resolve=>{release2=resolve;});
+    const started2=new Promise<void>(resolve=>{entered2=resolve;});
+    try{
+      const r=await BoundedVaultReader.openWithScope(root,()=>['note.md','other.md'],l2.scope);
+      const stat=fs.lstat;
+      t.mock.method(fs,'lstat',async (...args:unknown[])=>{
+        if(String(args[0])===join(root,'note.md'))throw Error('synthetic sibling hint rejection');
+        if(String(args[0])===join(root,'other.md')){entered2();await gate2;}
+        return Reflect.apply(stat,fs,args);
+      });
+      const pending=r.versionHints(['note.md','other.md']);
+      const denied=assert.rejects(pending,/SEARCH_SCOPE_INVALID/);
+      await started2;f2.notify();
+      let drained=false;const drain=r.drainRetired().then(()=>{drained=true;});
+      await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(drained,false);
+      release2();await denied;await drain;assert.equal(drained,true);
+    }finally{release2();t.mock.restoreAll();l2.dispose();}
+  }finally{await rm(root,{recursive:true,force:true});}
+});

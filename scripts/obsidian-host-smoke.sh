@@ -9,6 +9,16 @@ for bin in "$app" "$cli"; do
   test -x "$bin" || { echo "HOST_SMOKE_UNAVAILABLE: Obsidian binary missing" >&2; exit 2; }
 done
 command -v xvfb-run >/dev/null || { echo "HOST_SMOKE_UNAVAILABLE: xvfb-run missing" >&2; exit 2; }
+# Native hard scope acceptance must be a separate no-route synthetic profile.
+if [[ "${OKS_NATIVE_SCOPE_TEST:-0}" == 1 ]]; then
+  [[ "${OKS_HOST_NO_ROUTE:-0}" == 1 && -z "${OKS_STANDALONE_PREVIOUS_PACKAGE_DIR:-}" &&
+     "${OKS_AI_RERANK_TEST:-0}" == 0 && "${OKS_NATIVE_CHAT_TEST:-0}" == 0 &&
+     "${OKS_ADVANCED_HEALTH_TEST:-0}" == 0 && "${OKS_ADVANCED_INGESTION_TEST:-0}" == 0 &&
+     "${OKS_ADVANCED_RETRIEVAL_TEST:-0}" == 0 && "${OKS_POLICY_2E3A_TEST:-0}" == 0 &&
+     "${OKS_06B_GRAPH_TEST:-0}" == 0 && "${OKS_06UX_TEST:-0}" == 0 &&
+     "${OKS_06UX_L10N_SWITCH_TEST:-0}" == 0 && "${OKS_06UX_L10N_RU_TEST:-0}" == 0 ]] ||
+    { echo "HOST_SMOKE_FAILURE: native scope requires separate no-route profile" >&2; exit 2; }
+fi
 # L10N modes are independent, basic-only acceptance scenarios. Reject unsafe or
 # conflicting flags before creating a profile or starting any host process.
 if [[ "${OKS_06UX_L10N_SWITCH_TEST:-0}" == 1 || "${OKS_06UX_L10N_RU_TEST:-0}" == 1 ]]; then
@@ -82,7 +92,20 @@ if [[ "${OKS_POLICY_2E3A_TEST:-0}" == 1 ]]; then
   umask 077
 fi
 tmp="$(mktemp -d /tmp/oks-native-host-XXXXXXXX)"
-trap 'rm -rf -- "$tmp"' EXIT
+# Chromium helpers may finish writing a disposable cache just after the
+# isolated parent exits. Retry only removal of this exact mktemp fixture;
+# preserve the scenario exit status and report persistent cleanup failure.
+cleanup_fixture() {
+  local status=$? attempt
+  trap - EXIT
+  for attempt in 1 2 3; do
+    if rm -rf -- "$tmp" && [[ ! -e "$tmp" ]]; then exit "$status"; fi
+    sleep 1
+  done
+  echo 'HOST_SMOKE_FAILURE: disposable fixture cleanup incomplete' >&2
+  exit 1
+}
+trap cleanup_fixture EXIT
 if [[ "${OKS_POLICY_2E3A_TEST:-0}" == 1 ]]; then
   "$repo/node_modules/.bin/esbuild" "$repo/scripts/obsidian-lifecycle-host-entry.ts" --bundle \
     --platform=node --format=cjs --target=es2022 --outfile="$tmp/lifecycle-probe.cjs"
@@ -239,6 +262,23 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
   initial="$(timeout 8s "$cli" eval "code=JSON.stringify({plugin:!!app.plugins.plugins[\"oks-synthetic-evidence\"],status:app.plugins.plugins[\"oks-synthetic-evidence\"]?.standalone?.status(),error:app.plugins.plugins[\"oks-synthetic-evidence\"]?.standaloneError})")"
   [[ "$initial" == *"\"status\":\"ready\""* && "$initial" == *"\"sources\":2"* ]] ||
     { printf "HOST_SMOKE_FAILURE: native plugin not indexed; result=%s\n" "$initial" >&2; exit 1; }
+  if [[ "${OKS_NATIVE_SCOPE_TEST:-0}" == 1 ]]; then
+    printf "OBSIDIAN_NATIVE_SCOPE_HOST: version=%s
+" "$version"
+    test "$(ip -o link show | wc -l)" -eq 1
+    test -z "$(ip route show default)"
+    change="$(timeout 40s "$cli" eval "code=$(cat "$repo/scripts/obsidian-native-scope-smoke.js")(\"change\")")"
+    [[ "$change" == *"OBSIDIAN_NATIVE_SCOPE_CHANGE_PASS:"* ]] ||
+      { echo "HOST_SMOKE_FAILURE: native scope change ($change)" >&2; exit 1; }
+    printf "%s\n" "$change"
+    timeout 8s "$cli" plugin:reload id=oks-synthetic-evidence >/dev/null
+    sleep 3
+    reload="$(timeout 40s "$cli" eval "code=$(cat "$repo/scripts/obsidian-native-scope-smoke.js")(\"reload\")")"
+    [[ "$reload" == *"OBSIDIAN_NATIVE_SCOPE_RELOAD_PASS:"* ]] ||
+      { echo "HOST_SMOKE_FAILURE: native scope reload ($reload)" >&2; exit 1; }
+    printf "%s\n" "$reload"
+    exit 0
+  fi
   if [[ "${OKS_POLICY_2E3A_TEST:-0}" == 1 ]]; then
     if [[ "${OKS_HOST_NO_ROUTE:-0}" == 1 ]]; then
       test "$(ip -o link show | wc -l)" -eq 1

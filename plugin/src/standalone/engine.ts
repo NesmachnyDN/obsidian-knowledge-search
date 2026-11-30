@@ -87,6 +87,12 @@ export class StandaloneEngine {
     this.sourceRetirementSignal=this.revocableScope?(this.hardSearchScope as RevocableHardSearchScope).retirementSignal:undefined;
   }
   status(): EngineState { this.scopeCurrent(); return { ...this.state }; }
+  /** Observe the existing scope at controller publication/presentation cuts. */
+  sourceScopeCurrent():boolean{return this.scopeCurrent();}
+  /** Passive observation of the exact native revocation signal; no host callback. */
+  sourceScopeSealCurrent():boolean{
+    return !this.scopeRetired&&(!this.revocableScope||liveRevocationSignal(this.sourceRetirementSignal));
+  }
   /** The source owner is the only scope authority. Retirement is irreversible. */
   private retireScope():false {
     if (!this.scopeRetired) {
@@ -100,8 +106,7 @@ export class StandaloneEngine {
   }
   /** No host access: the existing native owner's irreversible event seal. */
   private scopeSealCurrent():boolean {
-    if(this.scopeRetired)return false;
-    return !this.revocableScope||liveRevocationSignal(this.sourceRetirementSignal)||this.retireScope();
+    return this.sourceScopeSealCurrent()||this.retireScope();
   }
   /** Effectful observation also detects a missed native configuration event. */
   private scopeCurrent(): boolean {

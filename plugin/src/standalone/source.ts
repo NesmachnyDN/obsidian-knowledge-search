@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { lstat, open, opendir, readlink, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { BOUNDS, StandaloneError, hash, isDigest, validPath } from './contracts';
-import {captureHardSearchScope,validHardScopePath,type HardSearchScope,type RevocableHardSearchScope} from './hard-search-scope';
+import {captureHardSearchScope,liveRevocationSignal,validHardScopePath,type HardSearchScope,type RevocableHardSearchScope} from './hard-search-scope';
 
 export interface SourceProvider {
   readonly rootId: string;
@@ -75,6 +75,9 @@ function sameLifecycleProof(a: DescriptorLifecycleProof, b: DescriptorLifecycleP
 // and that API does not permit a byte bound prior to allocation.
 export class BoundedVaultReader implements SourceProvider {
   readonly rootId: string;
+  // Exact reader-local physical I/O, not another scope authority. A scope
+  // abort cannot recall a submitted descriptor operation or metadata batch.
+  private physical?: {count:number;drain:Promise<void>;finish:()=>void};
   private constructor(private readonly root: string, private readonly device: number,
     private readonly inode: number, private readonly enumeration: () => string[],
     private readonly searchScope?: HardSearchScope,
@@ -106,6 +109,32 @@ export class BoundedVaultReader implements SourceProvider {
     } catch { throw new StandaloneError('UNSUPPORTED_FILESYSTEM'); }
   }
   get hardSearchScope(): HardSearchScope|undefined { return this.searchScope; }
+  /** Called by the host only after revoking this exact native lease. */
+  drainRetired():Promise<void>{
+    if(!this.liveScope||liveRevocationSignal(this.liveScope.retirementSignal))
+      return Promise.reject(new StandaloneError('LIFECYCLE_INVALID'));
+    return this.physical?.drain??Promise.resolve();
+  }
+  private trackScopeIO<T>(action:()=>Promise<T>):Promise<T>{
+    if(!this.liveScope)return action();
+    if(!liveRevocationSignal(this.liveScope.retirementSignal))
+      return Promise.reject(new StandaloneError('SEARCH_SCOPE_INVALID'));
+    if(!this.physical){
+      let finish!:()=>void;
+      const drain=new Promise<void>(resolve=>{finish=resolve;});
+      this.physical={count:0,drain,finish};
+    }
+    const slot=this.physical;
+    slot.count++;
+    const release=()=>{
+      if(--slot.count===0){
+        if(this.physical===slot)this.physical=undefined;
+        slot.finish();
+      }
+    };
+    try{return action().finally(release);}
+    catch(error){release();return Promise.reject(error);}
+  }
   /** Recheck at settlement, including rejection, so revoked authority takes precedence. */
   private checkScope():void{
     if(this.liveScope&&!this.liveScope.current())throw new StandaloneError('SEARCH_SCOPE_INVALID');
@@ -129,7 +158,8 @@ export class BoundedVaultReader implements SourceProvider {
         throw new StandaloneError('VAULT_IDENTITY_CHANGED');
     } catch { throw new StandaloneError('VAULT_IDENTITY_CHANGED'); }
   }
-  async list(): Promise<string[]> {
+  list():Promise<string[]>{return this.trackScopeIO(()=>this.listScoped());}
+  private async listScoped(): Promise<string[]> {
     try{
       this.checkScope();
       await this.rootCheck();
@@ -285,7 +315,8 @@ export class BoundedVaultReader implements SourceProvider {
   // Cheap authoritative metadata check for *all* enumerated notes on search.
   // The opaque hints are never evidence: a bounded full SHA-256 audit still runs
   // periodically, and returned evidence always gets a fresh byte-level rehash.
-  async versionHints(paths: readonly string[]): Promise<string[]> {
+  versionHints(paths:readonly string[]):Promise<string[]>{return this.trackScopeIO(()=>this.hintsScoped(paths));}
+  private async hintsScoped(paths: readonly string[]): Promise<string[]> {
     try{
       this.checkScope();
       if (paths.length > BOUNDS.sources || !paths.every(validPath))
@@ -297,7 +328,7 @@ export class BoundedVaultReader implements SourceProvider {
       for (let i = 0; i < paths.length; i += 16) {
         this.checkScope();
         const batch = paths.slice(i, i + 16);
-        const values = await Promise.all(batch.map(async relative => {
+        const values = await Promise.allSettled(batch.map(async relative => {
           this.requireScope(relative);
           let path = this.root;
           const components = relative.split('/');
@@ -316,7 +347,10 @@ export class BoundedVaultReader implements SourceProvider {
           return JSON.stringify([relative, info.dev.toString(), info.ino.toString(),
             info.size.toString(), info.mtimeNs.toString(), info.ctimeNs.toString()]);
         }));
-        hints.push(...values);
+        for(const value of values){
+          if(value.status==='rejected')throw value.reason;
+          hints.push(value.value);
+        }
       }
       this.checkScope();
       await this.rootCheck();
@@ -368,7 +402,10 @@ export class BoundedVaultReader implements SourceProvider {
     return Object.freeze({ rootId: this.rootId, sourceId: relative, sha256,
       versionId: originalVersionId(this.rootId, relative, sha256, observed.version) });
   }
-  private async readOriginal(relative: string): Promise<{bytes: Uint8Array; version: string[]; info: BigIntStats}> {
+  private readOriginal(relative:string):Promise<{bytes:Uint8Array;version:string[];info:BigIntStats}>{
+    return this.trackScopeIO(()=>this.readScopedOriginal(relative));
+  }
+  private async readScopedOriginal(relative: string): Promise<{bytes: Uint8Array; version: string[]; info: BigIntStats}> {
     try{
       this.checkScope();
       if (!validPath(relative)) throw new StandaloneError('SOURCE_REJECTED');
