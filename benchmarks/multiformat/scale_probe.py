@@ -21,31 +21,45 @@ TOKEN = re.compile(r"SCALE-(?:PDF-\d{3}-\d{2}|DOC-\d{4})")
 REPO = Path(__file__).resolve().parents[2]
 
 def score(doc,case):
-    expected=dict(rows(case))
-    observed={}
+    authored=rows(case)
+    expected=dict(authored)
+    expected_sequence=[token for token,_ in authored]
+    observations=[]
     counts={}
     localized=0
     unknown=0
     for block in doc.blocks:
-        for token in TOKEN.findall(block.text):
+        tokens=TOKEN.findall(block.text)
+        for token in tokens:
             counts[token]=counts.get(token,0)+1
+            anchor=block.native
+            pages=[loc.page for loc in anchor.locations] if anchor else []
+            ref=anchor.item_ref if anchor else None
+            observations.append({"token":token,"blockOrder":block.order,"nativeRef":ref,
+                                 "pages":pages,"layer":anchor.content_layer if anchor else None,
+                                 "hasSpan":block.span is not None})
             if token not in expected:
                 unknown+=1
                 continue
-            observed[token]=block.order
-            if block.native and block.span is None:
+            if anchor and block.span is None:
                 if case.startswith("pdf-"):
-                    if block.native.locations and all(loc.page==expected[token] for loc in block.native.locations):
+                    if pages and all(page==expected[token] for page in pages):
                         localized+=1
-                elif block.native.item_ref and block.native.content_layer=="body":
+                elif (tokens==[token] and anchor.content_layer=="body"
+                      and ref==f"#/texts/{expected[token]-1}" and not pages):
+                    # Fixed fixture has one plain body paragraph per marker and
+                    # no referenced headers/footers. The pinned extractor's
+                    # text-item index must identify that authored ordinal.
                     localized+=1
-    ordered=[observed.get(token,-1) for token in expected]
-    return {"expected":len(expected),"found":len(observed),"localized":localized,
+    sequence=[item["token"] for item in observations]
+    exact_order=sequence==expected_sequence
+    return {"expected":len(expected),"found":len(set(counts)&set(expected)),
+            "localized":localized,
             "duplicateCount":sum(max(0,n-1) for n in counts.values()),"unknown":unknown,
-            "orderMonotonic":all(a<=b for a,b in zip(ordered,ordered[1:])),
-            "pass":doc.status in ("ok","partial") and len(observed)==localized==len(expected)
-                and unknown==0 and all(n==1 for n in counts.values())
-                and len(doc.blocks)<=4096 and all(a<=b for a,b in zip(ordered,ordered[1:]))}
+            "exactOrder":exact_order,"observations":observations,
+            "pass":doc.status in ("ok","partial") and exact_order
+                and localized==len(expected) and unknown==0
+                and len(doc.blocks)<=4096}
 
 def run(case,mode,trial):
     if {n for _,n in socket.if_nameindex()}-{"lo"}:

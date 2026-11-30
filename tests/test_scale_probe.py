@@ -32,3 +32,25 @@ class ScaleProbeTest(unittest.TestCase):
         self.assertTrue(score(doc,"pdf-16")["pass"])
         self.assertFalse(score(replace(doc,blocks=blocks[:-1]),"pdf-16")["pass"])
         self.assertFalse(score(replace(doc,blocks=blocks+(blocks[0],)),"pdf-16")["pass"])
+
+    def test_reversed_tokens_within_pdf_block_are_rejected(self):
+        expected=rows("pdf-16")
+        blocks=tuple(ParsedBlock("synthetic.pdf","a"*64,i,"paragraph",
+            " ".join(token for token,_ in reversed(expected[i*8:(i+1)*8])),None,(),
+            native=NativeAnchor(f"#/texts/{i}","body","native-text",(NativeLocation(i+1,(0,0,1,1),"TOPLEFT"),)))
+            for i in range(16))
+        doc=ParsedDocument("synthetic.pdf","a"*64,"partial",blocks)
+        self.assertFalse(score(doc,"pdf-16")["pass"])
+
+    def test_docx_sequence_and_exact_native_ref_are_required(self):
+        expected=rows("docx-400")
+        blocks=tuple(ParsedBlock("synthetic.docx","a"*64,i,"paragraph",token,None,(),
+            native=NativeAnchor(f"#/texts/{i}","body","native-text"))
+            for i,(token,_) in enumerate(expected))
+        doc=ParsedDocument("synthetic.docx","a"*64,"partial",blocks)
+        self.assertTrue(score(doc,"docx-400")["pass"])
+        self.assertFalse(score(replace(doc,blocks=blocks[::-1]),"docx-400")["pass"])
+        invalid=replace(blocks[0],native=replace(blocks[0].native,item_ref="#/texts/399"))
+        self.assertFalse(score(replace(doc,blocks=(invalid,)+blocks[1:]),"docx-400")["pass"])
+        reversed_single=replace(blocks[0],text=" ".join(t for t,_ in reversed(expected)))
+        self.assertFalse(score(replace(doc,blocks=(reversed_single,)),"docx-400")["pass"])
