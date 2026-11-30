@@ -52,13 +52,27 @@
   assert(find('Quotation')&&find('REQ-OKS-GENERATION: alpha'),'SELECTED_QUOTE');
   assert(!root().textContent.includes('REQ-OKS-GENERATION: beta'),'SELECTED_EXCLUDED_TEXT');
   assert(![...root().querySelectorAll('button')].some(el=>el.textContent==='chat-b.md'),'SELECTED_EXCLUDED_CITATION');
+  const revokedPreview=await prepare();
+  const previous=p.standalone;
+  await app.vault.setConfig('userIgnoreFilters',['chat-a.md']);
+  await wait(()=>p.standalone&&p.standalone!==previous,'NATIVE_SCOPE_HANDOFF');
+  await p.standalone.whenIdle();
+  await wait(()=>find('No scope selected'),'NATIVE_HISTORY_RETIREMENT');
+  revokedPreview.click();
+  assert(!root().querySelector('input[type=password]')&&!root().textContent.includes('REQ-OKS-GENERATION: alpha'),'NATIVE_STALE_HISTORY');
+  await app.vault.setConfig('userIgnoreFilters',[]);
+  await wait(()=>p.standalone&&p.standalone.status().status==='ready','NATIVE_CHANGE_BACK');
+  await p.standalone.whenIdle();
+  assert(find('No scope selected'),'NO_HISTORY_REVIVAL');
+  set(control('Scope'),'files');set(control('Paths (one per line), folder or property key'),'chat-a.md');
+  button('Apply scope').click();set(control('Question'),'REQ-OKS-GENERATION');
   const stalePreview=await prepare();await app.vault.modify(a,'REQ-OKS-GENERATION: changed\n');
   await wait(()=>find('No scope selected'),'SOURCE_INVALIDATION');
   stalePreview.click();
   assert(!root().querySelector('input[type=password]'),'STALE_SOURCE');
   app.workspace.detachLeavesOfType('oks-native-chat');await wait(()=>!root(),'CLOSE');
   assert(!JSON.stringify(p.settings).includes('fixture-success'),'TOKEN_NOT_PERSISTED');
-  return 'OBSIDIAN_NATIVE_CHAT_PASS: explicit vault-wide/files, default deny, exact preview, one-shot, stale input/source, plain-text claims, citations, verified history, close; synthetic loopback only';
+  return 'OBSIDIAN_NATIVE_CHAT_PASS: explicit vault-wide/files, default deny, exact preview, one-shot, stale input/source, plain-text claims, citations, verified history, native exclusion retirement/change-back, close; synthetic loopback only';
  }finally{
   app.workspace.detachLeavesOfType('oks-native-chat');await app.vault.delete(a);await app.vault.delete(b);await p.updateSettings(old);
   await new Promise(r=>setTimeout(r,250));await p.standalone.whenIdle();await p.openSearch();

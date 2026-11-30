@@ -39,6 +39,7 @@ export class SearchSettingsTab extends PluginSettingTab {
   private markingDraft?: {defaultAction:MarkAction;rules:string};
   private markingViewEpoch=0;
   private effectiveDraft?:string;
+  private clearEffectivePreview?:()=>void;
   private graphDraft?: string;
   private advancedInput?: AdvancedConfig;
   private ingestionInput?: IngestionConfig;
@@ -62,13 +63,17 @@ export class SearchSettingsTab extends PluginSettingTab {
     private readonly lastBasic?: () => BasicResponse | undefined,
     private readonly aiOperationStatus?: OperationStatusReader,
     private readonly previewMarking?: (config:NewMaterialRuleConfig)=>Promise<NewMaterialDecision>,
-    private readonly previewEffective?: (config:EffectivePolicyConfig)=>Promise<EffectivePolicyDecision>) {
+    private readonly previewEffective?: (config:EffectivePolicyConfig)=>Promise<EffectivePolicyDecision>,
+    private readonly cancelEffectivePreview?:()=>void) {
     super(app, plugin);
     plugin.register(() => this.hide());
   }
 
+  invalidateEffectivePreview():void {this.clearEffectivePreview?.();}
   hide(): void {
     this.markingViewEpoch++;
+    this.cancelEffectivePreview?.();
+    this.clearEffectivePreview=undefined;
     this.releaseProviderChecks?.();
     this.releaseProviderChecks = undefined;
   }
@@ -434,7 +439,8 @@ export class SearchSettingsTab extends PluginSettingTab {
     this.effectiveDraft??=JSON.stringify(saved??defaultEffectivePolicyConfig(),null,2);
     const error=alert(section),result=section.createEl('p'),epoch=this.markingViewEpoch;
     result.setAttribute('aria-live','polite');
-    let revision=0,saving=false;
+    let revision=0,previewRevision=0,saving=false;
+    this.clearEffectivePreview=()=>{previewRevision++;result.textContent='';};
     const parsed=():EffectivePolicyConfig|null=>{
       try{
         if(Buffer.byteLength(this.effectiveDraft!)>MAX_EFFECTIVE_POLICY_CONFIG_BYTES)return null;
@@ -446,32 +452,32 @@ export class SearchSettingsTab extends PluginSettingTab {
       .addTextArea(text=>{
         text.inputEl.setAttribute('aria-label',t('Effective policy (JSON)'));
         text.inputEl.rows=8;text.inputEl.maxLength=MAX_EFFECTIVE_POLICY_CONFIG_BYTES;
-        return text.setValue(this.effectiveDraft!).onChange(value=>{this.effectiveDraft=value;revision++;result.textContent='';});
+        return text.setValue(this.effectiveDraft!).onChange(value=>{this.effectiveDraft=value;revision++;this.cancelEffectivePreview?.();this.invalidateEffectivePreview();});
       });
     new Setting(section).setName(t('Local rule actions'))
       .addButton(button=>button.setButtonText(t('Preview active note')).onClick(async()=>{
         if(saving||this.markingViewEpoch!==epoch)return;
         const config=parsed();
         if(!config||!this.previewEffective){error.textContent=t('Invalid or unavailable effective policy.');return;}
-        const started=++revision;error.textContent='';result.textContent=t('Checking local original…');
+        const started=++previewRevision;error.textContent='';result.textContent=t('Checking local original…');
         try{
           const decision=await this.previewEffective(config);
-          if(this.markingViewEpoch!==epoch||revision!==started)return;
+          if(this.markingViewEpoch!==epoch||previewRevision!==started)return;
           result.textContent=f('Decision: {decision}; reason: {reason}. No provider authorization.',{
             decision:t(decision.decision==='eligible'?'Eligible':'Denied'),reason:decision.reason});
-        }catch{if(this.markingViewEpoch===epoch&&revision===started)result.textContent=t('Local preview unavailable.');}
+        }catch{if(this.markingViewEpoch===epoch&&previewRevision===started)result.textContent=t('Local preview unavailable.');}
       }))
       .addButton(button=>button.setButtonText(t('Save read-only policy')).onClick(async()=>{
         if(saving||this.markingViewEpoch!==epoch)return;
         const config=parsed();if(!config){error.textContent=t('Invalid or unavailable effective policy.');return;}
-        saving=true;const started=++revision;result.textContent='';
+        saving=true;const started=++revision;this.cancelEffectivePreview?.();this.invalidateEffectivePreview();
         try{if(await this.commit(settings=>{delete settings.markingRules;settings.effectivePolicy=structuredClone(config);},error)
           &&this.markingViewEpoch===epoch&&revision===started){this.effectiveDraft=undefined;this.markingDraft=undefined;this.display();}}
         finally{saving=false;}
       }))
       .addButton(button=>button.setButtonText(t('Disable read-only policy')).onClick(async()=>{
         if(saving||this.markingViewEpoch!==epoch||!saved)return;
-        saving=true;const started=++revision;result.textContent='';
+        saving=true;const started=++revision;this.cancelEffectivePreview?.();this.invalidateEffectivePreview();
         try{if(await this.commit(settings=>{delete settings.effectivePolicy;},error)
           &&this.markingViewEpoch===epoch&&revision===started){this.effectiveDraft=undefined;this.display();}}
         finally{saving=false;}

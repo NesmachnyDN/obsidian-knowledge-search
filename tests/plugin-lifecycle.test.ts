@@ -95,7 +95,7 @@ async function fixture() {
     on: (event:string,fn:()=>void) => { const ref={event}; if(event==='config-changed'){nativeConfig.add(fn);nativeRef.set(ref,fn);}return ref; },
     offref: (ref:object) => { const fn=nativeRef.get(ref);if(fn)nativeConfig.delete(fn);nativeRef.delete(ref); } },
     metadataCache: { userIgnoreFilters:null as unknown, isUserIgnored: (path:string) => nativeMatcher(path), on: () => ({}) },
-    workspace: { onLayoutReady: (fn: () => void) => { layout = fn; }, detachLeavesOfType: () => {} } };
+    workspace: { on: () => ({}), onLayoutReady: (fn: () => void) => { layout = fn; }, detachLeavesOfType: () => {} } };
   const plugin = new PluginClass(app as never, { id: 'oks-synthetic-evidence' } as never);
   Object.assign(plugin, { app, manifest: { id: 'oks-synthetic-evidence' } });
   const internal = plugin as unknown as { initializeStandalone(): Promise<void>; initializing?: Promise<void>; settingsQueue: Promise<void> };
@@ -2393,7 +2393,7 @@ test('06B.2c persisted graph mapping loads on startup while malformed graph does
 });
 
 
-test('HS3 effective preview without independent host operation authority is denied, including reload',async()=>{
+test('P0.3 effective preview is read-only, scope-bound and survives reload',async()=>{
   const f=await fixture();let replacement:LifecycleTestPlugin|undefined;
   const file=Object.assign(new Empty(),{path:'fixture.md'});
   Object.assign(f.plugin.app.vault,{getMarkdownFiles:()=>[file],getAbstractFileByPath:(path:string)=>path===file.path?file:null});
@@ -2413,9 +2413,9 @@ test('HS3 effective preview without independent host operation authority is deni
     await f.plugin.onload();f.layout();await f.internal.initializing;await f.plugin.standalone!.whenIdle();
     assert.equal(nativeLifecycleOwner(f.plugin),undefined);
     const original=await readFile(join(f.vault,file.path));
-    await assert.rejects(port(f.plugin).previewEffectivePolicy(config),/SOURCE_REJECTED/);
+    assert.equal((await port(f.plugin).previewEffectivePolicy(config)).reason,'default-denied');
     const eligible={...config,verifiedAbsent:'eligible'} as const;
-    await assert.rejects(port(f.plugin).previewEffectivePolicy(eligible),/SOURCE_REJECTED/);
+    assert.equal((await port(f.plugin).previewEffectivePolicy(eligible)).reason,'eligible-absent');
     for(const role of ['generation','reranking','embedding'] as const){
       const state=port(f.plugin).policyHostState({role,scopeId:port(f.plugin).sourceReader.rootId,
         scopeSources:[{sourceId:file.path,sourceSha256:hash(original)}],sources:[]});
@@ -2427,9 +2427,24 @@ test('HS3 effective preview without independent host operation authority is deni
     const read=reader.readVerifiedOriginal.bind(reader);
     let reads=0;
     reader.readVerifiedOriginal=async path=>{reads++;return read(path);};
-    try{await assert.rejects(port(f.plugin).previewEffectivePolicy(eligible),/SOURCE_REJECTED/);}
+    try{
+      assert.equal((await port(f.plugin).previewEffectivePolicy(eligible)).reason,'eligible-absent');
+      assert.equal(reads,2);
+      const entered=deferredDrain(),gate=deferredDrain();
+      reader.readVerifiedOriginal=async path=>{reads++;const proof=await read(path);entered.release();await gate.promise;return proof;};
+      const pending=port(f.plugin).previewEffectivePolicy(eligible);
+      const rejected=assert.rejects(pending,/SOURCE_CHANGED|CANCELLED|SOURCE_REJECTED/);
+      await entered.promise;
+      try{
+        const basic=await f.plugin.searchController.search(uiRequest('REQ-LIFE-1',1));
+        assert.ok(basic.ok&&basic.value.status==='ok');
+        f.plugin.searchController.cancelLocalPolicyPreview();
+      }finally{gate.release();}
+      await rejected;
+      assert.equal(reads,3);
+    }
     finally{reader.readVerifiedOriginal=read;}
-    assert.equal(reads,0);
+    assert.equal(reads,3);
     assert.deepEqual(await readFile(join(f.vault,file.path)),original);
     const rev=f.plugin.searchController.sourceAuthorityRevision();
     await f.plugin.patchSettings(s=>{s.effectivePolicy=eligible;});
@@ -2447,7 +2462,7 @@ test('HS3 effective preview without independent host operation authority is deni
     await replacement.standalone!.whenIdle();
     assert.equal(nativeLifecycleOwner(replacement),undefined);
     assert.deepEqual(replacement.settings.effectivePolicy,eligible);
-    await assert.rejects(port(replacement).previewEffectivePolicy(eligible),/SOURCE_REJECTED/);
+    assert.equal((await port(replacement).previewEffectivePolicy(eligible)).reason,'eligible-absent');
     assert.deepEqual(await readFile(join(f.vault,file.path)),original);
   }finally{replacement?.onunload();await f.cleanup();}
 });
@@ -2696,6 +2711,74 @@ test('HS1/HS3 production host applies delegated file/folder/descendant/pattern m
     assert.equal(f.nativeConfig.size,1);
     p.onunload();assert.equal(f.nativeConfig.size,0);
   }finally{await f.cleanup();}
+});
+
+test('P0.3 preview retires on native scope change; excluded original has zero preview reads',async()=>{
+  const f=await fixture(),p=f.plugin;
+  const file=Object.assign(new Empty(),{path:'fixture.md'});
+  Object.assign(p.app.vault,{getMarkdownFiles:()=>[file],getAbstractFileByPath:(path:string)=>path===file.path?file:null});
+  Object.assign(p.app.workspace,{getActiveFile:()=>file});
+  const config={...defaultEffectivePolicyConfig(),verifiedAbsent:'eligible'} as const;
+  const gate=deferredDrain(),entered=deferredDrain();
+  let pending:Promise<EffectivePolicyDecision>|undefined;
+  try{
+    await p.onload();f.layout();const old=await nativeReady(f);
+    const reader=nativeOwner(p).sourceReader,read=reader.readVerifiedOriginal.bind(reader);
+    let reads=0;
+    reader.readVerifiedOriginal=async path=>{reads++;const proof=await read(path);entered.release();await gate.promise;return proof;};
+    pending=nativeOwner(p).previewEffectivePolicy(config);
+    const rejected=assert.rejects(pending,/SOURCE_CHANGED|CANCELLED|SOURCE_REJECTED|SEARCH_SCOPE_RESTRICTED/);
+    await entered.promise;
+    f.setNative(['fixture.md'],path=>path==='fixture.md');
+    assert.equal(p.standalone,undefined);
+    gate.release();await rejected;
+    const next=await nativeReady(f);assert.notEqual(next,old);assert.equal(reads,1);
+    const restricted=nativeOwner(p).sourceReader,restrictedRead=restricted.readVerifiedOriginal.bind(restricted);
+    let excludedReads=0;
+    restricted.readVerifiedOriginal=async path=>{excludedReads++;return restrictedRead(path);};
+    await assert.rejects(nativeOwner(p).previewEffectivePolicy(config),/SOURCE_REJECTED/);
+    assert.equal(excludedReads,0);
+    f.setNative([]);await nativeReady(f);
+    assert.equal((await nativeOwner(p).previewEffectivePolicy(config)).reason,'eligible-absent');
+  }finally{gate.release();await pending?.catch(()=>{});await f.cleanup();}
+});
+
+for(const mode of ['active-note-change-back','settings','same-byte-replacement','unload'] as const)
+test('P0.3 preview cannot publish across '+mode,async()=>{
+  const f=await fixture(),p=f.plugin;
+  const file=Object.assign(new Empty(),{path:'fixture.md'}),other=Object.assign(new Empty(),{path:'other.md'});
+  let active=file;
+  const workspaceEvents=new Map<string,()=>void>();
+  Object.assign(p.app.vault,{getMarkdownFiles:()=>[file],getAbstractFileByPath:(path:string)=>path===file.path?file:null});
+  Object.assign(p.app.workspace,{getActiveFile:()=>active,on:(event:string,callback:()=>void)=>{workspaceEvents.set(event,callback);return {};}});
+  const config={...defaultEffectivePolicyConfig(),verifiedAbsent:'eligible'} as const;
+  const entered=deferredDrain(),gate=deferredDrain();
+  let pending:Promise<EffectivePolicyDecision>|undefined,change:Promise<unknown>|undefined;
+  try{
+    await p.onload();f.layout();const engine=await nativeReady(f);
+    const reader=nativeOwner(p).sourceReader,read=reader.readVerifiedOriginal.bind(reader);
+    let reads=0;
+    reader.readVerifiedOriginal=async path=>{reads++;const proof=await read(path);if(reads===1){entered.release();await gate.promise;}return proof;};
+    pending=nativeOwner(p).previewEffectivePolicy(config);
+    const rejected=assert.rejects(pending,/SOURCE_CHANGED|CANCELLED|SOURCE_REJECTED|SEARCH_SCOPE_RESTRICTED/);
+    await entered.promise;
+    if(mode==='active-note-change-back'){
+      active=other;workspaceEvents.get('file-open')!();
+      active=file;workspaceEvents.get('file-open')!();
+    }else if(mode==='settings'){
+      change=p.patchSettings(s=>{s.effectivePolicy=defaultEffectivePolicyConfig();});
+      await new Promise(resolve=>setImmediate(resolve));
+    }else if(mode==='same-byte-replacement'){
+      const path=join(f.vault,file.path),bytes=await readFile(path);
+      await rename(path,join(f.root,'old-original'));await writeFile(path,bytes);
+    }else p.onunload();
+    gate.release();await rejected;await change;
+    assert.equal(reads,mode==='same-byte-replacement'?2:1);
+    if(mode==='active-note-change-back'){
+      await engine.whenIdle();
+      assert.equal((await nativeOwner(p).previewEffectivePolicy(config)).reason,'eligible-absent');
+    }
+  }finally{gate.release();await pending?.catch(()=>{});await change?.catch(()=>{});await f.cleanup();}
 });
 
 test('HS2 native config change-back and restored generation never revive the old owner',async()=>{
