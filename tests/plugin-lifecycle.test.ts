@@ -55,7 +55,7 @@ class HostItemView {
   contentEl=new TestElement();
   constructor(_leaf:unknown){}
 }
-const host = { getLanguage:()=>'en', Plugin: HostPlugin, FileSystemAdapter, ItemView: HostItemView, Modal: Empty, Notice: Empty,
+const host = { apiVersion:'1.15.1', Platform:{isDesktopApp:true}, getLanguage:()=>'en', Plugin: HostPlugin, FileSystemAdapter, ItemView: HostItemView, Modal: Empty, Notice: Empty,
   PluginSettingTab: Empty, Setting: Empty, TFile: Empty, MarkdownView: Empty };
 const originalLoad = Module._load;
 Module._load = function(name, ...args) { return name === 'obsidian' ? host : originalLoad.call(this,name,...args); };
@@ -86,13 +86,25 @@ async function fixture() {
   const oldWorker = globalThis.Worker;
   globalThis.Worker = SyntheticWorker as unknown as typeof Worker; SyntheticWorker.instances = [];
   let layout!: () => void;
-  const app = { vault: { adapter: new FileSystemAdapter(vault), configDir: '.obsidian',
-    getMarkdownFiles: () => [{ path: 'fixture.md' }], on: () => ({}) },
-    metadataCache: { on: () => ({}) }, workspace: { onLayoutReady: (fn: () => void) => { layout = fn; }, detachLeavesOfType: () => {} } };
+  const nativeConfig=new Set<() => void>();
+  const nativeRef=new Map<object,()=>void>();
+  let nativeRules:unknown=null;
+  let nativeMatcher:(path:string)=>unknown=()=>false;
+  const app = { version:'1.15.1',vault: { adapter: new FileSystemAdapter(vault), configDir: '.obsidian',
+    getMarkdownFiles: () => [{ path: 'fixture.md' }], getConfig: (key:string) => key==='userIgnoreFilters'?nativeRules:undefined,
+    on: (event:string,fn:()=>void) => { const ref={event}; if(event==='config-changed'){nativeConfig.add(fn);nativeRef.set(ref,fn);}return ref; },
+    offref: (ref:object) => { const fn=nativeRef.get(ref);if(fn)nativeConfig.delete(fn);nativeRef.delete(ref); } },
+    metadataCache: { userIgnoreFilters:null as unknown, isUserIgnored: (path:string) => nativeMatcher(path), on: () => ({}) },
+    workspace: { onLayoutReady: (fn: () => void) => { layout = fn; }, detachLeavesOfType: () => {} } };
   const plugin = new PluginClass(app as never, { id: 'oks-synthetic-evidence' } as never);
   Object.assign(plugin, { app, manifest: { id: 'oks-synthetic-evidence' } });
   const internal = plugin as unknown as { initializeStandalone(): Promise<void>; initializing?: Promise<void>; settingsQueue: Promise<void> };
-  return { root, vault, plugin, internal, layout: () => layout(), cleanup: async () => {
+  const setNative=(rules:unknown,matcher:(path:string)=>unknown=()=>false,emit=true)=>{
+    nativeRules=rules;nativeMatcher=matcher;
+    app.metadataCache.userIgnoreFilters=Array.isArray(rules)?rules.map(()=>({})):null;
+    if(emit)for(const notify of [...nativeConfig])notify();
+  };
+  return { root, vault, app, nativeConfig, setNative, plugin, internal, layout: () => layout(), cleanup: async () => {
     plugin.onunload(); await internal.initializing; await internal.settingsQueue;
     // The optional lifecycle owner drains independently of Basic. Do not
     // restore process-global XDG or remove the synthetic root before it settles.
@@ -108,6 +120,7 @@ test('plugin waits for layout; concurrent init shares one worker; disable/re-ena
   try {
     await f.plugin.onload(); assert.equal(SyntheticWorker.instances.length,0);
     f.layout(); await Promise.all([f.internal.initializeStandalone(),f.internal.initializeStandalone()]);
+    assert.notEqual(f.plugin.standalone,undefined,`startup failed: ${f.plugin.standaloneError}`);
     await f.plugin.standalone!.whenIdle(); assert.equal(f.plugin.standalone!.status().status,'ready');
     assert.equal(SyntheticWorker.instances.length,1);
     await f.plugin.updateSettings({ ...f.plugin.settings, enabled: false });
@@ -119,6 +132,23 @@ test('plugin waits for layout; concurrent init shares one worker; disable/re-ena
     assert.equal(SyntheticWorker.instances.length,2); assert.equal(SyntheticWorker.instances[1]!.terminated,false);
     f.plugin.onunload(); assert.equal(SyntheticWorker.instances[1]!.terminated,true);
     f.plugin.onunload(); f.layout(); assert.equal(SyntheticWorker.instances.length,2);
+  } finally { await f.cleanup(); }
+});
+test('native config change seals the current source before physical drain and only then replaces it', async () => {
+  const f = await fixture();
+  try {
+    await f.plugin.onload(); f.layout(); await f.internal.initializing; await f.plugin.standalone!.whenIdle();
+    const old=f.plugin.standalone!;
+    for(const notify of [...f.nativeConfig]) notify();
+    // The callback must synchronously revoke the public source slot; the old
+    // worker is physically drained before a replacement can be admitted.
+    assert.equal(f.plugin.standalone,undefined);
+    assert.equal(SyntheticWorker.instances[0]!.terminated,true);
+    for(let i=0;i<50&&f.plugin.standalone===undefined;i++) await new Promise(resolve=>setTimeout(resolve,2));
+    assert.notEqual(f.plugin.standalone,undefined);
+    assert.notEqual(f.plugin.standalone,old);
+    await f.plugin.standalone!.whenIdle();
+    assert.equal(SyntheticWorker.instances.length,2);
   } finally { await f.cleanup(); }
 });
 test('unload during initial asynchronous open never starts an orphan worker', async () => {
@@ -466,14 +496,14 @@ test('D6 B-LIFECYCLE-01: detached dense drain survives ingestion toggle and relo
       ++calls; throw new Error('synthetic admission reached');
     };
     search = replacement.searchAdvanced(legacyQuery);
-    const outcome = assert.rejects(search, /synthetic admission reached/);
+    const outcome = assert.rejects(search, /MODEL_UNAVAILABLE/);
     await (replacement as unknown as { initializing: Promise<void> }).initializing;
     await replacement.standalone!.whenIdle();
     assert.equal(replacement.standalone!.status().status, 'ready');
     assert.equal(calls, 0, 'legacy manager reached before prior dense writer drained');
     drain.release();
     await toggle; await outcome;
-    assert.equal(calls, 1);
+    assert.equal(calls, 0, "scope-denied legacy route remains closed after drain");
   } finally {
     drain.release(); await toggle?.catch(() => {}); await search?.catch(() => {});
     replacement?.onunload(); await f.cleanup();
@@ -536,7 +566,7 @@ test('D6 B-LIFECYCLE-01: failed prior storage drain denies replacement while lex
 });
 
 
-test('D6 B-LIFECYCLE-02: same host transfers CURRENT ownership, handles events and reopens for legacy rebuild', async () => {
+test('D6 B-LIFECYCLE-02: same host transfers CURRENT ownership, handles events and denies legacy rebuild under native scope', async () => {
   const f = await fixture();
   const files = new Map([['fixture.md', Object.assign(new Empty(), {path:'fixture.md'})]]);
   const events = new Map<string, (file: {path:string}, oldPath?:string) => void>();
@@ -564,9 +594,9 @@ test('D6 B-LIFECYCLE-02: same host transfers CURRENT ownership, handles events a
     await f.plugin.onload();f.layout();await f.internal.initializing;
     await f.plugin.standalone!.whenIdle();
     await f.plugin.patchSettings(enableLegacy);
-    assert.equal((await f.plugin.searchAdvanced(legacyQuery)).status,'ok','open actual legacy store');
+    await assert.rejects(f.plugin.searchAdvanced(legacyQuery),/MODEL_UNAVAILABLE/);
     await f.plugin.cancelAdvancedWork(); // Ordinary cancellation is not an ownership handoff.
-    assert.equal((await f.plugin.searchAdvanced(legacyQuery)).status,'ok');
+    await assert.rejects(f.plugin.searchAdvanced(legacyQuery),/MODEL_UNAVAILABLE/);
     const space:EmbeddingSpace={model:'fixture',revision:'v1',dimension:3,normalization:'unit-l2',
       serializationId:'utf8-verbatim-v1',queryInstructionId:'identity-v1',documentInstructionId:'identity-v1'};
     await f.plugin.patchSettings(s=>{
@@ -598,29 +628,17 @@ test('D6 B-LIFECYCLE-02: same host transfers CURRENT ownership, handles events a
 
     await f.plugin.patchSettings(enableLegacy);
     assert.equal(denseLifecycle(f.plugin),undefined);
-    assert.equal((await f.plugin.searchAdvanced(legacyQuery)).status,'ok','reopen authoritative CURRENT');
-    // Exercise actual legacy publication with the canonical synthetic fixture and
-    // a mocked parser/model boundary; no external provider or model weights.
-    const fixture=JSON.parse(await readFile('contracts/fixtures/advanced-ingestion-v1.json','utf8'))
-      .cases[0] as {rawBase64:string;response:IngestResponse};
-    const response=fixture.response;response.source!.scopeId=preview.scopeId;
-    const path=response.source!.sourceId;
-    files.set(path,Object.assign(new Empty(),{path}));
-    await writeFile(join(f.vault,path),Buffer.from(fixture.rawBase64,'base64'));
-    emit('create',files.get(path)!);
-    f.plugin.advancedIngestion.verified=async (p,allowed)=>p===path&&allowed()?response:null;
-    f.plugin.advancedIngestion.verifiedAll=async allowed=>({documents:allowed(path)?[response]:[],staleCount:0});
-    const model=JSON.parse(await readFile('benchmarks/embedding/results.json','utf8'));
-    f.plugin.advancedIngestion.runner.embed=async (_cfg,texts):Promise<ModelReply>=>({
-      protocolVersion:4,requestId:'synthetic',operation:'embed',status:'ok',error:null,
-      identity:{...model.identity,effective_max_tokens:384,runtime_tokenizer_parity_verified:true},
-      vectors:texts.map(()=>Array.from({length:1024},(_,i)=>i===0?1:0)),diagnostics:[],
-    });
-    await f.plugin.indexAdvancedPath(path,true);
-    assert.equal(f.plugin.advancedRetrieval.snapshot().indexedSources,1);
-    const legacy=await f.plugin.searchAdvanced({...legacyQuery,query:'REQ-X-1',requestedMode:'hybrid'});
-    assert.equal(legacy.status,'ok',legacy.error??'legacy rebuild failed');
-    assert.ok(legacy.hits.some(hit=>hit.sourceId===path));
+    // Advanced cannot activate its legacy artifacts or start model work
+    // under the native-scope host. The separately tested manager is unchanged.
+    let managerCalls=0;
+    f.plugin.advancedRetrieval.search=async()=>{managerCalls++;throw Error('unexpected search');};
+    f.plugin.advancedIngestion.runner.embed=async()=>{managerCalls++;throw Error('unexpected model');};
+    await assert.rejects(f.plugin.searchAdvanced(legacyQuery),/MODEL_UNAVAILABLE/);
+    await assert.rejects(f.plugin.indexAdvancedPath('renamed.md',true),/MODEL_UNAVAILABLE/);
+    assert.equal(managerCalls,0);
+    const final=await f.plugin.standalone!.search({protocolVersion:2,requestId:'still-basic',
+      query:'REQ-LIFE-2',requestedMode:'lexical',limit:5});
+    assert.equal(final.status,'ok');assert.equal(final.hits[0]?.sourceId,'renamed.md');
   } finally {
     server.closeAllConnections();
     if(server.listening)await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));
@@ -2121,45 +2139,6 @@ type LifecycleTestOwner={opening?:Promise<void>;exactAuthorityActive():boolean;c
 const nativeLifecycleOwner=(plugin:InstanceType<typeof PluginClass>)=>
   (plugin as unknown as {lifecycleOwner?:{owner:LifecycleTestOwner;key:string}}).lifecycleOwner;
 
-test('POLICY.2e3c production adapter restores a committed ledger and retires before source observers',async()=>{
-  const f=await fixture();
-  try{
-    const {file,events,reader}=await lifecycleFixture(f);
-    await f.plugin.onload();f.layout();await f.internal.initializing;await f.plugin.standalone!.whenIdle();
-    const owner=nativeLifecycleOwner(f.plugin)!.owner;await owner.opening;
-    assert.equal(owner.exactAuthorityActive(),true);
-    const invalidate=f.plugin.searchController.invalidateSource.bind(f.plugin.searchController);
-    let observed=false;
-    f.plugin.searchController.invalidateSource=(obligations)=>{
-      observed=true;assert.equal(owner.exactAuthorityActive(),false);return invalidate(obligations);
-    };
-    events.get('modify')!(file);
-    assert.equal(observed,true);assert.equal(owner.exactAuthorityActive(),false);
-    await owner.close();
-    const reopened=await DurableLifecycleLedger.open({path:f.vault,rootId:reader.rootId},f.plugin.manifest.id);
-    try{assert.equal((await reopened.read())?.snapshot.baselineAdmitted,true);}finally{await reopened.close();}
-    await f.plugin.standalone!.whenIdle();assert.equal(f.plugin.standalone!.status().status,'ready');
-  }finally{await f.cleanup();}
-});
-
-test('POLICY.2e3c pending prior lifecycle drain does not block Basic and unload cancels the optional startup',async()=>{
-  const f=await fixture();
-  const barriers=(globalThis as unknown as Record<symbol,Map<string,Promise<void>>>)[Symbol.for('oks.policy.lifecycle-owner.close-barriers.v1')]!;
-  const key=JSON.stringify([resolve(f.vault),f.plugin.manifest.id]);
-  let release!:()=>void;const prior=new Promise<void>(resolve=>{release=resolve;});
-  barriers.set(key,prior);
-  try{
-    await f.plugin.onload();f.layout();await f.internal.initializing;await f.plugin.standalone!.whenIdle();
-    assert.equal(f.plugin.standalone!.status().status,'ready');
-    const owner=nativeLifecycleOwner(f.plugin)!.owner;
-    assert.equal(owner.exactAuthorityActive(),false);
-    f.plugin.onunload();await owner.close();
-    assert.equal(owner.exactAuthorityActive(),false);
-    assert.ok(barriers.has(key)); // physical prior obligation still retained
-    release();await barriers.get(key);
-  }finally{release();await f.cleanup();}
-});
-
 /** Seed actual private durable state; only the Node host boundary is synthetic. */
 async function lifecycleFixture(f:Awaited<ReturnType<typeof fixture>>) {
   const file=Object.assign(new Empty(),{path:'fixture.md'});
@@ -2178,103 +2157,50 @@ async function lifecycleFixture(f:Awaited<ReturnType<typeof fixture>>) {
 }
 
 type LifecycleTestPlugin=InstanceType<typeof PluginClass>;
-/** Pause the production reader's descriptor proof, not the owner or its restore logic. */
-function gateNativeRestore(plugin:LifecycleTestPlugin) {
-  let release!:()=>void,entered!:()=>void;
-  const gate=new Promise<void>(resolve=>{release=resolve;});
-  const reading=new Promise<void>(resolve=>{entered=resolve;});
-  const p=plugin as unknown as {startLifecycleOwner(reader:BoundedVaultReader,root:string,revision:number):void};
-  const start=p.startLifecycleOwner.bind(p);
-  p.startLifecycleOwner=(reader,root,revision)=>{
-    const read=reader.readLifecycleProof.bind(reader);
-    reader.readLifecycleProof=async path=>{entered();await gate;return read(path);};
-    start(reader,root,revision);
-  };
-  return {reading,release};
-}
 
-for(const event of ['modify','folder-rename','root-switch'] as const)
-test('POLICY.2e3c native '+event+' during actual asynchronous restoration permanently fences the old epoch',{timeout:8000},async()=>{
-  const f=await fixture();const gate=gateNativeRestore(f.plugin);
-  try{
-    const {file,events,reader}=await lifecycleFixture(f);
-    await f.plugin.onload();f.layout();await gate.reading;
-    const owner=nativeLifecycleOwner(f.plugin)!.owner;
-    assert.equal(owner.exactAuthorityActive(),false);
-    const invalidate=f.plugin.searchController.invalidateSource.bind(f.plugin.searchController);
-    let observed=false;
-    f.plugin.searchController.invalidateSource=obligations=>{
-      observed=true;assert.equal(owner.exactAuthorityActive(),false);return invalidate(obligations);
-    };
-    const originalAdapter=f.plugin.app.vault.adapter;
-    if(event==='root-switch'){
-      const other=join(f.root,'other-vault');await mkdir(other);
-      Object.assign(f.plugin.app.vault,{adapter:new FileSystemAdapter(other)});
-      gate.release();await owner.opening;assert.equal(owner.exactAuthorityActive(),false);
-      Object.assign(f.plugin.app.vault,{adapter:originalAdapter});
-      assert.equal(owner.exactAuthorityActive(),false);await owner.close();
-    }else{
-      if(event==='modify')events.get('modify')!(file);
-      else events.get('rename')!({path:'moved-folder'},'old-folder');
-      assert.equal(observed,true);
-      gate.release();await owner.opening;assert.equal(owner.exactAuthorityActive(),false);await owner.close();
-    }
-    assert.equal(owner.exactAuthorityActive(),false);
-    const reopened=await DurableLifecycleLedger.open({path:f.vault,rootId:reader.rootId},f.plugin.manifest.id);
-    try{assert.equal((await reopened.read())?.snapshot.baselineAdmitted,true);}finally{await reopened.close();}
-    await f.internal.initializing;await f.plugin.standalone!.whenIdle();
-    assert.equal(f.plugin.standalone!.status().status,'ready');
-  }finally{gate.release();await f.cleanup();}
-});
-
-test('POLICY.2e3c folder rename retires restored native authority before source observers',async()=>{
+test('HS3 historical full-domain ledger cannot be activated by an empty native scope',async()=>{
   const f=await fixture();
   try{
-    const {events}=await lifecycleFixture(f);
-    await f.plugin.onload();f.layout();await f.internal.initializing;
-    const owner=nativeLifecycleOwner(f.plugin)!.owner;await owner.opening;
-    assert.equal(owner.exactAuthorityActive(),true);
-    const invalidate=f.plugin.searchController.invalidateSource.bind(f.plugin.searchController);
-    let observed=false;
-    f.plugin.searchController.invalidateSource=obligations=>{
-      observed=true;assert.equal(owner.exactAuthorityActive(),false);return invalidate(obligations);
-    };
-    events.get('rename')!({path:'moved-folder'},'old-folder');
-    assert.equal(observed,true);assert.equal(owner.exactAuthorityActive(),false);
-    await owner.close();
+    const {file,events,reader}=await lifecycleFixture(f);
+    await f.plugin.onload();f.layout();await f.internal.initializing;await f.plugin.standalone!.whenIdle();
+    assert.equal(nativeLifecycleOwner(f.plugin),undefined);
+    const p=f.plugin as unknown as {sourceReader:BoundedVaultReader};
+    await assert.rejects(p.sourceReader.completeMarkdownInventory(),/SEARCH_SCOPE/);
+    const reopened=await DurableLifecycleLedger.open({path:f.vault,rootId:reader.rootId},f.plugin.manifest.id);
+    try{assert.equal((await reopened.read())?.snapshot.baselineAdmitted,true);}finally{await reopened.close();}
+    const revision=f.plugin.searchController.sourceAuthorityRevision();
+    events.get('modify')!(file);
+    assert.equal(f.plugin.searchController.sourceAuthorityCurrent(revision),false);
+    await f.plugin.standalone!.whenIdle();
+    const result=await f.plugin.searchController.search(uiRequest('REQ-LIFE-1',1));
+    assert.ok(result.ok&&result.value.status==='ok'&&result.value.hits.length===1);
+    assert.equal(nativeLifecycleOwner(f.plugin),undefined);
   }finally{await f.cleanup();}
 });
 
-test('POLICY.2e3c replacement native plugin waits for actual old ledger drain while Basic is ready',{timeout:8000},async()=>{
+test('HS3 historical prior ledger drain remains independent of Basic and cannot admit replacement',async()=>{
   const f=await fixture();let replacement:LifecycleTestPlugin|undefined;
-  let release!:()=>void,entered!:()=>void;
-  const gate=new Promise<void>(resolve=>{release=resolve;});
-  const closing=new Promise<void>(resolve=>{entered=resolve;});
+  const barriers=(globalThis as unknown as Record<symbol,Map<string,Promise<void>>>)[Symbol.for('oks.policy.lifecycle-owner.close-barriers.v1')]!;
+  const key=JSON.stringify([resolve(f.vault),f.plugin.manifest.id]);
+  let release!:()=>void;const prior=new Promise<void>(resolve=>{release=resolve;});
+  barriers.set(key,prior);
   try{
-    const {reader}=await lifecycleFixture(f);
     await f.plugin.onload();f.layout();await f.internal.initializing;await f.plugin.standalone!.whenIdle();
-    const old=nativeLifecycleOwner(f.plugin)!.owner;await old.opening;
-    assert.equal(old.exactAuthorityActive(),true);
-    const ledger=(old as unknown as {ledger:DurableLifecycleLedger}).ledger;
-    const close=ledger.close.bind(ledger);
-    ledger.close=async()=>{entered();await gate;await close();};
-    f.plugin.onunload();await closing;assert.equal(old.exactAuthorityActive(),false);
+    assert.equal(f.plugin.standalone!.status().status,'ready');
+    assert.equal(nativeLifecycleOwner(f.plugin),undefined);
+    f.plugin.onunload();
     replacement=replacementPlugin(f);await replacement.onload();f.layout();
     await (replacement as unknown as {initializing:Promise<void>}).initializing;
     await replacement.standalone!.whenIdle();
-    const next=nativeLifecycleOwner(replacement)!.owner;
-    let opened=false;void next.opening!.then(()=>{opened=true;});
-    await new Promise(resolve=>setTimeout(resolve,30));
-    assert.equal(opened,false);assert.equal(next.exactAuthorityActive(),false);
     assert.equal(replacement.standalone!.status().status,'ready');
-    await assert.rejects(DurableLifecycleLedger.open({path:f.vault,rootId:reader.rootId},f.plugin.manifest.id),/LIFECYCLE_LEDGER_UNAVAILABLE/);
-    release();await old.close();await next.opening;
-    assert.equal(old.exactAuthorityActive(),false);assert.equal(next.exactAuthorityActive(),true);
-    await next.close();
-  }finally{release();replacement?.onunload();await f.cleanup();}
+    assert.equal(nativeLifecycleOwner(replacement),undefined);
+    assert.equal(barriers.get(key),prior);
+    release();await prior;
+    assert.equal(nativeLifecycleOwner(replacement),undefined);
+  }finally{release();barriers.delete(key);replacement?.onunload();await f.cleanup();}
 });
 
-test('POLICY.2c native create, same-owner edits and exact rename preserve new identity while preview verifies current bytes',async()=>{
+test('HS3 native create, edit and rename remain searchable while legacy preview is denied before reading',async()=>{
   const f=await fixture();
   let file=Object.assign(new Empty(),{path:'fixture.md'});
   const events=new Map<string,(file:unknown,oldPath?:string)=>void>();
@@ -2286,39 +2212,34 @@ test('POLICY.2c native create, same-owner edits and exact rename preserve new id
   try{
     await f.plugin.onload();f.layout();await f.internal.initializing;await f.plugin.standalone!.whenIdle();
     const original=await readFile(join(f.vault,file.path));
-    assert.equal((await preview(rules)).reason,'lifecycle-unresolved');
+    await assert.rejects(preview(rules),/SOURCE_REJECTED/);
     await f.plugin.patchSettings(s=>{s.markingRules=rules;});
     await f.plugin.standalone!.whenIdle();
     assert.deepEqual(f.plugin.settings.markingRules,rules);
     file=Object.assign(new Empty(),{path:'new-note.md'});
     await writeFile(join(f.vault,file.path),original);
     events.get('create')!(file);await f.plugin.standalone!.whenIdle();
-    const decision=await preview(rules);
-    assert.equal(decision.action,'set-private');assert.equal(decision.externalBlocked,true);
+    await assert.rejects(preview(rules),/SOURCE_REJECTED/);
     const modified=Buffer.concat([original,Buffer.from('\n# Modified synthetic')]);
     await writeFile(join(f.vault,file.path),modified);
     const revision=f.plugin.searchController.sourceAuthorityRevision();
     events.get('modify')!(file);await f.plugin.standalone!.whenIdle();
     assert.equal(f.plugin.searchController.sourceAuthorityCurrent(revision),false);
-    const edited=await preview(rules);
-    assert.equal(edited.action,'set-private');assert.equal(edited.externalBlocked,true);
-    assert.equal(edited.sha256,hash(modified));assert.notEqual(edited.sha256,decision.sha256);
+    await assert.rejects(preview(rules),/SOURCE_REJECTED/);
     events.get('metadata:changed')!(file);await f.plugin.standalone!.whenIdle();
-    assert.equal((await preview(rules)).action,'set-private');
+    await assert.rejects(preview(rules),/SOURCE_REJECTED/);
     const oldPath=file.path;
     await rename(join(f.vault,oldPath),join(f.vault,'renamed-note.md'));file.path='renamed-note.md';
     events.get('rename')!(file,oldPath);await f.plugin.standalone!.whenIdle();
-    const moved=await preview(rules);
-    assert.equal(moved.action,'set-private');assert.equal(moved.sourceId,file.path);
-    assert.equal(moved.sha256,hash(modified));
+    await assert.rejects(preview(rules),/SOURCE_REJECTED/);
     events.get('rename')!(file,'unknown.md');await f.plugin.standalone!.whenIdle();
-    assert.equal((await preview(rules)).reason,'lifecycle-unresolved');
+    await assert.rejects(preview(rules),/SOURCE_REJECTED/);
     assert.deepEqual(await readFile(join(f.vault,file.path)),modified);
     f.plugin.onunload();await assert.rejects(preview(rules),/SOURCE_REJECTED/);
   }finally{await f.cleanup();}
 });
 
-test('06H.2 native registered chat separates retrieve, classify, preview and one-shot generation; stale controls cannot send',async()=>{
+for(const nativeScopeChange of [false,true])test('06H.2 native registered chat separates retrieve, classify, preview and one-shot generation; stale controls cannot send; nativeScopeChange='+nativeScopeChange,async()=>{
   const f=await fixture();
   const file=Object.assign(new Empty(),{path:'fixture.md'});
   Object.assign(f.plugin.app.vault,{getMarkdownFiles:()=>[file],getAbstractFileByPath:(path:string)=>path===file.path?file:null});
@@ -2387,6 +2308,18 @@ test('06H.2 native registered chat separates retrieve, classify, preview and one
       assert.equal(controller.sourceAuthorityRevision(),revision);assert.equal(sends,1);
     };
     assert.equal((await controller.search(uiRequest('REQ-LIFE-1',1))).ok,true);assertRetained();
+    if(nativeScopeChange){
+      const old=f.plugin.standalone,lease=nativeOwner(f.plugin).nativeExclusions!;
+      f.setNative(['fixture.md'],path=>path==='fixture.md');
+      assert.equal(lease.scope.current(),false);
+      assert.ok(find('No scope selected'));assert.equal(find('Quotation'),undefined);
+      assert.throws(()=>controller.readRetainedChatHistory(session));
+      confirm.onclick!();assert.equal(sends,1);
+      const replacement=await nativeReady(f);
+      assert.notEqual(replacement,old);assert.equal(replacement.status().sources,0);
+      assert.equal((await replacement.search(uiRequest('REQ-LIFE-1',1))).hits.length,0);
+      return;
+    }
     const selected=root.all().find(el=>el.type==='checkbox');assert.ok(selected);selected.checked=true;selected.onchange?.();
     question.oninput?.();assert.equal(selected.checked,false);
     // Explicit shared revocation historically clears retained history, but
@@ -2460,7 +2393,7 @@ test('06B.2c persisted graph mapping loads on startup while malformed graph does
 });
 
 
-test('P0.1c native effective mode reads originals without ledger or provider admission, including reload',async()=>{
+test('HS3 effective preview without independent host operation authority is denied, including reload',async()=>{
   const f=await fixture();let replacement:LifecycleTestPlugin|undefined;
   const file=Object.assign(new Empty(),{path:'fixture.md'});
   Object.assign(f.plugin.app.vault,{getMarkdownFiles:()=>[file],getAbstractFileByPath:(path:string)=>path===file.path?file:null});
@@ -2480,9 +2413,9 @@ test('P0.1c native effective mode reads originals without ledger or provider adm
     await f.plugin.onload();f.layout();await f.internal.initializing;await f.plugin.standalone!.whenIdle();
     assert.equal(nativeLifecycleOwner(f.plugin),undefined);
     const original=await readFile(join(f.vault,file.path));
-    assert.equal((await port(f.plugin).previewEffectivePolicy(config)).reason,'default-denied');
+    await assert.rejects(port(f.plugin).previewEffectivePolicy(config),/SOURCE_REJECTED/);
     const eligible={...config,verifiedAbsent:'eligible'} as const;
-    assert.equal((await port(f.plugin).previewEffectivePolicy(eligible)).decision,'eligible');
+    await assert.rejects(port(f.plugin).previewEffectivePolicy(eligible),/SOURCE_REJECTED/);
     for(const role of ['generation','reranking','embedding'] as const){
       const state=port(f.plugin).policyHostState({role,scopeId:port(f.plugin).sourceReader.rootId,
         scopeSources:[{sourceId:file.path,sourceSha256:hash(original)}],sources:[]});
@@ -2491,24 +2424,12 @@ test('P0.1c native effective mode reads originals without ledger or provider adm
       assert.equal(state.rules,undefined);assert.deepEqual(state.effective?.config,config);
     }
     const reader=port(f.plugin).sourceReader;
-    const adapter=f.plugin.app.vault.adapter;
-    const other=join(f.root,'unrelated');await mkdir(other);
-    Object.assign(f.plugin.app.vault,{adapter:new FileSystemAdapter(other)});
-    try{
-      await assert.rejects(port(f.plugin).previewEffectivePolicy(eligible),/SOURCE_CHANGED/);
-      assert.equal(port(f.plugin).policyHostState({role:'generation',scopeId:reader.rootId,scopeSources:[],sources:[]}),null);
-    }finally{Object.assign(f.plugin.app.vault,{adapter});}
     const read=reader.readVerifiedOriginal.bind(reader);
     let reads=0;
-    reader.readVerifiedOriginal=async path=>{
-      const observed=await read(path);
-      if(++reads===1){
-        await writeFile(join(f.vault,'replacement.tmp'),original);await rename(join(f.vault,'replacement.tmp'),join(f.vault,file.path));
-      }
-      return observed;
-    };
-    try{await assert.rejects(port(f.plugin).previewEffectivePolicy(eligible),/SOURCE_CHANGED/);}
+    reader.readVerifiedOriginal=async path=>{reads++;return read(path);};
+    try{await assert.rejects(port(f.plugin).previewEffectivePolicy(eligible),/SOURCE_REJECTED/);}
     finally{reader.readVerifiedOriginal=read;}
+    assert.equal(reads,0);
     assert.deepEqual(await readFile(join(f.vault,file.path)),original);
     const rev=f.plugin.searchController.sourceAuthorityRevision();
     await f.plugin.patchSettings(s=>{s.effectivePolicy=eligible;});
@@ -2526,7 +2447,7 @@ test('P0.1c native effective mode reads originals without ledger or provider adm
     await replacement.standalone!.whenIdle();
     assert.equal(nativeLifecycleOwner(replacement),undefined);
     assert.deepEqual(replacement.settings.effectivePolicy,eligible);
-    assert.equal((await port(replacement).previewEffectivePolicy(eligible)).decision,'eligible');
+    await assert.rejects(port(replacement).previewEffectivePolicy(eligible),/SOURCE_REJECTED/);
     assert.deepEqual(await readFile(join(f.vault,file.path)),original);
   }finally{replacement?.onunload();await f.cleanup();}
 });
@@ -2660,7 +2581,7 @@ for(const afterSignal of [false,true])test('GS4 host current Basic open with fai
 
 // HS2 prerequisite: logical revocation alone is not the physical host handoff.
 // Keep the existing source-owner barrier until the exact old navigator settles.
-for(const transition of ['disable-reenable','reload'] as const)
+for(const transition of ['disable-reenable','reload','native-change'] as const)
 for(const boundary of ['first-read','editor-open'] as const)
 test('HS2 navigation drain: '+transition+' / '+boundary,async()=>{
   const f=await fixture(),p=f.plugin,c=p.searchController;
@@ -2695,6 +2616,9 @@ test('HS2 navigation drain: '+transition+' / '+boundary,async()=>{
       const disabling=p.updateSettings({...p.settings,enabled:false});
       const enabling=p.updateSettings({...p.settings,enabled:true});
       transitionWork=Promise.all([disabling,enabling]);
+    }else if(transition==='native-change'){
+      f.setNative([]);
+      transitionWork=f.internal.settingsQueue;
     }else{
       p.onunload();
       replacement=new PluginClass(p.app,{id:p.manifest.id} as never);
@@ -2728,4 +2652,301 @@ test('HS2 navigation drain: '+transition+' / '+boundary,async()=>{
     gate.release();await opening?.catch(()=>{});await transitionWork?.catch(()=>{});
     replacement?.onunload();await f.cleanup();
   }
+});
+
+type NativeOwnerProbe={sourceReader:BoundedVaultReader;nativeExclusions?:{scope:{revision:string;current():boolean}};runProbe():Promise<void>;
+  previewEffectivePolicy(c:EffectivePolicyConfig):Promise<EffectivePolicyDecision>};
+const nativeOwner=(p:InstanceType<typeof PluginClass>)=>p as unknown as NativeOwnerProbe;
+async function nativeReady(f:Awaited<ReturnType<typeof fixture>>){
+  await f.internal.settingsQueue;
+  await f.internal.initializing;
+  const engine=f.plugin.standalone;assert.ok(engine,f.plugin.standaloneError??'missing scoped owner');
+  await engine.whenIdle();assert.equal(engine.status().status,'ready');
+  return engine;
+}
+
+test('HS1/HS3 production host applies delegated file/folder/descendant/pattern matches before originals, UI/API and typed Properties',async()=>{
+  const f=await fixture(),p=f.plugin;
+  const paths=['fixture.md','hidden/file.md','hidden/deep/child.md','hidden-other/visible.md','secret.rule.md'];
+  const excluded=new Set(['fixture.md','hidden/file.md','hidden/deep/child.md','secret.rule.md']);
+  const raw='---\nscore: 17\n---\n# Scope\nHSNATIVE common marker.\n';
+  const files=new Map(paths.map(path=>[path,Object.assign(new Empty(),{path})]));
+  Object.assign(p.app.vault,{getMarkdownFiles:()=>[...files.values()],getAbstractFileByPath:(path:string)=>files.get(path)??null});
+  try{
+    for(const path of paths){await mkdir(join(f.vault,path,'..'),{recursive:true});await writeFile(join(f.vault,path),raw);}
+    f.setNative(['fixture.md','hidden/','/\\.rule\\.md$/'],path=>excluded.has(path),false);
+    await p.onload();f.layout();const engine=await nativeReady(f);
+    const reader=nativeOwner(p).sourceReader;
+    assert.deepEqual(await reader.list(),['hidden-other/visible.md']);
+    assert.equal(engine.status().sources,1);
+    const request=uiRequest('HSNATIVE common marker.',20);
+    const direct=await p.api.request({apiVersion:1,operation:'search',request});
+    assert.ok(direct.ok&&typeof direct.value==='object'&&'hits' in direct.value&&direct.value.status==='ok');
+    assert.deepEqual(direct.value.hits.map(hit=>hit.sourceId),['hidden-other/visible.md']);
+    const typed=await p.searchController.search(uiRequest('',20,[{key:'score',valueType:'number',operator:'eq',value:17}]));
+    assert.ok(typed.ok&&typed.value.status==='ok');
+    assert.deepEqual(typed.value.hits.map(hit=>hit.sourceId),['hidden-other/visible.md']);
+    let editorReads=0;
+    const file=files.get('fixture.md')!;
+    const editor={getValue(){editorReads++;throw Error('forbidden editor content');},listSelections(){throw Error('forbidden selection');}};
+    Object.assign(p.app.workspace,{getActiveViewOfType:()=>({file,editor})});
+    for(const kind of ['active-note','editor-selection'] as const)await assert.rejects(p.openChat(kind),/SOURCE_REJECTED/);
+    assert.equal(editorReads,0);
+    for(const path of excluded)await assert.rejects(reader.read(path),/SEARCH_SCOPE_RESTRICTED/);
+    assert.equal(f.nativeConfig.size,1);
+    p.onunload();assert.equal(f.nativeConfig.size,0);
+  }finally{await f.cleanup();}
+});
+
+test('HS2 native config change-back and restored generation never revive the old owner',async()=>{
+  const f=await fixture(),p=f.plugin;
+  const gate=deferredDrain(),entered=deferredDrain();
+  try{
+    await p.onload();f.layout();const old=await nativeReady(f);
+    const lease=nativeOwner(p).nativeExclusions!;
+    const close=old.close.bind(old);old.close=async()=>{await close();entered.release();await gate.promise;};
+    f.setNative(['fixture.md'],path=>path==='fixture.md');
+    await navigationWatchdog(entered.promise);
+    assert.equal(lease.scope.current(),false);assert.equal(p.standalone,undefined);
+    assert.equal(f.nativeConfig.size,0);
+    f.setNative([]);
+    assert.equal((await p.searchController.search(uiRequest('REQ-LIFE-1',1))).ok,false);
+    assert.equal(SyntheticWorker.instances.length,1);
+    gate.release();const next=await nativeReady(f);
+    assert.notEqual(next,old);assert.notEqual(nativeOwner(p).nativeExclusions!.scope.revision,lease.scope.revision);
+    assert.equal(lease.scope.current(),false);
+    assert.equal((await next.search(uiRequest('REQ-LIFE-1',1))).hits.length,1);
+    assert.equal(f.nativeConfig.size,1);
+  }finally{gate.release();await f.cleanup();}
+});
+
+for(const mode of ['missed-event','matcher-replacement','matcher-failure'] as const)
+test('HS2 fail-closed native observation and bounded explicit recovery: '+mode,async()=>{
+  const f=await fixture(),p=f.plugin;
+  try{
+    await p.onload();f.layout();const old=await nativeReady(f);
+    const lease=nativeOwner(p).nativeExclusions!;
+    const response=await p.searchController.search(uiRequest('REQ-LIFE-1',1));
+    assert.ok(response.ok&&response.value.hits.length===1);
+    if(mode==='missed-event')f.setNative(['fixture.md'],()=>true,false);
+    else if(mode==='matcher-replacement')f.app.metadataCache.isUserIgnored=()=>true;
+    else f.setNative(null,()=>{throw Error('broken native matcher');},false);
+    if(mode==='matcher-failure')await p.searchController.search(uiRequest('REQ-LIFE-1',1));
+    else assert.equal(p.searchController.snapshot().response,null);
+    await f.internal.settingsQueue;
+    assert.equal(p.standalone,undefined);assert.equal(lease.scope.current(),false);
+    assert.equal(p.searchController.snapshot().response,null);
+    assert.equal(SyntheticWorker.instances.length,1);
+    assert.equal(f.nativeConfig.size,0);
+    f.app.metadataCache.isUserIgnored=()=>false;f.setNative([]);
+    await p.controlSearch('rebuild');const next=await nativeReady(f);
+    assert.notEqual(next,old);assert.equal((await next.search(uiRequest('REQ-LIFE-1',1))).hits.length,1);
+  }finally{await f.cleanup();}
+});
+
+for(const [label,rules] of [['unknown',undefined],['malformed',[42]]] as const)
+test('HS1 native startup '+label+' never starts a parser; explicit repair recovers',async()=>{
+  const f=await fixture();
+  try{
+    f.setNative(rules,()=>false,false);await f.plugin.onload();f.layout();await f.internal.initializing;
+    assert.equal(f.plugin.standalone,undefined);assert.equal(f.plugin.standaloneError,'SEARCH_SCOPE_INVALID');
+    assert.equal(SyntheticWorker.instances.length,0);assert.equal(f.nativeConfig.size,0);
+    f.setNative([]);await f.plugin.controlSearch('rebuild');
+    const next=await nativeReady(f);assert.equal(next.status().sources,1);
+  }finally{await f.cleanup();}
+});
+
+for(const boundary of ['engine-close','navigation-drain'] as const)
+test('HS2 rejected '+boundary+' denies exact replacement including reload',async()=>{
+  const f=await fixture(),p=f.plugin;let replacement:InstanceType<typeof PluginClass>|undefined;
+  try{
+    await p.onload();f.layout();const old=await nativeReady(f);
+    if(boundary==='engine-close'){const close=old.close.bind(old);old.close=async()=>{await close();throw Error('synthetic close rejection');};}
+    else {const nav=(p as unknown as {navigator:SourceNavigator<unknown>}).navigator;nav.drainDisposed=async()=>{throw Error('synthetic navigation drain rejection');};}
+    f.setNative([]);await f.internal.settingsQueue;
+    assert.equal(p.standalone,undefined);assert.equal(f.nativeConfig.size,0);
+    await p.controlSearch('rebuild');assert.equal(p.standalone,undefined);
+    p.onunload();replacement=replacementPlugin(f);await replacement.onload();f.layout();
+    await (replacement as unknown as {initializing:Promise<void>}).initializing;
+    assert.equal(replacement.standalone,undefined);assert.equal(SyntheticWorker.instances.length,1);
+  }finally{replacement?.onunload();await f.cleanup();}
+});
+
+test('HS2 reentrant native retirement within source retirement wave recovers after the exact outer wave',async()=>{
+  const f=await fixture(),p=f.plugin;
+  try{
+    await p.onload();f.layout();const old=await nativeReady(f);
+    const lease=nativeOwner(p).nativeExclusions!;
+    p.searchController.invalidateSource([()=>{
+      f.setNative(['fixture.md'],path=>path==='fixture.md');
+      assert.equal(lease.scope.current(),false);
+      assert.equal(p.standalone,undefined);
+    }]);
+    const next=await nativeReady(f);
+    assert.notEqual(next,old);
+    assert.equal(lease.scope.current(),false);
+    assert.equal(next.status().sources,0);
+    assert.equal(f.nativeConfig.size,1);
+  }finally{await f.cleanup();}
+});
+
+for(const rejected of [false,true])test('HS2 native handoff waits for exact tracked source drains, rejected='+rejected,async()=>{
+  const f=await fixture(),p=f.plugin;
+  const first=deferredDrain(),second=deferredDrain();
+  try{
+    await p.onload();f.layout();const old=await nativeReady(f);
+    p.searchController.trackSourceDrain(first.promise);
+    p.searchController.trackSourceDrain(second.promise);
+    f.setNative(['fixture.md'],path=>path==='fixture.md');
+    assert.equal(p.standalone,undefined);
+    let settled=false;void f.internal.settingsQueue.then(()=>{settled=true;});
+    if(rejected)first.reject(Error('synthetic source drain failure'));else first.release();
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    assert.equal(settled,false);assert.equal(SyntheticWorker.instances.length,1);
+    second.release();await f.internal.settingsQueue;
+    if(rejected){
+      assert.equal(p.standalone,undefined);
+      await p.controlSearch('rebuild');assert.equal(p.standalone,undefined);
+    }else{
+      const next=await nativeReady(f);assert.notEqual(next,old);assert.equal(next.status().sources,0);
+    }
+  }finally{first.release();second.release();await f.cleanup();}
+});
+
+test('HS3 scoped production Graph, chat, Dense and legacy routes enforce one native authority',async()=>{
+  const f=await fixture(),p=f.plugin;
+  const paths=['fixture.md','allowed.md'],files=new Map(paths.map(path=>[path,Object.assign(new Empty(),{path})]));
+  const raw='# Synthetic\nREQ-LIFE-1: local only.\n';
+  Object.assign(p.app.vault,{getMarkdownFiles:()=>[...files.values()],getAbstractFileByPath:(path:string)=>files.get(path)??null});
+  const space:EmbeddingSpace={model:'fixture',revision:'v1',dimension:3,normalization:'unit-l2',
+    serializationId:'utf8-verbatim-v1',queryInstructionId:'identity-v1',documentInstructionId:'identity-v1'};
+  try{
+    await writeFile(join(f.vault,'allowed.md'),raw);
+    f.setNative(['fixture.md'],path=>path==='fixture.md',false);
+    const {parseGraphDraft}=await import('../plugin/src/search/graph-settings');
+    const mapping=parseGraphDraft('{"schemaVersion":"oks-06b-mapping-v1","rules":[]}')!;
+    Object.assign(p,{saved:{...defaultSettings(),graph:{state:'configured',mapping}}});
+    await p.onload();f.layout();await nativeReady(f);
+    await p.patchSettings(s=>{s.ai.embedding={state:'configured',transport:'local',origin:'http://127.0.0.1:1',
+      identity:{model:space.model,revision:space.revision},
+      limits:{timeoutMs:1500,maxInputBytes:4096,maxCandidates:8,maxOutputTokens:32,maxConcurrent:1}};});
+    const reader=nativeOwner(p).sourceReader as unknown as {readDescriptor(path:string):Promise<unknown>};
+    const read=reader.readDescriptor.bind(reader),reads:string[]=[];
+    reader.readDescriptor=async path=>{reads.push(path);return read(path);};
+    const scope=(sourceId:string)=>({mode:'selected',kind:'files',sourceIds:[sourceId]});
+    const graphRequest={requestId:'hs3-graph',query:'REQ-LIFE-1',limit:5,matchMode:'literal',
+      expansion:{depth:0,direction:'outgoing',fanOut:16,maxExpanded:32}};
+    const graph=await p.searchController.graphSearch({...graphRequest,scope:{mode:'vault-wide'}});
+    assert.ok(graph.ok);
+    assert.deepEqual(graph.value.scope.sources.map(source=>source.sourceId),['allowed.md']);
+    assert.ok(graph.value.candidates.length>0&&graph.value.candidates.every(c=>c.sourceId==='allowed.md'));
+    assert.equal((await p.searchController.graphSearch({...graphRequest,scope:scope('fixture.md')})).ok,false);
+    const chatRequest={requestId:'hs3-chat',query:'REQ-LIFE-1',limit:5,matchMode:'literal'};
+    const chat=await p.searchController.startScopedChatRetrieval(scope('allowed.md'),chatRequest).result;
+    assert.ok(chat.ok&&chat.value.hits.length>0&&chat.value.hits.every(hit=>hit.sourceId==='allowed.md'));
+    const denied=await p.searchController.startScopedChatRetrieval(scope('fixture.md'),chatRequest).result;
+    assert.ok(!denied.ok||denied.value.hits.length===0);
+    const dense=(p as unknown as {denseHost:ApiDenseHost}).denseHost;
+    const before=reads.length;
+    await assert.rejects(dense.prepare({kind:'rebuild',paths:['fixture.md'],space}));
+    assert.equal(reads.length,before);
+    const preview=await dense.prepare({kind:'rebuild',paths:['allowed.md'],space});
+    assert.ok(preview.evidence.length>0&&preview.evidence.every(hit=>hit.sourceId==='allowed.md'));
+    // No confirmation or provider request. Legacy routes deny before worker
+    // entry, source read, derived activation or navigation.
+    await assert.rejects(p.ingestAdvancedPath('fixture.md'),/ADVANCED_UNAVAILABLE/);
+    await assert.rejects(p.ingestAdvancedPath('allowed.md'),/ADVANCED_UNAVAILABLE/);
+    assert.equal(await p.verifiedAdvancedResult('fixture.md'),null);
+    await assert.rejects(p.indexAdvancedPath('fixture.md'),/MODEL_UNAVAILABLE/);
+    await assert.rejects(p.searchAdvanced(legacyQuery),/MODEL_UNAVAILABLE/);
+    await assert.rejects(p.openAdvancedHit({} as Parameters<typeof p.openAdvancedHit>[0]),/MODEL_UNAVAILABLE/);
+    assert.ok(reads.length>0&&reads.every(path=>path==='allowed.md'));
+    const basic=await p.searchController.search(uiRequest('REQ-LIFE-1',5));
+    assert.ok(basic.ok&&basic.value.hits.every(hit=>hit.sourceId==='allowed.md'));
+    assert.ok(basic.value.hits.length>0);
+  }finally{await f.cleanup();}
+});
+
+test('HS2 native rename into and out of exclusions and delete/replacement stay incremental under the same owner',async()=>{
+  const f=await fixture(),p=f.plugin;
+  let file=Object.assign(new Empty(),{path:'fixture.md'});
+  const files=new Map([[file.path,file]]),events=new Map<string,(file:unknown,oldPath?:string)=>void>();
+  const on=f.app.vault.on.bind(f.app.vault);
+  Object.assign(p.app.vault,{getMarkdownFiles:()=>[...files.values()],getAbstractFileByPath:(path:string)=>files.get(path)??null,
+    on:(name:string,fn:(file:unknown,oldPath?:string)=>void)=>{
+      if(name==='config-changed')return on(name,()=>fn(undefined));
+      events.set(name,fn);return {};
+    }});
+  try{
+    await mkdir(join(f.vault,'hidden'));
+    f.setNative(['hidden/'],path=>path.startsWith('hidden/'),false);
+    await p.onload();f.layout();const engine=await nativeReady(f);
+    const lease=nativeOwner(p).nativeExclusions!;
+    const reader=nativeOwner(p).sourceReader as unknown as {readDescriptor(path:string):Promise<unknown>};
+    const read=reader.readDescriptor.bind(reader),reads:string[]=[];
+    reader.readDescriptor=async path=>{reads.push(path);return read(path);};
+    const move=async(path:string)=>{
+      const old=file.path;await rename(join(f.vault,old),join(f.vault,path));
+      files.delete(old);file.path=path;files.set(path,file);
+      events.get('rename')!(file,old);await engine.whenIdle();
+      assert.equal(p.standalone,engine);assert.equal(nativeOwner(p).nativeExclusions,lease);
+      assert.equal(lease.scope.current(),true);
+    };
+    await move('hidden/fixture.md');
+    assert.equal((await engine.search(uiRequest('REQ-LIFE-1',5))).hits.length,0);
+    await move('visible.md');
+    assert.deepEqual((await engine.search(uiRequest('REQ-LIFE-1',5))).hits.map(hit=>hit.sourceId),['visible.md']);
+    await rm(join(f.vault,file.path));files.delete(file.path);events.get('delete')!(file);await engine.whenIdle();
+    assert.equal((await engine.search(uiRequest('REQ-LIFE-1',5))).hits.length,0);
+    file=Object.assign(new Empty(),{path:'visible.md'});
+    await writeFile(join(f.vault,file.path),'# Replacement\nREQ-LIFE-2: local only.\n');files.set(file.path,file);
+    events.get('create')!(file);await engine.whenIdle();
+    assert.equal((await engine.search(uiRequest('REQ-LIFE-1',5))).hits.length,0);
+    assert.deepEqual((await engine.search(uiRequest('REQ-LIFE-2',5))).hits.map(hit=>hit.sourceId),['visible.md']);
+    assert.ok(reads.length>0&&reads.every(path=>!path.startsWith('hidden/')));
+    assert.equal(p.standalone,engine);assert.equal(lease.scope.current(),true);assert.equal(SyntheticWorker.instances.length,1);
+  }finally{await f.cleanup();}
+});
+
+test('HS2 native scope change during startup enumeration retires the captured owner and recovers',async()=>{
+  const f=await fixture(),p=f.plugin;
+  let changed=false,previous:typeof p.standalone;
+  const observed=deferredDrain();
+  Object.assign(p.app.vault,{getMarkdownFiles:()=>{
+    if(!changed){
+      changed=true;previous=p.standalone;
+      f.setNative(['fixture.md'],path=>path==='fixture.md');
+      observed.release();
+    }
+    return [{path:'fixture.md'}];
+  }});
+  try{
+    await p.onload();f.layout();await f.internal.initializing;
+    // The reconciliation enumeration is asynchronous; wait for its exact
+    // event rather than observing the settings queue before the event exists.
+    await navigationWatchdog(observed.promise);
+    await f.internal.settingsQueue;
+    const engine=await nativeReady(f);
+    assert.equal(changed,true);assert.ok(previous);assert.notEqual(engine,previous);
+    assert.equal(engine.status().sources,0);
+    assert.equal(SyntheticWorker.instances.length,2);
+    assert.equal(SyntheticWorker.instances[0]!.terminated,true);
+    assert.equal(f.nativeConfig.size,1);
+  }finally{await f.cleanup();}
+});
+
+test('HS2 existing passive source seal is retired before a native abort listener can observe it',async()=>{
+  const f=await fixture(),p=f.plugin;
+  try{
+    await p.onload();f.layout();await nativeReady(f);
+    const seal=p.searchController.captureSourceAuthority();assert.ok(seal);
+    const lease=nativeOwner(p).nativeExclusions! as unknown as {scope:{retirementSignal:AbortSignal}};
+    let observed:boolean|undefined;
+    lease.scope.retirementSignal.addEventListener('abort',()=>{observed=seal.retired;},{once:true});
+    f.setNative(['fixture.md'],path=>path==='fixture.md');
+    assert.equal(observed,true);
+    assert.equal(seal.retired,true);
+    await nativeReady(f);
+    assert.equal(seal.retired,true);
+  }finally{await f.cleanup();}
 });
