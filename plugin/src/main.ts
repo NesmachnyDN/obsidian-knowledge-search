@@ -6,7 +6,7 @@ import { configDigest } from './ai/disclosure';
 import { NewMaterialTracker } from './ai/new-material-tracker';
 import { NativeLifecycleOwner } from './ai/native-lifecycle-owner';
 import { InitialBaselineModal, baselineNotice } from './ai/native-baseline-modal';
-import { decideEffectivePolicy, type EffectivePolicyConfig, type EffectivePolicyDecision } from './ai/effective-policy';
+import { decideEffectivePolicy, validEffectivePolicyConfig, type EffectivePolicyConfig, type EffectivePolicyDecision } from './ai/effective-policy';
 import { decideNewMaterialMarking, type NewMaterialRuleConfig, type NewMaterialDecision } from './ai/new-material-policy';
 import { DenseMachine } from './ai/dense-machine';
 import { DenseUiController } from './ai/dense-ui-controller';
@@ -89,6 +89,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
   settings: SearchSettings = defaultSettings();
   private navigator?: SourceNavigator<TFile>;
   private chatSettings?: Modal;
+  private settingsTab?: SearchSettingsTab;
   private chatOpenEpoch=0;
   private retiringNavigator?: SourceNavigator<TFile>;
   private sourceReader?: BoundedVaultReader;
@@ -275,7 +276,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
       status: value => { if (this.unloaded) return; this.resultModal?.close(); new Notice(`Synthetic probe: ${value}`); },
       result: response => { if (this.unloaded) return; this.resultModal?.close(); this.resultModal = new ResultModal(this.app, response); this.resultModal.open(); },
     });
-    this.addSettingTab(new SearchSettingsTab(this.app, this, () => this.settings, change => this.patchSettings(change), () => this.purgeIndex(),
+    this.settingsTab=new SearchSettingsTab(this.app, this, () => this.settings, change => this.patchSettings(change), () => this.purgeIndex(),
       () => this.advancedHealth.snapshot(), () => this.checkAdvancedHealth(),
       () => this.advancedIngestion.snapshot(), () => this.ingestAdvancedActiveFile(),
       () => this.advancedRetrieval.snapshot(), () => this.indexAdvancedActiveFile(),
@@ -284,7 +285,15 @@ export default class SyntheticEvidencePlugin extends Plugin {
       () => this.searchController.snapshot().response ?? undefined,
       role => role === 'embedding' ? this.denseMachine.pending() ?
         {phase:'permission-required',error:null} : this.denseUi.operationStatus() :
-        this.searchController.evidenceOperationStatus(role), config=>this.previewNewMaterial(config), config=>this.previewEffectivePolicy(config)));
+        this.searchController.evidenceOperationStatus(role), config=>this.previewNewMaterial(config), config=>this.previewEffectivePolicy(config),
+      ()=>this.searchController.cancelLocalPolicyPreview());
+    this.addSettingTab(this.settingsTab);
+    const retirePreview=()=>{
+      this.searchController.cancelLocalPolicyPreview();
+      this.settingsTab?.invalidateEffectivePreview();
+    };
+    this.registerEvent(this.app.workspace.on('file-open',retirePreview));
+    this.registerEvent(this.app.workspace.on('active-leaf-change',retirePreview));
     this.addCommand({ id:'ingest-active-advanced-source', name:'Ingest active Vault document (Advanced opt-in)',
       callback: () => { void this.ingestAdvancedActiveFile().catch(error =>
         new Notice('OKS Advanced: '+(error instanceof IngestError?error.code:'ADVANCED_UNAVAILABLE'))); } });
@@ -329,6 +338,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
         if (affectsFixture) obligations.push(() => probe?.cancel(), () => modal?.close());
       }
       this.searchController.invalidateSource(obligations);
+      this.settingsTab?.invalidateEffectivePreview();
     };
     this.registerEvent(this.app.vault.on('create', file => nativeChange(file, undefined, false, 'create')));
     this.registerEvent(this.app.vault.on('modify', file => nativeChange(file, undefined, true, 'modify')));
@@ -364,21 +374,23 @@ export default class SyntheticEvidencePlugin extends Plugin {
   }
   /** Prospective local decision over one current original; no admission or lifecycle registration. */
   private async previewEffectivePolicy(config:EffectivePolicyConfig):Promise<EffectivePolicyDecision>{
-    // Revocable engine preview requires an independent host operation
-    // authority; the legacy callback-only host cannot provide it (#78/#79).
-    if(!this.legacySourceRouteAdmitted())throw new StandaloneError('SOURCE_REJECTED');
     const engine=this.standalone,reader=this.sourceReader,file=this.app.workspace.getActiveFile(),adapter=this.app.vault.adapter;
     if(!engine||!reader||!(file instanceof TFile)||!(adapter instanceof FileSystemAdapter)||this.unloaded||this.denseSettingsChanging)
       throw new StandaloneError('SOURCE_REJECTED');
-    const path=file.path,root=adapter.getBasePath(),revision=this.searchController.sourceAuthorityRevision();
-    const current=()=>!this.unloaded&&!this.denseSettingsChanging&&this.standalone===engine&&this.sourceReader===reader
+    const path=file.path,root=adapter.getBasePath();
+    if(!validEffectivePolicyConfig(config)||!this.nativePathAllowed(path)||this.currentNativeScopeId()!==reader.rootId)
+      throw new StandaloneError('SOURCE_REJECTED');
+    const snapshot=structuredClone(config),operation=this.searchController.beginLocalPolicyPreview();
+    const current=()=>operation.current()&&!this.unloaded&&!this.denseSettingsChanging&&this.standalone===engine&&this.sourceReader===reader
       &&this.app.vault.adapter===adapter&&adapter.getBasePath()===root&&reader.matchesRootPath(root)
-      &&this.searchController.sourceAuthorityCurrent(revision)
-      &&this.app.workspace.getActiveFile()===file&&file.path===path&&this.app.vault.getAbstractFileByPath(path)===file;
-    if(!current())throw new StandaloneError('SOURCE_CHANGED');
-    const snapshot=structuredClone(config),proof=await engine.previewPolicyMetadata(path,current,true);
-    if(!current())throw new StandaloneError('SOURCE_CHANGED');
-    return decideEffectivePolicy(snapshot,{sourceId:path,sha256:proof.sha256,rootId:reader.rootId,proof,origin:null});
+      &&this.app.workspace.getActiveFile()===file&&file.path===path&&this.app.vault.getAbstractFileByPath(path)===file
+      &&this.nativePathAllowed(path)&&operation.current();
+    try{
+      if(!current())throw new StandaloneError('SOURCE_CHANGED');
+      const proof=await engine.previewPolicyMetadata(path,current,true,operation.signal);
+      if(!current())throw new StandaloneError('SOURCE_CHANGED');
+      return decideEffectivePolicy(snapshot,{sourceId:path,sha256:proof.sha256,rootId:reader.rootId,proof,origin:null});
+    }finally{operation.release();}
   }
   async openSearch(): Promise<void> {
     if (this.unloaded) return;
@@ -493,6 +505,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
         return;
       }
       this.denseSettingsChanging = true;
+      this.settingsTab?.invalidateEffectivePreview();
       this.retireLifecycleOwner();
       if(this.settings.effectivePolicy||settings.effectivePolicy)this.markingTracker.clear();
       try {
@@ -622,6 +635,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
     this.retireLifecycleOwner();
     const retiringHost = this.denseHost;
     const result = this.searchController.control(action, retiringHost);
+    this.settingsTab?.invalidateEffectivePreview();
     if (!result.ok) { new Notice(`OKS: ${result.error}`); return; }
     try { await this.patchSettings(settings => { settings.paused = action === 'pause' || action === 'cancel'; }); }
     catch { new Notice('OKS: settings could not be saved.'); }
@@ -1029,6 +1043,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
     const dense=this.reserveDenseClose(exclusions?.rootPath);
     const drain=dense.drain.catch(()=>{/* optional AI storage barrier remains closed */});
     try{this.searchController.detach();}catch{failure=true;}
+    this.settingsTab?.invalidateEffectivePreview();
     try{navigator?.dispose();}catch{failure=true;}
     dense.start();
     if(hasSourceOwner){

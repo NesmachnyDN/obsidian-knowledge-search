@@ -162,6 +162,47 @@
     await app.vault.modify(b,original);await sleep(350);await p.standalone.whenIdle();
     await prepare('rebuild');approve('fixture-success');
     await wait(()=>message().includes('rebuild: ok'),'MACHINE_RESTORE_INDEX');
+    // Existing isolated synthetic fixture: exercise a populated index across
+    // a real native scope change, with no change to the production API.
+    const nativeEngine=p.standalone,nativeHost=p.denseHost;
+    const nativeGeneration=nativeEngine.status().generationId;
+    await prepare();
+    const previous=nativeHost.prepared.preview,scopeBefore=count();
+    assert(nativeHost.isPreviewCurrent(previous),'NATIVE_PREVIEW_CURRENT');
+    await app.vault.setConfig('userIgnoreFilters',['dense-a.md']);
+    await wait(()=>p.standalone&&p.standalone!==nativeEngine&&p.denseHost,'NATIVE_HANDOFF');
+    await p.standalone.whenIdle();
+    assert(!nativeHost.isPreviewCurrent(previous),'NATIVE_PREVIEW_RETIRED');
+    assert(p.standalone.status().generationId!==nativeGeneration,'NATIVE_GENERATION_CHANGED');
+    assert(!root()?.querySelector('.oks-dense-confirm')&&resultCount()===0,'NATIVE_UI_RETIRED');
+    let excluded=false;
+    try{await p.denseHost.prepare({kind:'rebuild',paths:request.scope,space});}catch{excluded=true;}
+    assert(excluded&&count()===scopeBefore,'NATIVE_EXCLUDED_DENIED');
+    // A permitted sibling must not reuse the wider persisted generation.
+    await p.openSearch();
+    set('.oks-dense-paths','dense-b.md');set('.oks-dense-mode','dense','change');
+    set('.oks-query','REQ-OKS-DENSE');set('.oks-tag','');set('.oks-link-target','');
+    click('.oks-dense-prepare');
+    await wait(()=>!!root().querySelector('.oks-dense-confirm'),'NATIVE_SIBLING_PREVIEW');
+    assert(el('.oks-dense-path-preview').textContent==='dense-b.md','NATIVE_SIBLING_ONLY');
+    assert(count()===scopeBefore,'NATIVE_SIBLING_NO_PRECONSENT_REQUEST');
+    approve('fixture-success');
+    await wait(()=>message().includes('SOURCE_STALE')||message().includes('NOT_READY'),'NATIVE_WIDER_INDEX_DENIED');
+    assert(count()===scopeBefore&&resultCount()===0,'NATIVE_WIDER_INDEX_NO_REQUEST');
+    const basic=await p.searchController.search({protocolVersion:2,requestId:'native-dense-basic',query:'REQ-OKS-DENSE',requestedMode:'lexical',limit:10});
+    assert(basic.ok&&basic.value.status==='ok'&&basic.value.hits.length===1&&basic.value.hits[0].sourceId==='dense-b.md','NATIVE_BASIC_SIBLING');
+    const restrictedEngine=p.standalone;
+    await app.vault.setConfig('userIgnoreFilters',[]);
+    await wait(()=>p.standalone&&p.standalone!==restrictedEngine&&p.denseHost,'NATIVE_CHANGE_BACK');
+    await p.standalone.whenIdle();
+    assert(!nativeHost.isPreviewCurrent(previous)&&!p.denseHost.isPreviewCurrent(previous)&&count()===scopeBefore,'NATIVE_NO_REVIVAL');
+    await p.openSearch();set('.oks-dense-paths','dense-a.md\ndense-b.md');
+    set('.oks-dense-mode','hybrid','change');set('.oks-tag','fixture-a');set('.oks-link-target','target');
+    await prepare('rebuild');approve('fixture-success');
+    await wait(()=>message().includes('rebuild: ok'),'NATIVE_FRESH_REBUILD');
+    await run();await wait(()=>message().includes('executed hybrid')&&message().endsWith('ok'),'NATIVE_FRESH_RESULT');
+    assert(resultCount()===1&&count()===scopeBefore+2,'NATIVE_RECOVERY_EXACT_REQUESTS');
+
     await prepare();const beforeMutation=count();approve('fixture-delay');
     await wait(()=>count()>beforeMutation,'MUTATION_HTTP_STARTED');
     await app.vault.modify(a,'REQ-OKS-DENSE: changed\n');await sleep(1500);await p.standalone.whenIdle();
@@ -170,7 +211,7 @@
     await wait(()=>p.searchController.snapshot().phase==='results','LEXICAL_INDEPENDENCE');
     assert(p.searchController.snapshot().response.executedMode==='lexical','LEXICAL_MODE');
     assert(!JSON.stringify(p.settings).includes('fixture-success'),'TOKEN_NOT_PERSISTED');
-    return 'OBSIDIAN_DENSE_FIXTURE_PASS: actual UI explicit one-shot consent exact corpus/space no pre-consent HTTP rebuild dense hybrid metadata navigation errors cancellation freshness lexical independence; D8 CLI machine staged consent, ownership, one-shot fresh result, cancellation, typed error, non-hit stale rejection, atomic shared authority reentry/exception and token cleanup; synthetic only';
+    return 'OBSIDIAN_DENSE_FIXTURE_PASS: actual UI explicit one-shot consent exact corpus/space no pre-consent HTTP rebuild dense hybrid metadata navigation errors cancellation freshness lexical independence; D8 CLI machine staged consent, ownership, one-shot fresh result, cancellation, typed error, non-hit stale rejection, atomic shared authority reentry/exception and token cleanup; populated Dense native scope retirement/change-back; synthetic only';
   }finally{
     await app.vault.delete(a);await app.vault.delete(b);await p.updateSettings(old);
     await sleep(250);await p.standalone.whenIdle();await p.openSearch();

@@ -277,6 +277,24 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
     [[ "$reload" == *"OBSIDIAN_NATIVE_SCOPE_RELOAD_PASS:"* ]] ||
       { echo "HOST_SMOKE_FAILURE: native scope reload ($reload)" >&2; exit 1; }
     printf "%s\n" "$reload"
+    old_p="$p"
+    [[ "$(ps -p "$p" -o args=)" == *"--user-data-dir=$tmp/electron"* ]] ||
+      { echo "HOST_SMOKE_FAILURE: isolated host process identity mismatch" >&2; exit 1; }
+    kill "$p"
+    wait "$p" 2>/dev/null || :
+    p=""
+    if kill -0 "$old_p" 2>/dev/null; then
+      echo "HOST_SMOKE_FAILURE: previous isolated host survived" >&2; exit 1
+    fi
+    "$app" --no-sandbox --disable-gpu --ozone-platform=x11 --user-data-dir="$tmp/electron" > "$tmp/host-restarted.log" 2>&1 &
+    p=$!
+    sleep 13
+    [[ "$p" != "$old_p" && "$(ps -p "$p" -o args=)" == *"--user-data-dir=$tmp/electron"* ]] ||
+      { echo "HOST_SMOKE_FAILURE: restarted isolated host identity mismatch" >&2; exit 1; }
+    restart="$(timeout 40s "$cli" eval "code=$(cat "$repo/scripts/obsidian-native-scope-smoke.js")(\"restart\")")"
+    [[ "$restart" == *"OBSIDIAN_NATIVE_SCOPE_RESTART_PASS:"* ]] ||
+      { echo "HOST_SMOKE_FAILURE: native scope restart ($restart)" >&2; exit 1; }
+    printf "%s\n" "$restart"
     exit 0
   fi
   if [[ "${OKS_POLICY_2E3A_TEST:-0}" == 1 ]]; then

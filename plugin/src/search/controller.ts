@@ -200,6 +200,8 @@ export class SearchController {
   } = {sharedHookFault:false,obligations:[],running:false,sourceRunning:false,overflow:false};
   private sourceRevision = 0;
   private sourceSeal?: {seal:SourceRevisionSeal; state:{retired:boolean}};
+  /** One local preview owner; the engine retains the existing physical parser slot. */
+  private localPolicyPreview?: {abort:AbortController;seal:SourceRevisionSeal;engine:Engine};
   private sourceDrains = new Set<Promise<void>>();
   private sourceDrainFailed = false;
   /** An asynchronous owner cannot be considered retired on dispatch alone.
@@ -301,6 +303,33 @@ export class SearchController {
   private retireSourceSeal():void {
     if(this.sourceSeal)this.sourceSeal.state.retired=true;
     this.sourceSeal=undefined;
+    this.revokeLocalPolicyPreview();
+  }
+  /** Host-only read-only preview. No processing, disclosure or provider grant. */
+  beginLocalPolicyPreview():Readonly<{signal:AbortSignal;current():boolean;release():void}> {
+    const seal=this.captureSourceAuthority(),engine=this.engine;
+    if(!seal||seal.retired||!engine||!this.enabled||this.paused||this.localPolicyPreview
+      ||!this.concreteAdmissionAvailable()||this.sharedAuthorityTransition())
+      throw new StandaloneError('SOURCE_REJECTED');
+    const owner={abort:new AbortController(),seal,engine};
+    this.localPolicyPreview=owner;
+    const live=()=>this.localPolicyPreview===owner&&!owner.abort.signal.aborted&&!seal.retired
+      &&this.engine===engine&&this.enabled&&!this.paused&&!this.disposed&&!this.runtimeSettingsChanging;
+    return Object.freeze({signal:owner.abort.signal,
+      current:()=>live()&&this.sourceAuthorityCurrent(seal.revision)&&live(),
+      release:()=>{if(this.localPolicyPreview===owner)this.localPolicyPreview=undefined;}});
+  }
+  private revokeLocalPolicyPreview():void {
+    const owner=this.localPolicyPreview;
+    if(!owner)return;
+    this.localPolicyPreview=undefined;
+    this.enqueueRetirement({kind:'evidence',revision:this.revision,owner:owner.abort,
+      attempted:false,run:()=>owner.abort.abort()});
+  }
+  cancelLocalPolicyPreview():void {
+    if(!this.localPolicyPreview)return;
+    this.revokeLocalPolicyPreview();
+    this.drainRetirements();
   }
   private advanceSourceAuthority():number {
     this.retireSourceSeal();
@@ -636,7 +665,7 @@ export class SearchController {
    * still counted, and a slot alias or a prepared policy owner counts once. */
   private concreteOwners(): Set<AbortController> {
     const owners = new Set<AbortController>();
-    for (const owner of [this.graphOperation?.abort,this.scopedRetrieval?.abort,
+    for (const owner of [this.graphOperation?.abort,this.scopedRetrieval?.abort,this.localPolicyPreview?.abort,
       this.activeEvidence.generation?.abort,this.activeEvidence.reranking?.abort,
       this.generationPolicyPreparation?.abort,this.prepared.generation?.policyAbort,
       this.prepared.reranking?.policyAbort]) if (owner) owners.add(owner);
@@ -742,7 +771,7 @@ export class SearchController {
       // Ordinary Basic Search is not a chat authority transition.  Source,
       // runtime, provider or host revocation must clear history before any
       // cancellation callback can reenter.
-      if (invalidateHistory) this.clearAllRetainedHistory();
+      if (invalidateHistory) {this.clearAllRetainedHistory();this.revokeLocalPolicyPreview();}
       this.pending?.resolve(failure('SUPERSEDED')); this.pending = undefined;
       this.state = state;
       this.revokeGraphOperation();
