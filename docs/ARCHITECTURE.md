@@ -10,6 +10,10 @@ OKS reads the authoritative Vault, creates only derived search data and performs
 
 Apply the nine principles and guardrails in [ADR-0024](adr/0024-search-first-minimum-complexity.md). Separate source/version authority, operation lifetimes, index generation and provider admission without duplicating authority. Maintain cohesive extraction, retrieval, presentation and optional AI boundaries; justify cross-profile coordination by actual requirements. Search artifacts and necessary operational state are private derivatives, never a competing knowledge base. Evaluate legacy dependencies and repeated systemic findings before adding more coordination logic; simplification must preserve all safety invariants and applicable acceptance gates.
 
+## Practical MVP sequencing (ADR-0027)
+
+The bounded native-text checkpoint is followed by measured scale, XLSX/PPTX/ArchiMate/CSV/TXT adapters and a local CLI through the same canonical retrieval API. No secondary search engine, remote parser, generic execution endpoint or mandatory AI dependency. Resource and coverage gates are per admitted route; scan OCR and other format families remain separately gated. Preserve the autonomous core and all source/evidence authority. See [ADR-0027](adr/0027-practical-mvp-first.md).
+
 ## Logical components and deployment profiles
 
 The **mandatory default** contains only Obsidian and the installed plugin:
