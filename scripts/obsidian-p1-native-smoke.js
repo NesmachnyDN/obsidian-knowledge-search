@@ -61,6 +61,23 @@
       count++;
     }
   }
+  const practical=[
+    ['book.xlsx','xlsx','XLSX-CANON','sheet:3!A2'],
+    ['deck.pptx','pptx','PPTX-CELL','slide:901/shape:6/row:1:col:1/p:1'],
+    ['model.archimate','archimate','ARCH-OWNER','id:actor-1/property:1/@value'],
+    ['exchange.archimate','archimate','EXCHANGE-OWNER','id:exchange-1/property:1/value:1'],
+    ['table.csv','csv','CSV-CANON','row:2:col:2'],
+    ['notes.txt','txt','TXT-CANON','line:3']
+  ];
+  for(const [path,format,token,item] of practical){
+    const result=await query(p,token);
+    const hit=result.hits.find(value=>value.sourceId===path);
+    assert(hit?.sourceFormat===format&&hit.attachmentStatus==='ok'&&hit.originalExcerpt.includes(token),'PRACTICAL_CONTENT_'+format);
+    assert(hit.sourceLocators[0]?.nativeItemRef===item,'PRACTICAL_LOCATOR_'+format);
+    assert(hit.indexGenerationId===mixed.hits[0].indexGenerationId,'PRACTICAL_GENERATION');
+    await p.standalone.verifyAttachmentHit(hit);
+    count++;
+  }
   assert((await query(p,'ABSENT-999')).hits.length===0,'NEGATIVE');
   assert((await query(p,'SCAN-451')).hits.length===0,'NO_OCR_CLAIM');
   const predicates=[{key:'project',valueType:'string',operator:'eq',value:'synthetic'}];

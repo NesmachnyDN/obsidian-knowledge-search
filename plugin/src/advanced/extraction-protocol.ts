@@ -3,10 +3,10 @@ import { IngestError, MAX_REQUEST, MAX_RESPONSE, canonicalFrame, decodeFrame,
   validRelative, validateProjectedSource, type IngestSource, type IngestStatus } from './protocol';
 import { isDigest, isRecord } from '../standalone/contracts';
 
+import { sourceOnlyRoute, type ExtractionProfile } from '../standalone/document-formats';
+
 export const EXTRACTION_VERSION = 5 as const;
-export type ExtractionProfile = 'docling-docx-2.151.1' | 'docling-native-pdf-2.151.1' |
-  'oks-xlsx-native-v1' | 'oks-pptx-native-v1' | 'oks-archimate-xml-v1' |
-  'oks-csv-native-v1' | 'oks-txt-native-v1';
+export type { ExtractionProfile } from '../standalone/document-formats';
 export type RuntimeIdentity=Readonly<{buildId:string;runtimeId:string}>;
 export type ExtractionConfig = { enabled: boolean; interpreter: string; entry: string };
 export type ExtractionRequest = {
@@ -25,14 +25,8 @@ function exact(v: unknown, keys: string[]): v is Record<string,unknown> {
 }
 export function extractionProfile(path:string):ExtractionProfile {
   if (!validRelative(path)) bad();
-  if (path.toLowerCase().endsWith('.pdf')) return 'docling-native-pdf-2.151.1';
-  if (path.toLowerCase().endsWith('.docx')) return 'docling-docx-2.151.1';
-  if (path.toLowerCase().endsWith('.xlsx')) return 'oks-xlsx-native-v1';
-  if (path.toLowerCase().endsWith('.pptx')) return 'oks-pptx-native-v1';
-  if (path.toLowerCase().endsWith('.archimate')) return 'oks-archimate-xml-v1';
-  if (path.toLowerCase().endsWith('.csv')) return 'oks-csv-native-v1';
-  if (path.toLowerCase().endsWith('.txt')) return 'oks-txt-native-v1';
-  return bad();
+  const route=sourceOnlyRoute(path);
+  return route ? route.profileId : bad();
 }
 export function extractionRequest(v:unknown):Buffer {
   if (!exact(v,['protocolVersion','requestId','operation','rootPath','sourcePath','scopeId',

@@ -4,6 +4,7 @@ import { constants } from 'node:fs';
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { IngestError, validRelative, sha } from './protocol';
+import { attachmentFormat } from '../standalone/document-formats';
 
 export const MAX_DOCUMENT_BYTES = 65536;
 type Root = { path: string; id: string; dev: number; ino: number };
@@ -55,6 +56,16 @@ async function openScoped(root: Root, path: string): Promise<FileHandle> {
 
 export async function readSource(root: Root, path: string): Promise<{ sha256: string; bytes: Uint8Array }> {
   if (!validRelative(path) || !/\.(md|pdf|docx)$/i.test(path)) throw new IngestError('SOURCE_REJECTED');
+  return readVerifiedSource(root,path);
+}
+
+/** Source-only attachment admission does not widen the legacy Advanced owner. */
+export async function readAttachmentSource(root: Root, path: string): Promise<{ sha256: string; bytes: Uint8Array }> {
+  if (!validRelative(path) || attachmentFormat(path) === null) throw new IngestError('SOURCE_REJECTED');
+  return readVerifiedSource(root,path);
+}
+
+async function readVerifiedSource(root: Root, path: string): Promise<{ sha256: string; bytes: Uint8Array }> {
   const rootNow = await trustedVaultRoot(root.path);
   if (rootNow.id !== root.id) throw new IngestError('SOURCE_STALE');
   const handle = await openScoped(root,path);

@@ -9,6 +9,8 @@ import math
 import re
 from typing import Any
 
+from engine.document_profiles import PRACTICAL_PROFILES
+
 VERSION = 3
 MAX_REQUEST = 8192
 MAX_RESPONSE = 8 * 1024 * 1024
@@ -16,19 +18,16 @@ MAX_BLOCKS = 8192
 MAX_CHUNKS = 10000
 HEX = re.compile(r"^[0-9a-f]{64}$")
 NONCE = re.compile(r"^[0-9a-f]{48}$")
-PROFILE = {
+
+LEGACY_PROFILE = {
     "oks-advanced-markdown-v1": "markdown",
     "docling-docx-2.151.1": "docx",
     "docling-native-pdf-2.151.1": "pdf",
-    "oks-xlsx-native-v1": "xlsx",
-    "oks-pptx-native-v1": "pptx",
-    "oks-archimate-xml-v1": "archimate",
-    "oks-csv-native-v1": "csv",
-    "oks-txt-native-v1": "txt",
     "tesseract-cli-5.3.4-eng-rus": "pdf",
     "docling-heron-tableformer-fast-2.151.1": "pdf",
     "docling-heron-tableformer-fast-tesseract-2.151.1": "pdf",
 }
+PROFILE = {**LEGACY_PROFILE, **PRACTICAL_PROFILES}
 STATUS = {"ok", "partial", "empty", "failed", "unsupported"}
 REQ_KEYS = {"protocolVersion", "requestId", "operation", "rootPath",
             "sourcePath", "scopeId", "expectedSha256", "profileId",
@@ -147,7 +146,7 @@ def request(value: dict) -> dict:
             or value["operation"] != "ingest"
             or not allowed_path(value["sourcePath"])
             or not digest(value["scopeId"]) or not digest(value["expectedSha256"])
-            or value["profileId"] not in PROFILE
+            or type(value["profileId"]) is not str or value["profileId"] not in LEGACY_PROFILE
             or not value["sourcePath"].lower().endswith("." + PROFILE[value["profileId"]].replace("markdown", "md"))
             or type(value["deadlineUnixMs"]) is not int
             or not 0 < value["deadlineUnixMs"] < 2**53):

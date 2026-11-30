@@ -4,11 +4,13 @@ import { opendir, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDigest, isRecord, StandaloneError, validVaultRelativePath } from './contracts';
 import { privateIndexPath } from './source';
+import { sourceOnlyRoute, isExtractionProfile, type AttachmentRoute } from './document-formats';
+export type { AttachmentRoute } from './document-formats';
 import { canonical, canonicalFrame, MAX_RESPONSE } from '../advanced/protocol';
 import { parseExtractionFrame, type ExtractionConfig, type ExtractionProfile,
   type ExtractionReply, type ExtractionRequest,type RuntimeIdentity } from '../advanced/extraction-protocol';
 import { verifyProvenance } from '../advanced/provenance';
-import { readSource, type TrustedVaultRoot } from '../advanced/source';
+import { readAttachmentSource, type TrustedVaultRoot } from '../advanced/source';
 import { AdvancedIngestRunner } from '../advanced/runner';
 import { withPrivateDerivedDirectory } from '../advanced/private-directory';
 import { strictFile, parseCanonical, persist, syncDirectory } from '../advanced/storage';
@@ -16,7 +18,6 @@ import { strictFile, parseCanonical, persist, syncDirectory } from '../advanced/
 const SCHEMA='oks-p1-attachment-cache-v1';
 const MAX_BYTES=16*1024*1024;
 const MAX_ENTRIES=32;
-export type AttachmentRoute=Readonly<{profileId:ExtractionProfile;sourceType:'pdf'|'docx'|'xlsx'|'pptx'|'archimate'|'csv'|'txt'}>;
 export type AttachmentAuthority=Readonly<{current():boolean;allows(path:string):boolean}>;
 export type AttachmentIdentity=Readonly<{schema:typeof SCHEMA;profileId:ExtractionProfile;
   optionsDigest:string;buildId:string;runtimeId:string}>;
@@ -25,15 +26,7 @@ export type AttachmentExtractor=Readonly<{extract(input:Readonly<{sourceId:strin
 type Body={schema:typeof SCHEMA;rootId:string;entries:CachedExtraction[]};
 
 export function attachmentRoute(path:string):AttachmentRoute|null{
-  if(!validVaultRelativePath(path))return null;
-  if(path.toLowerCase().endsWith('.pdf'))return {sourceType:'pdf',profileId:'docling-native-pdf-2.151.1'};
-  if(path.toLowerCase().endsWith('.docx'))return {sourceType:'docx',profileId:'docling-docx-2.151.1'};
-  if(path.toLowerCase().endsWith('.xlsx'))return {sourceType:'xlsx',profileId:'oks-xlsx-native-v1'};
-  if(path.toLowerCase().endsWith('.pptx'))return {sourceType:'pptx',profileId:'oks-pptx-native-v1'};
-  if(path.toLowerCase().endsWith('.archimate'))return {sourceType:'archimate',profileId:'oks-archimate-xml-v1'};
-  if(path.toLowerCase().endsWith('.csv'))return {sourceType:'csv',profileId:'oks-csv-native-v1'};
-  if(path.toLowerCase().endsWith('.txt'))return {sourceType:'txt',profileId:'oks-txt-native-v1'};
-  return null;
+  return validVaultRelativePath(path) ? sourceOnlyRoute(path) : null;
 }
 export function runnerAttachmentExtractor(runner:AdvancedIngestRunner,config:ExtractionConfig,
   root:TrustedVaultRoot,deadlineMs?:number,identity?:RuntimeIdentity):AttachmentExtractor{
@@ -45,7 +38,7 @@ function current(authority:AttachmentAuthority,path:string):void{
 }
 function validIdentity(value:unknown):value is AttachmentIdentity{
   return isRecord(value)&&Object.keys(value).length===5&&value.schema===SCHEMA
-    &&['docling-native-pdf-2.151.1','docling-docx-2.151.1','oks-xlsx-native-v1','oks-pptx-native-v1','oks-archimate-xml-v1','oks-csv-native-v1','oks-txt-native-v1'].includes(String(value.profileId))
+    &&isExtractionProfile(value.profileId)
     &&[value.optionsDigest,value.buildId,value.runtimeId].every(isDigest);
 }
 const corrupt=():never=>{throw new StandaloneError('INDEX_CORRUPT');};
@@ -120,7 +113,7 @@ export class AttachmentExtractionCache{
     this.busy=true;
     try{
       current(authority,path);
-      const original=await readSource(this.root,path);current(authority,path);
+      const original=await readAttachmentSource(this.root,path);current(authority,path);
       const result=await withPrivateDerivedDirectory(this.dir,this.root.path,async dir=>{
         current(authority,path);await inventory(dir);current(authority,path);
         // Exclusive, descriptor-anchored local writer; unknown owner is not removed.
@@ -129,7 +122,7 @@ export class AttachmentExtractionCache{
           const {key,body}=await this.load(dir);current(authority,path);
           const hit=body.entries.find(e=>e.sourceId===path&&e.sha256===original.sha256
             &&canonical(e.identity)===canonical(exact));
-          const fresh=async()=>{current(authority,path);const actual=await readSource(this.root,path);
+          const fresh=async()=>{current(authority,path);const actual=await readAttachmentSource(this.root,path);
             current(authority,path);if(actual.sha256!==original.sha256)throw new StandaloneError('SOURCE_CHANGED');};
           if(hit){const reply=strictReply(this.root,hit,original.bytes);await fresh();
             return {route:'cache' as const,value:{...hit,reply}};}
@@ -153,7 +146,7 @@ export class AttachmentExtractionCache{
         }finally{await unlink(lock);await syncDirectory(dir);}
       },true);
       current(authority,path);
-      const final=await readSource(this.root,path);current(authority,path);
+      const final=await readAttachmentSource(this.root,path);current(authority,path);
       if(final.sha256!==original.sha256)throw new StandaloneError('SOURCE_CHANGED');
       return result;
     }finally{this.busy=false;}

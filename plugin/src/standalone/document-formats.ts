@@ -1,0 +1,30 @@
+/** Pure source-only format registry shared by inventory, cache and wire admission. */
+export const ATTACHMENT_PROFILES = Object.freeze({
+  pdf: 'docling-native-pdf-2.151.1',
+  docx: 'docling-docx-2.151.1',
+  xlsx: 'oks-xlsx-native-v1',
+  pptx: 'oks-pptx-native-v1',
+  archimate: 'oks-archimate-xml-v1',
+  csv: 'oks-csv-native-v1',
+  txt: 'oks-txt-native-v1',
+} as const);
+export type AttachmentFormat = keyof typeof ATTACHMENT_PROFILES;
+export type ExtractionProfile = typeof ATTACHMENT_PROFILES[AttachmentFormat];
+export type AttachmentRoute = Readonly<{sourceType: AttachmentFormat; profileId: ExtractionProfile}>;
+
+export function attachmentFormat(path: string): AttachmentFormat | null {
+  const suffix = path.slice(path.lastIndexOf('.') + 1).toLowerCase();
+  return path.includes('.') && Object.hasOwn(ATTACHMENT_PROFILES, suffix)
+    ? suffix as AttachmentFormat : null;
+}
+export function sourceOnlyRoute(path: string): AttachmentRoute | null {
+  const sourceType = attachmentFormat(path);
+  return sourceType ? {sourceType, profileId: ATTACHMENT_PROFILES[sourceType]} : null;
+}
+export function formatForProfile(profile: unknown): AttachmentFormat | null {
+  return (Object.keys(ATTACHMENT_PROFILES) as AttachmentFormat[])
+    .find(format => ATTACHMENT_PROFILES[format] === profile) ?? null;
+}
+export function isExtractionProfile(profile: unknown): profile is ExtractionProfile {
+  return formatForProfile(profile) !== null;
+}

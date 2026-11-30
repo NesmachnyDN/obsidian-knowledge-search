@@ -166,6 +166,7 @@ if [[ "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then
     cp "$repo/benchmarks/multiformat/fixtures-p1-documents/$name" "$tmp/vault/$name"
   done
   cp "$tmp/vault/b11.pdf" "$tmp/vault/hidden.pdf"
+  python3 -B "$repo/benchmarks/multiformat/practical_format_fixtures.py" "$tmp/vault"
   printf '%s\n' '---' 'project: synthetic' '---' '[[b11.pdf]]' '![[b12.docx]]' > "$tmp/vault/card.md"
 fi
 # Separate opt-in tests use *only* synthetic sources and existing local artifacts.
