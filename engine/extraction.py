@@ -23,6 +23,8 @@ MAX_ZIP_EXPANDED = 8 * 1024 * 1024
 DOCX = 'docling-docx-2.151.1'
 PDF = 'docling-native-pdf-2.151.1'
 OCR = 'tesseract-cli-5.3.4-eng-rus'
+# Experiment-only candidate; not admitted by the production ingestion wire.
+OCR_RUS_FIRST = 'tesseract-cli-5.3.4-rus-eng'
 STRUCTURED_PDF = 'docling-heron-tableformer-fast-2.151.1'
 STRUCTURED_SCAN = 'docling-heron-tableformer-fast-tesseract-2.151.1'
 
@@ -121,15 +123,16 @@ def extract(reader: ScopedReader, path: str, profile: str, tessdata=None, artifa
         return ParsedDocument(path, None, 'failed', (), ('source-read-rejected',),
                               extraction_profile=profile)
     if (profile == DOCX and not path.lower().endswith('.docx')
-            or profile in (PDF, OCR, STRUCTURED_PDF, STRUCTURED_SCAN) and not path.lower().endswith('.pdf')
-            or profile not in (DOCX, PDF, OCR, STRUCTURED_PDF, STRUCTURED_SCAN)):
+            or profile in (PDF, OCR, OCR_RUS_FIRST, STRUCTURED_PDF, STRUCTURED_SCAN) and not path.lower().endswith('.pdf')
+            or profile not in (DOCX, PDF, OCR, OCR_RUS_FIRST, STRUCTURED_PDF, STRUCTURED_SCAN)):
         return ParsedDocument(path, source.digest, 'unsupported', (), ('format-profile-mismatch',),
                               extraction_profile=profile)
     try:
-        if profile == OCR:
+        if profile in (OCR, OCR_RUS_FIRST):
             from engine.ocr import extract_scan
             _pdf_preflight(source.data)
-            return extract_scan(source.data, path, source.digest, profile, tessdata)
+            return extract_scan(source.data, path, source.digest, profile, tessdata,
+                                languages="rus+eng" if profile == OCR_RUS_FIRST else "eng+rus")
         return _docling(source.data, path, source.digest, profile, artifacts, tessdata)
     except Exception as exc:
         # A bounded worker owns resource failures. Do not publish stack traces,

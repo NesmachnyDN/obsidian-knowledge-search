@@ -18,14 +18,14 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from benchmarks.extraction.run_structured import runtime_cgroup
 from benchmarks.multiformat.p1_profile_oracle import score_document
-from engine.extraction import DOCX, OCR, PDF, STRUCTURED_PDF, STRUCTURED_SCAN, extract
+from engine.extraction import DOCX, OCR, OCR_RUS_FIRST, PDF, STRUCTURED_PDF, STRUCTURED_SCAN, extract
 from engine.markdown import parse_markdown
 from engine.scope import ScopedReader
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[1]
 MARKDOWN = "historical-markdown-baseline"
-PROFILES = (MARKDOWN, DOCX, PDF, OCR, STRUCTURED_PDF, STRUCTURED_SCAN)
+PROFILES = (MARKDOWN, DOCX, PDF, OCR, OCR_RUS_FIRST, STRUCTURED_PDF, STRUCTURED_SCAN)
 MAX_RESPONSE = 8 * 1024 * 1024
 
 
@@ -71,11 +71,11 @@ def allowed_profiles(row):
     if fmt == "docx" or (fmt is None and row["source"].endswith(".docx")):
         return (DOCX,)
     if fmt == "pdf-scan":
-        return (PDF, OCR, STRUCTURED_SCAN)
+        return (PDF, OCR, OCR_RUS_FIRST, STRUCTURED_SCAN)
     if fmt == "pdf":
         return (PDF, STRUCTURED_PDF)
     if fmt is None and row["source"].endswith(".pdf"):
-        return (PDF, OCR, STRUCTURED_PDF, STRUCTURED_SCAN)
+        return (PDF, OCR, OCR_RUS_FIRST, STRUCTURED_PDF, STRUCTURED_SCAN)
     return ()
 
 
@@ -93,7 +93,7 @@ def run(name, profile, tessdata=None, artifacts=None, *, trial):
         raise ValueError("offline library environment required")
     if not 0 < int((cgroup / "pids.max").read_text()) <= 64:
         raise ValueError("ineffective P1 PID bound")
-    if profile in (OCR, STRUCTURED_SCAN) and (tessdata is None or not tessdata.is_absolute()):
+    if profile in (OCR, OCR_RUS_FIRST, STRUCTURED_SCAN) and (tessdata is None or not tessdata.is_absolute()):
         raise ValueError("explicit verified local tessdata required")
     if profile in (STRUCTURED_PDF, STRUCTURED_SCAN) and (artifacts is None or not artifacts.is_absolute()):
         raise ValueError("explicit verified local artifacts required")

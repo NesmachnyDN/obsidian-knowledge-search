@@ -38,3 +38,11 @@ python3 -I -B scripts/run_p1_bounded.py --python /path/to/verified/python --tess
 ```
 
 The supervisor admits one job at a time, verifies CPU/memory/PID/swap limits, requires an isolated network namespace, monitors reserve, and terminates the named cgroup on failure. The child checks committed fixture bytes and explicit offline policy before extraction. No PASS is inferred from incomplete or failed invocations.
+
+## Separate OCR language-precedence experiment
+
+The model-free pilot completed 90 cold trials: 70 pass, 20 fail (the two scanned PDF positives in both native and original OCR profiles); all 40 negative trials pass. The independent profile reviewer admitted Markdown, native text PDF with explicit incomplete layout/table-order coverage, and the tested DOCX structural route for bounded implementation only. This is not a full Gate C or scan claim. The current OSV comparison of the public 75-package Python closure had no matching advisories; the native OCR chain had two medium Leptonica advisories with no established fix. Native OCR remains unavailable for new real-source ingestion. The separate reviewer allowed only an exact frozen synthetic OCR experiment with existing isolation and resource policy.
+
+Experiment-only candidate: reverse Tesseract language precedence to rus+eng; change no geometry, assets, PSM, oracle, thresholds or other options. Preserve the original eng+rus profile and all pilot results. Five cold trials per existing scan positive and PDF negative, 25 trials total. No automatic fallback or production wire admission. Independently reviewed held-out quality and dependency remediation are required before any real-source OCR claim.
+
+Use the same bounded supervisor with `--matrix ocr-rus-first` and a new private evidence file. Verify exact existing runtime closure and OCR assets with `verify_p1_runtime.py` before and after the batch.

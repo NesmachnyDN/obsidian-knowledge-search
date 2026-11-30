@@ -13,7 +13,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmarks.multiformat.run_p1_experiment import (
-    ROOT as CORPUS, MARKDOWN, DOCX, PDF, OCR, MAX_RESPONSE, frozen_case, committed_bytes,
+    ROOT as CORPUS, MARKDOWN, DOCX, PDF, OCR, OCR_RUS_FIRST, MAX_RESPONSE, frozen_case, committed_bytes,
 )
 from benchmarks.multiformat.p1_profile_oracle import summarize_trials
 from engine.resources import Budget, admit, available
@@ -25,13 +25,19 @@ BUDGET = Budget(memory=4*GIB, memory_reserve=5*GIB//2, disk=GIB, disk_reserve=GI
 UNIT = "oks-p1-extraction.scope"
 
 
-def plan():
+def plan(matrix="model-free"):
+    if matrix not in ("model-free", "ocr-rus-first"):
+        raise ValueError("unknown experiment matrix")
     oracle = json.loads(committed_bytes(CORPUS / "oracle-p1-documents.json"))
     cases = []
     for row in oracle["positive"] + oracle["negative"]:
         source = row["source"]
         frozen_case(source)
         fmt = row.get("format")
+        if matrix == "ocr-rus-first":
+            if fmt == "pdf-scan" or (fmt is None and source.endswith(".pdf")):
+                cases.append((source, OCR_RUS_FIRST))
+            continue
         if fmt == "markdown":
             profiles = (MARKDOWN,)
         elif source.endswith(".docx"):
@@ -110,6 +116,7 @@ def run_trial(interpreter, tessdata, source, profile, trial, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--matrix", choices=("model-free", "ocr-rus-first"), default="model-free")
     parser.add_argument("--python", type=Path, required=True)
     parser.add_argument("--tessdata", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -118,7 +125,7 @@ def main():
         raise ValueError("explicit existing local runtime required")
     if args.output.exists() or not args.output.parent.is_dir():
         raise ValueError("new local evidence path required")
-    cases = plan()
+    cases = plan(args.matrix)
     os.umask(0o077)
     with args.output.open("x", encoding="utf-8") as evidence:
         for source, profile in cases:
