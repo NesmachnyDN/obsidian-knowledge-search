@@ -3,6 +3,7 @@
 Run in an isolated process tree and a network namespace. No profile is a
 fallback for another, and no model is downloaded by this module.
 """
+from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 from pathlib import PurePosixPath
@@ -28,14 +29,28 @@ OCR_RUS_FIRST = 'tesseract-cli-5.3.4-rus-eng'
 STRUCTURED_PDF = 'docling-heron-tableformer-fast-2.151.1'
 STRUCTURED_SCAN = 'docling-heron-tableformer-fast-tesseract-2.151.1'
 
+@dataclass(frozen=True)
+class NativeLimits:
+    input_bytes: int
+    pages: int
+    zip_entries: int
+    zip_expanded: int
+    timeout: int
 
-def _docx_preflight(data):
+
+PILOT_LIMITS = NativeLimits(MAX_BYTES, MAX_PAGES, MAX_ZIP_ENTRIES, MAX_ZIP_EXPANDED, 20)
+# Measured experiment only. No production worker or host route selects this.
+SCALE_EXPERIMENT_V1 = NativeLimits(2 * 1024**2, 128, 512, 16 * 1024**2, 60)
+
+
+def _docx_preflight(data, limits=PILOT_LIMITS):
     from defusedxml.ElementTree import fromstring
 
     with ZipFile(BytesIO(data)) as archive:
         entries = archive.infolist()
         names = set()
-        if len(entries) > MAX_ZIP_ENTRIES or sum(i.file_size for i in entries) > MAX_ZIP_EXPANDED:
+        actual_expanded = 0
+        if len(entries) > limits.zip_entries or sum(i.file_size for i in entries) > limits.zip_expanded:
             raise ValueError('docx expansion bound')
         for item in entries:
             name = item.filename
@@ -44,6 +59,21 @@ def _docx_preflight(data):
                     or stat.S_ISLNK(item.external_attr >> 16)):
                 raise ValueError('unsafe archive entry')
             names.add(name)
+            if limits is SCALE_EXPERIMENT_V1:
+                # The candidate verifies actual expanded bytes and CRC before
+                # conversion, not only the untrusted central directory sizes.
+                entry_bytes = 0
+                with archive.open(item) as stream:
+                    while True:
+                        block = stream.read(65536)
+                        if not block:
+                            break
+                        entry_bytes += len(block)
+                        actual_expanded += len(block)
+                        if entry_bytes > item.file_size or actual_expanded > limits.zip_expanded:
+                            raise ValueError('docx actual expansion bound')
+                if entry_bytes != item.file_size:
+                    raise ValueError('docx expanded size mismatch')
             if name.endswith('.rels'):
                 root = fromstring(archive.read(item))
                 if any(e.get('TargetMode', '').casefold() == 'external' for e in root):
@@ -56,13 +86,13 @@ def _docx_preflight(data):
                         for n in names))
 
 
-def _pdf_preflight(data):
+def _pdf_preflight(data, limits=PILOT_LIMITS):
     from pypdf import PdfReader
 
     if not data.startswith(b'%PDF-'):
         raise ValueError('invalid PDF signature')
     reader = PdfReader(BytesIO(data), strict=True)
-    if reader.is_encrypted or not 1 <= len(reader.pages) <= MAX_PAGES:
+    if reader.is_encrypted or not 1 <= len(reader.pages) <= limits.pages:
         raise ValueError('encrypted or out-of-bound PDF')
     for page in reader.pages:
         if not (0 < float(page.mediabox.width) <= MAX_PAGE_POINTS
@@ -71,7 +101,7 @@ def _pdf_preflight(data):
     return len(reader.pages)
 
 
-def _docling(data, path, digest, profile, artifacts=None, tessdata=None):
+def _docling(data, path, digest, profile, artifacts=None, tessdata=None, *, limits=PILOT_LIMITS):
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import NativePdfPipelineOptions
     from docling.document_converter import DocumentConverter, NativePdfFormatOption
@@ -80,23 +110,23 @@ def _docling(data, path, digest, profile, artifacts=None, tessdata=None):
 
     diagnostics = []
     if profile == DOCX:
-        has_furniture = _docx_preflight(data)
+        has_furniture = _docx_preflight(data, limits)
         converter = DocumentConverter(allowed_formats=[InputFormat.DOCX])
     elif profile in (STRUCTURED_PDF, STRUCTURED_SCAN):
         from engine.structured_pdf import structured_converter
-        page_count = _pdf_preflight(data)
+        page_count = _pdf_preflight(data, limits)
         converter = structured_converter(artifacts, tessdata, profile == STRUCTURED_SCAN)
     else:
-        page_count = _pdf_preflight(data)
+        page_count = _pdf_preflight(data, limits)
         diagnostics.append('native-pdf-layout-tables-reading-order-not-inferred')
         options = NativePdfPipelineOptions(parser_threads=1, generate_page_images=False,
-                                           generate_picture_images=False, document_timeout=20)
+                                           generate_picture_images=False, document_timeout=limits.timeout)
         converter = DocumentConverter(
             allowed_formats=[InputFormat.PDF],
             format_options={InputFormat.PDF: NativePdfFormatOption(pipeline_options=options)})
     result = converter.convert(DocumentStream(name=PurePosixPath(path).name, stream=BytesIO(data)),
-                               raises_on_error=False, max_num_pages=MAX_PAGES,
-                               max_file_size=MAX_BYTES)
+                               raises_on_error=False, max_num_pages=limits.pages,
+                               max_file_size=limits.input_bytes)
     status = result.status.value
     if status not in ('success', 'partial_success'):
         return ParsedDocument(path, digest, 'failed', (), ('docling-conversion-failed',),
@@ -126,9 +156,12 @@ def extract(reader: ScopedReader, path: str, profile: str, tessdata=None, artifa
     return extract_verified(source, path, profile, tessdata, artifacts)
 
 
-def extract_verified(source: Source, path: str, profile: str, tessdata=None, artifacts=None) -> ParsedDocument:
+def extract_verified(source: Source, path: str, profile: str, tessdata=None, artifacts=None, *,
+                     limits=PILOT_LIMITS) -> ParsedDocument:
     """Parse exactly the supplied verified bytes, never reopen the source."""
-    if (type(source.data) is not bytes or len(source.data) > MAX_BYTES
+    if limits is not PILOT_LIMITS and (limits is not SCALE_EXPERIMENT_V1 or profile not in (DOCX, PDF)):
+        raise ValueError("unadmitted extraction limits")
+    if (type(source.data) is not bytes or len(source.data) > limits.input_bytes
             or sha256(source.data).hexdigest() != source.digest):
         raise ValueError('invalid verified source')
     if (profile == DOCX and not path.lower().endswith('.docx')
@@ -142,7 +175,7 @@ def extract_verified(source: Source, path: str, profile: str, tessdata=None, art
             _pdf_preflight(source.data)
             return extract_scan(source.data, path, source.digest, profile, tessdata,
                                 languages="rus+eng" if profile == OCR_RUS_FIRST else "eng+rus")
-        return _docling(source.data, path, source.digest, profile, artifacts, tessdata)
+        return _docling(source.data, path, source.digest, profile, artifacts, tessdata, limits=limits)
     except Exception as exc:
         # A bounded worker owns resource failures. Do not publish stack traces,
         # filenames or document text from third-party exceptions.
