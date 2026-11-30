@@ -10,3 +10,17 @@ python3 -B -m unittest discover -s tests -p test_multiformat_fixture_freeze.py
 ```
 
 The output path must not exist; no source is overwritten. The generator is deterministic and does not execute or render any document. The test only checks known authored fixture integrity, not parser safety. Do not use the deliberately invalid files as production documents. The oracle includes 20 positive and nine negative examples, plus four related ownership/duplicate files. Ownership entries are scenario expectations, not admitted owner evidence. No external URL is contacted. Raw-deflate stored blocks avoid compression-version drift. Binary document/image families remain unfrozen and candidate comparisons unrun. No acceptance or dependency selection follows from these checks.
+
+## P1 initial document subset (candidate freeze)
+
+See [P1 execution contract](../../docs/prompts/OKS-06-P1-UNIFIED-DOCUMENT-SEARCH.md). The new thirteen-file corpus contains two separately authored positive examples of each of Markdown, text PDF, image-only scan PDF and structured DOCX. The frozen 02B corpus is retained only for unchanged regression. One common content-only identifier spans MD/PDF/DOCX, with additional independent RU/EN and structural judgments. Negative fixtures deliberately include an encrypted PDF, mismatched extension, truncated DOCX, inert external relationship and blank PDF. The mismatched extension is a negative case, never a positive-format claim.
+
+The authored oracle precedes generation; the manifest binds exact bytes, oracle, historical manifest, font SHA-256 and generator versions. Regenerate in an existing isolated, reviewed fixture environment with reportlab 5.1.0 and Pillow 13.0.0, using the same DejaVu Sans font as the 02B corpus (see the exact [font provenance and license notice](P1-FONT-NOTICE.md)). The DOCX packages are authored from minimal OOXML, with no inherited template, media or document metadata. These are fixture-generation tools, not newly admitted runtime dependencies. The frozen binaries permit standard-library-only CI integrity checks.
+
+```sh
+python -I -B benchmarks/multiformat/generate_p1_documents.py --output /path/to/new-disposable-directory
+python3 -I -B -m unittest discover -s tests -p test_p1_document_fixture_freeze.py
+python -I -B benchmarks/multiformat/verify_p1_documents.py
+```
+
+The explicit PDF integrity verifier uses the existing pinned pypdf 7.1.1 and Pillow environment to check actual native PDF page text against authored page expectations, exact embedded JPEG bytes derived from independently authored scan lines, and the empty and encrypted negative cases. Two local materializations matched all thirteen frozen files byte-for-byte; four P1 freeze tests and four unchanged historical multiformat freeze tests passed (eight total). These are author-side fixture integrity checks, not candidate extractor comparison or OCR quality evidence. Independent review of the oracle/fixture freeze remains required before running the new candidate comparison under 06G.1a. No parser selection, Gate C claim, or closure of #108 follows from this checkpoint.

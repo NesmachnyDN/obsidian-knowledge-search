@@ -1,0 +1,65 @@
+{
+  "fontProvenance": "P1-FONT-NOTICE.md",
+  "fontSha256": "ae7b7855e115a5966d8b1b3f80f254ccc117ec86f9965e202ee2940453837280",
+  "generatorDependencies": {
+    "Pillow": "13.0.0",
+    "reportlab": "5.1.0"
+  },
+  "historicalManifestSha256": "d4800e36c9706b5c551c5e3294967d9dcf2ecae40118138baaa38478d2d12f9e",
+  "oracleSha256": "e048358a870a7bb438655d6c5696e6f4bd90a5af7c0681ebd57d0e239c187ad7",
+  "sources": {
+    "b11.pdf": {
+      "bytes": 23905,
+      "sha256": "4f36cbe555b79ef7c2183f9d0bb8aa76227c0647886cfa549a6d8e7fce59b15d"
+    },
+    "b12.docx": {
+      "bytes": 2530,
+      "sha256": "9aae934c1bb0957e238de5264885f29900b863741d8cacb2ce1408013715a13b"
+    },
+    "b13.pdf": {
+      "bytes": 26448,
+      "sha256": "35ef5a80ed4a3df42e185efe062e77cc91413729dd66fed1ed74edbd7d657edd"
+    },
+    "b14.pdf": {
+      "bytes": 24224,
+      "sha256": "da34832281bf870d8bf92d89b6599a411c6dfe56cf45b0c9b50a0310bd4b9ca8"
+    },
+    "b15.docx": {
+      "bytes": 2526,
+      "sha256": "67a99913617a6f33371c93e147823eb01d58c8d031c89d579114574c8d2e09d6"
+    },
+    "b16.pdf": {
+      "bytes": 28356,
+      "sha256": "3bf4715736855894ae1efb57f71235e55edf7e8d382cec175b33274e90ea3cd1"
+    },
+    "m11.md": {
+      "bytes": 50,
+      "sha256": "50ba93ba106058c94a13253125e00d78d5f02ac87d807ba4ab4f6d30da44ec52"
+    },
+    "m12.md": {
+      "bytes": 101,
+      "sha256": "1b3dbe53b8d3a8beeb42bde67743e1368dd8ca573d28d5f32a7c1ab11e7f0ddb"
+    },
+    "n11.pdf": {
+      "bytes": 1812,
+      "sha256": "9ebe1186a1d92dc4c6364107d198ba3d046cb12457852fc26c1d0f853468952a"
+    },
+    "n12.pdf": {
+      "bytes": 2530,
+      "sha256": "9aae934c1bb0957e238de5264885f29900b863741d8cacb2ce1408013715a13b"
+    },
+    "n13.docx": {
+      "bytes": 100,
+      "sha256": "40c4dfa4278a4f17628f0f29bc18aa80fd3e5fc07896c8e1c4430c8cc22c6b45"
+    },
+    "n14.docx": {
+      "bytes": 2581,
+      "sha256": "7f25d47ef887b08bad80fa883a1b298589c2003ea308c0a0bb9441c3881a2191"
+    },
+    "n15.pdf": {
+      "bytes": 1298,
+      "sha256": "cd38fe904f8aa8a211a1b3c1cb0e025e47c1765b795c0720da08cb02b1033e1d"
+    }
+  },
+  "version": 1
+}
