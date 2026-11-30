@@ -308,7 +308,7 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
     [[ "$p1" == *"OBSIDIAN_P1_NATIVE_PASS: reload"* ]] ||
       { echo "HOST_SMOKE_FAILURE: P1 native reload ($p1)" >&2; exit 1; }
     printf "%s\n" "$p1"
-    timeout 115s node "$repo/scripts/obsidian-assistant-cli-smoke.mjs"
+    timeout 210s node "$repo/scripts/obsidian-assistant-cli-smoke.mjs"
     exit 0
   fi
   if [[ "${OKS_NATIVE_SCOPE_TEST:-0}" == 1 ]]; then

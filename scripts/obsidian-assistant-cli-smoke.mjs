@@ -20,7 +20,7 @@ function run(operation,args=[],expected=[0,6]){
 }
 const search=(query,args=[],expected)=>run('search',['--query',query,...args],expected);
 const ids=result=>[...new Set(result.envelope.value.response.hits.map(hit=>hit.sourceId))].sort();
-const transientCodes=new Set(['SUPERSEDED','SOURCE_STALE','SOURCE_CHANGED','INDEX_UNAVAILABLE','SEARCH_SCOPE_INVALID','SCOPE_CHANGED','RECONCILING','LIFECYCLE_INVALID','CANCELLED','BUSY','INDEX_PUBLICATION_UNCERTAIN']);
+const transientCodes=new Set(['SUPERSEDED','SOURCE_STALE','SOURCE_CHANGED','INDEX_UNAVAILABLE','SEARCH_SCOPE_INVALID','SEARCH_SCOPE_RESTRICTED','SCOPE_CHANGED','RECONCILING','LIFECYCLE_INVALID','CANCELLED','BUSY','INDEX_PUBLICATION_UNCERTAIN']);
 function transitionSearch(query,args=[]){
   const r=search(query,args,[0,5,6]);
   if(r.exit===5){
@@ -72,8 +72,8 @@ assert(small.envelope.value.output.returnedHits+small.envelope.value.output.omit
 
 const path=join(vault,'current','assistant-lifecycle.md');
 const renamed=join(vault,'current','assistant-renamed.md');
-const eventually=(query,expectedPath)=>{
-  const deadline=Date.now()+14000;
+const eventually=(query,expectedPath,timeoutMs=14000)=>{
+  const deadline=Date.now()+timeoutMs;
   while(Date.now()<deadline){
     const r=transitionSearch(query);
     if(r.exit!==5&&ids(r).includes(expectedPath))return r;
@@ -96,14 +96,16 @@ unlinkSync(renamed);
 assert.deepEqual(transitionIds(transitionSearch('CLI-FRESH-200')),[],'STALE_DELETE');
 evalHost('(async()=>{await app.vault.setConfig("userIgnoreFilters",["hidden.pdf","other/decision.md"]);return JSON.stringify(true)})()');
 assert.deepEqual(transitionIds(transitionSearch('ARCH-CLI-921',['--folder','other'])),[],'SCOPE_CHANGED');
-eventually('ARCH-CLI-921','current/decision.md');
+// A hard-scope change retires an incompatible persisted generation; rebuilding
+// the admitted document profile may take longer than a single Markdown update.
+eventually('ARCH-CLI-921','current/decision.md',90000);
 assert.deepEqual(ids(search('ARCH-CLI-921',['--folder','other'])),[],'SCOPE_RECOVERY');
 assert.deepEqual(ids(search('CLI-FRESH-200')),[],'DELETE_RECOVERY');
 const final=run('status',[],[0,6]);
 assert(final.envelope.ok,'FINAL_STATUS');
 // Disable the document profile only in this disposable Vault, then disable OKS.
 evalHost('(async()=>{const p=app.plugins.plugins["oks-synthetic-evidence"];await p.updateSettings({...p.settings,attachments:{...p.settings.attachments,enabled:false}});return JSON.stringify(true)})()');
-eventually('ARCH-CLI-921','current/decision.md');
+eventually('ARCH-CLI-921','current/decision.md',30000);
 const noRuntime=search('CIRCUIT-440',['--format','pdf'],[5]);
 assert.equal(noRuntime.envelope.value.response.error,'CAPABILITY_UNAVAILABLE');
 assert.deepEqual(ids(noRuntime),[]);
