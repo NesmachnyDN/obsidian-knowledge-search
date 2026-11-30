@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { BOUNDS, SCHEMA, PROTOCOL, StandaloneError } from './shared';
+import type { AttachmentCardRef } from './attachment-cards';
+import { validateAttachmentDocument, type AttachmentSourceVersion, type NativeParsedBlock, type NativeLocator } from './native-document';
 export { BOUNDS, SCHEMA, PROTOCOL, StandaloneError } from './shared';
 
 export type ExtractionStatus = 'ok' | 'partial' | 'empty' | 'failed' | 'unsupported';
@@ -17,16 +19,21 @@ export type ParsedBlock = {
   kind: string; originalText: string; headings: string[];
   wikiLinks: string[]; locator: SourceLocator; terms: string[];
 };
-export type SourceVersion = {
+export type MarkdownSourceVersion = {
   sourceId: string; vaultRelativePath: string; sha256: string; sourceType: 'markdown';
   scopeId: string; extractionStatus: ExtractionStatus; profileId: typeof SCHEMA;
   properties: TypedProperty[]; wikiLinks: string[]; diagnostics: string[];
   blocks: ParsedBlock[];
 };
+export type SourceVersion = MarkdownSourceVersion | AttachmentSourceVersion;
+export type LexicalBlock = ParsedBlock | NativeParsedBlock;
+export type LexicalLocator = SourceLocator | NativeLocator;
+export const MIXED_SCHEMA = 'oks-p1-unified-lexical-v1' as const;
+export type GenerationSchema = typeof SCHEMA | typeof MIXED_SCHEMA;
 export type IndexGeneration = {
-  schemaVersion: typeof SCHEMA; rootId: string; generationId: string; publishedAt: string;
+  schemaVersion: GenerationSchema; rootId: string; generationId: string; publishedAt: string;
   sourceVersionSet: { sourceId: string; sha256: string }[];
-  lexicalIndexId: typeof SCHEMA; readiness: 'ready'; documents: SourceVersion[];
+  lexicalIndexId: GenerationSchema; readiness: 'ready'; documents: SourceVersion[];
 };
 export type SearchMetadata = { tag?: string; linkTarget?: string };
 /** Canonical half-open range over one exact source version, never an editor buffer. */
@@ -41,9 +48,11 @@ export type SearchRequest = {
 };
 export type EvidenceHit = {
   sourceId: string; sourceSha256: string; originalExcerpt: string;
-  sourceLocators: SourceLocator[]; rank: number; lexicalRank: number;
+  sourceLocators: LexicalLocator[]; rank: number; lexicalRank: number;
   retrievalMode: 'lexical'; indexGenerationId: string; score: number;
   headings: string[]; wikiLinks: string[]; properties: TypedProperty[];
+  sourceFormat?:'pdf'|'docx'; attachmentStatus?:ExtractionStatus;
+  linkedCards?:AttachmentCardRef[]; linkedCardsOmitted?:number;
 };
 export type SearchResponse = {
   protocolVersion: typeof PROTOCOL; requestId: string; requestedMode: SearchRequest['requestedMode'];
@@ -64,6 +73,12 @@ export function validVaultRelativePath(path: unknown): path is string {
 }
 export function validPath(path: unknown): path is string {
   return validVaultRelativePath(path) && path.toLowerCase().endsWith('.md');
+}
+export function validDocumentPath(path: unknown): path is string {
+  return validVaultRelativePath(path) && /\.(md|pdf|docx)$/i.test(path);
+}
+export function markdownGeneration(value:IndexGeneration):boolean {
+  return value.schemaVersion===SCHEMA && value.documents.every(doc=>doc.sourceType==='markdown');
 }
 function scalar(value: unknown): value is Scalar {
   return value === null || typeof value === 'string' || typeof value === 'boolean'
@@ -125,7 +140,7 @@ export function validateRequest(value: unknown): asserts value is SearchRequest 
         || !value.query.trim() || !Array.isArray(value.scope) || value.scope.length !== 1
         || value.scope[0] !== value.range.sourceId))
       || (value.scope !== undefined && (!Array.isArray(value.scope)
-        || value.scope.length > BOUNDS.sources || !value.scope.every(validPath)))
+        || value.scope.length > BOUNDS.sources || !value.scope.every(validDocumentPath)))
       || (value.predicates !== undefined && (!Array.isArray(value.predicates)
         || value.predicates.length > BOUNDS.predicates
         || !value.predicates.every(p => validProperty(p, true))))) {
@@ -149,22 +164,25 @@ export function matches(properties: TypedProperty[], predicates: Predicate[]): b
     return Object.is(found.value, p.value);
   });
 }
+function schemaFor(documents:readonly SourceVersion[]):GenerationSchema {
+  return documents.some(doc=>doc.sourceType!=='markdown')?MIXED_SCHEMA:SCHEMA;
+}
 export function generationId(rootId: string, documents: SourceVersion[]): string {
-  return hash(JSON.stringify({ schemaVersion: SCHEMA, rootId, documents }));
+  return hash(JSON.stringify({ schemaVersion: schemaFor(documents), rootId, documents }));
 }
 export function makeGeneration(rootId: string, documents: SourceVersion[]): IndexGeneration {
   // Match BoundedVaultReader.list() code-unit ordering. Locale collation can
   // disagree for valid mixed-case/Unicode filenames and cause false source drift.
   const sorted = [...documents].sort((a, b) => a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0);
   return {
-    schemaVersion: SCHEMA, rootId, generationId: generationId(rootId, sorted),
+    schemaVersion: schemaFor(sorted), rootId, generationId: generationId(rootId, sorted),
     publishedAt: new Date().toISOString(),
     sourceVersionSet: sorted.map(d => ({ sourceId: d.sourceId, sha256: d.sha256 })),
-    lexicalIndexId: SCHEMA, readiness: 'ready', documents: sorted,
+    lexicalIndexId: schemaFor(sorted), readiness: 'ready', documents: sorted,
   };
 }
 export function validateGeneration(value: unknown, rootId: string): asserts value is IndexGeneration {
-  if (!isRecord(value) || value.schemaVersion !== SCHEMA || value.lexicalIndexId !== SCHEMA
+  if (!isRecord(value) || ![SCHEMA,MIXED_SCHEMA].includes(value.schemaVersion as GenerationSchema) || value.lexicalIndexId !== value.schemaVersion
       || value.rootId !== rootId || value.readiness !== 'ready' || !isDigest(value.generationId)
       || typeof value.publishedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.publishedAt)
       || Number.isNaN(Date.parse(value.publishedAt)) || new Date(value.publishedAt).toISOString() !== value.publishedAt
@@ -178,8 +196,8 @@ export function validateGeneration(value: unknown, rootId: string): asserts valu
   for (let i = 0; i < docs.length; i++) {
     const doc = docs[i], entry = value.sourceVersionSet[i];
     if (!isRecord(doc) || !isRecord(entry)
-        || !validPath(doc.sourceId) || doc.vaultRelativePath !== doc.sourceId || paths.has(doc.sourceId)
-        || doc.sourceType !== 'markdown' || doc.scopeId !== rootId || doc.profileId !== SCHEMA
+        || !validDocumentPath(doc.sourceId) || doc.vaultRelativePath !== doc.sourceId || paths.has(doc.sourceId)
+        || doc.scopeId !== rootId
         || !isDigest(doc.sha256) || !['ok','partial','empty','failed','unsupported'].includes(String(doc.extractionStatus))
         || !Array.isArray(doc.properties) || doc.properties.length > BOUNDS.propertiesPerSource
         || !doc.properties.every(p => validProperty(p))
@@ -194,6 +212,12 @@ export function validateGeneration(value: unknown, rootId: string): asserts valu
     const blocks = doc.blocks as unknown[];
     count += blocks.length;
     if (count > BOUNDS.blocks) throw new StandaloneError('INDEX_INCOMPATIBLE');
+    if (doc.sourceType!=='markdown') {
+      if(value.schemaVersion!==MIXED_SCHEMA)throw new StandaloneError('INDEX_INCOMPATIBLE');
+      validateAttachmentDocument(doc,rootId);
+      continue;
+    }
+    if(!validPath(doc.sourceId)||doc.profileId!==SCHEMA)throw new StandaloneError('INDEX_INCOMPATIBLE');
     for (let j = 0; j < blocks.length; j++) {
       const block = blocks[j];
       if (!isRecord(block) || block.order !== j || block.sourceId !== doc.sourceId || block.sourceSha256 !== doc.sha256
@@ -214,6 +238,6 @@ export function validateGeneration(value: unknown, rootId: string): asserts valu
           || (block.locator.lineStart as number) < 1) throw new StandaloneError('INDEX_INCOMPATIBLE');
     }
   }
-  if (generationId(rootId, docs as SourceVersion[]) !== value.generationId)
+  if (schemaFor(docs as SourceVersion[])!==value.schemaVersion || generationId(rootId, docs as SourceVersion[]) !== value.generationId)
     throw new StandaloneError('INDEX_INCOMPATIBLE');
 }

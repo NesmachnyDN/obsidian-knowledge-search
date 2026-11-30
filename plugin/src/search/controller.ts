@@ -64,7 +64,7 @@ export function propertyInput(key: string, valueType: string, operator: string, 
   return predicate as Predicate;
 }
 type Engine = Pick<StandaloneEngine, 'search' | 'status' | 'cancel' | 'resume' | 'rebuild'>
-  & Partial<Pick<StandaloneEngine, 'captureChatScope' | 'captureLocalGraph' | 'sourceScopeCurrent' | 'sourceScopeSealCurrent'>>;
+  & Partial<Pick<StandaloneEngine, 'captureChatScope' | 'captureLocalGraph' | 'sourceScopeCurrent' | 'sourceScopeSealCurrent' | 'verifyRelatedCard'>>;
 // The concrete trusted owner is retained, not a callback resolving a mutable host.
 type RetirementTarget = { invalidate(): void };
 type RetirementObligation = {
@@ -2007,6 +2007,8 @@ export class SearchController {
       if (this.disposed || !this.enabled || this.paused || this.activeEvidence[role] || !isDigest(scopeId)
         || !this.lastQuery.trim() || !response || response.status !== 'ok'
         || response.executedMode !== 'lexical' || !response.hits.length
+        || this.engine?.status().attachmentCoverage!==undefined
+        || response.hits.some(hit=>hit.sourceLocators.some(loc=>loc.locatorKind!=='markdown'))
         || this.engine?.status().generationId !== response.indexGenerationId)
         throw new ProviderFailure('NOT_READY');
       if (response.hits.length > config.limits.maxCandidates
@@ -2283,6 +2285,24 @@ export class SearchController {
       if (this.disposed || this.revision !== revision) return failure('SUPERSEDED');
       this.message('NAVIGATION_REJECTED');
       return failure('NAVIGATION_REJECTED');
+    }
+  }
+  async openRelatedCard(index:number,cardIndex:number,expected?:EvidenceHit):Promise<ApiResult<null>>{
+    const hit=this.state.response?.hits[index],engine=this.engine,revision=this.revision;
+    const ref=hit?.linkedCards?.[cardIndex];
+    if(this.basicNavigationTransition()||!this.enabled||!hit||!ref||!engine?.verifyRelatedCard
+      ||!Number.isInteger(index)||!Number.isInteger(cardIndex)
+      ||expected&&JSON.stringify(expected)!==JSON.stringify(hit))return failure('NAVIGATION_REJECTED');
+    const exact=structuredClone(hit),card=structuredClone(ref);
+    const current=()=>{if(this.disposed||this.revision!==revision||this.engine!==engine||this.basicNavigationTransition())
+      throw new StandaloneError('NAVIGATION_REJECTED');};
+    try{
+      current();const target=await engine.verifyRelatedCard(exact,card);current();
+      await this.navigate(target,{current,verify:async()=>{current();await engine.verifyRelatedCard!(exact,card);current();}});
+      current();return {apiVersion:1,ok:true,value:null};
+    }catch{
+      if(this.disposed||this.revision!==revision)return failure('SUPERSEDED');
+      this.message('NAVIGATION_REJECTED');return failure('NAVIGATION_REJECTED');
     }
   }
   control(action: 'pause' | 'cancel' | 'resume' | 'rebuild', retireHost?: RetirementTarget): ApiResult<{ cancelled: boolean | null }> {

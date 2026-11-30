@@ -1,7 +1,7 @@
 /** Pure, private graph derivation over one immutable lexical generation.
  * Neither an input generation digest nor this projection grants publication,
  * original-source authority, scope, or disclosure. Those require 06B.2b. */
-import { BOUNDS, hash, isDigest, validPath, validateGeneration, type IndexGeneration, type SourceVersion } from './contracts';
+import { BOUNDS, hash, isDigest, validPath, validateGeneration, markdownGeneration, type IndexGeneration, type SourceVersion } from './contracts';
 import { compare, graphMappingId, graphText, isGraphFailure, validateGraphMapping,
   type GraphDirection, type GraphFailure, type TargetEncoding } from './graph-mapping';
 import { bump, completeMetadata, navigationValues, readProperty, wikiTarget,
@@ -61,7 +61,7 @@ export async function deriveGraphProjection(generation: IndexGeneration, input: 
   };
   try {
     check();
-    if (!isDigest(generation.rootId)) return { code:'GRAPH_GENERATION_INVALID' };
+    if (!isDigest(generation.rootId)||!markdownGeneration(generation)) return { code:'GRAPH_GENERATION_INVALID' };
     try { validateGeneration(generation,generation.rootId); }
     catch { return { code:'GRAPH_GENERATION_INVALID' }; }
     if (bytes(generation) > BOUNDS.generationBytes) return { code:'GRAPH_LIMIT' };

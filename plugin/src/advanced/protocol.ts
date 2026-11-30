@@ -218,6 +218,27 @@ function validateBlock(block: unknown, index: number, source: IngestSource): voi
       && block.locator.locations.length === 0 &&
       !block.locator.diagnostics.includes('native-page-location-missing')) bad();
 }
+export function validateProjectedSource(s:unknown,
+  req: Pick<IngestRequest,'sourcePath'|'expectedSha256'|'scopeId'|'profileId'>,
+  status: IngestStatus): IngestSource {
+  if (!exact(s,['sourceId','vaultRelativePath','sha256','sourceType','scopeId','profileId',
+        'extractionStatus','properties','wikiLinks','diagnostics','pageCount','blocks'])
+    || s.sourceId !== req.sourcePath || s.vaultRelativePath !== req.sourcePath
+    || s.sha256 !== req.expectedSha256 || s.scopeId !== req.scopeId
+    || s.profileId !== req.profileId || !['markdown','pdf','docx'].includes(String(s.sourceType))
+    || s.sourceType !== (req.profileId === 'oks-advanced-markdown-v1' ? 'markdown'
+      : req.profileId === 'docling-docx-2.151.1' ? 'docx' : 'pdf')
+    || s.extractionStatus !== status || !strs(s.wikiLinks,8192,1024)
+    || !strs(s.diagnostics,256,128) || !maybe(s.pageCount,x=>uint(x) && x>0)
+    || !Array.isArray(s.properties) || s.properties.length > 64
+    || !s.properties.every(x=>validProperty(x) && record(x) && Object.keys(x).length===3)
+    || !Array.isArray(s.blocks) || s.blocks.length > 8192) bad();
+  const source = s as IngestSource;
+  source.blocks.forEach((block,index) => validateBlock(block,index,source));
+  if (status === 'ok' && source.blocks.some(block => block.locator.locatorKind === 'unavailable'
+      && block.originalText.trim())) bad();
+  return source;
+}
 export function validateReply(v: unknown, req: IngestRequest): asserts v is IngestResponse {
   validRequest(req);
   if (!exact(v,['protocolVersion','requestId','operation','status','source',
@@ -232,26 +253,10 @@ export function validateReply(v: unknown, req: IngestRequest): asserts v is Inge
     if (v.chunks.length || v.generationId !== null || !['failed','unsupported'].includes(String(v.status))) bad();
     return;
   }
-  const s = v.source;
-  if (!exact(s,['sourceId','vaultRelativePath','sha256','sourceType','scopeId','profileId',
-        'extractionStatus','properties','wikiLinks','diagnostics','pageCount','blocks'])
-    || s.sourceId !== req.sourcePath || s.vaultRelativePath !== req.sourcePath
-    || s.sha256 !== req.expectedSha256 || s.scopeId !== req.scopeId
-    || s.profileId !== req.profileId || !['markdown','pdf','docx'].includes(String(s.sourceType))
-    || s.sourceType !== (req.profileId === 'oks-advanced-markdown-v1' ? 'markdown'
-      : req.profileId === 'docling-docx-2.151.1' ? 'docx' : 'pdf')
-    || s.extractionStatus !== v.status || !strs(s.wikiLinks,8192,1024)
-    || !strs(s.diagnostics,256,128) || !maybe(s.pageCount,x=>uint(x) && x>0)
-    || !Array.isArray(s.properties) || s.properties.length > 64
-    || !s.properties.every(x=>validProperty(x) && record(x) && Object.keys(x).length===3)
-    || !Array.isArray(s.blocks) || s.blocks.length > 8192) bad();
-  const source = s as IngestSource;
-  source.blocks.forEach((block,index) => validateBlock(block,index,source));
+  const source = validateProjectedSource(v.source,req,v.status as IngestStatus);
   if (v.status !== 'ok' && v.status !== 'partial') {
     if (v.chunks.length || v.generationId !== null) bad();
   }
-  if (v.status === 'ok' && source.blocks.some(block => block.locator.locatorKind === 'unavailable'
-      && block.originalText.trim())) bad();
   const ids = new Set<string>();
   for (const chunk of v.chunks) {
     if (!exact(chunk,['chunkId','sourceId','sourceSha256','profileId','sourceSlices',

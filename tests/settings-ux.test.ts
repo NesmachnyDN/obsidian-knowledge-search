@@ -197,3 +197,17 @@ test('P0.1c explicit effective settings are independent, strict and never implic
   const {presentationMode:_mode,...older}=base;
   assert.throws(()=>parseSettings({...older,version:5,effectivePolicy:effective}),/SETTINGS_INVALID/);
 });
+
+test('P1 native document mode is opt-in, independent from historical ingestion and strictly validated',()=>{
+  const base=defaultSettings();
+  assert.equal(base.attachments,undefined);
+  const attachments={enabled:true,interpreter:'/fixture/python',entry:'/fixture/document_extraction.py'};
+  assert.deepEqual(parseSettings({...base,attachments}).attachments,attachments);
+  for(const invalid of [{...attachments,entry:'/fixture/advanced_ingest.py'},
+    {...attachments,interpreter:'python'},{...attachments,enabled:'true'},{...attachments,buildId:'untrusted'}])
+    assert.throws(()=>parseSettings({...base,attachments:invalid}),/SETTINGS_INVALID/);
+  const {presentationMode,...v5}=base;
+  assert.throws(()=>parseSettings({...v5,version:5,attachments}),/SETTINGS_INVALID/);
+  assert.throws(()=>parseSettings({...base,attachments,ingestion:{...base.ingestion,enabled:true,
+    interpreter:'/fixture/python',entry:'/fixture/advanced_ingest.py',tokenizerSnapshot:'/fixture/tokenizer'}}),/SETTINGS_INVALID/);
+});

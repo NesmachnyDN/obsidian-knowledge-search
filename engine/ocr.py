@@ -12,7 +12,9 @@ MAX_WORDS_PER_PAGE = 8192
 CLAUSE = re.compile(r'^(REQ-[A-Za-z0-9-]+):')
 
 
-def _lines(image, tessdata):
+def _lines(image, tessdata, *, languages="eng+rus"):
+    if languages not in ("eng+rus", "rus+eng"):
+        raise ValueError("unsupported explicit OCR language order")
     if not isinstance(tessdata, Path) or not tessdata.is_absolute():
         raise ValueError('explicit local tessdata directory required')
     if any(not (tessdata / (lang + '.traineddata')).is_file() for lang in ('eng', 'rus')):
@@ -21,7 +23,7 @@ def _lines(image, tessdata):
     image.save(encoded, 'PNG')
     result = subprocess.run(
         ['/usr/bin/tesseract', 'stdin', 'stdout', '--tessdata-dir', str(tessdata),
-         '-l', 'eng+rus', '--psm', '6', '-c', 'tessedit_create_tsv=1'],
+         '-l', languages, '--psm', '6', '-c', 'tessedit_create_tsv=1'],
         input=encoded.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=20, check=True, env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8',
                                     'OMP_THREAD_LIMIT': '1'})
@@ -50,7 +52,7 @@ def _lines(image, tessdata):
             max(b[2] for b in boxes), max(b[3] for b in boxes))
 
 
-def extract_scan(data, path, digest, profile, tessdata):
+def extract_scan(data, path, digest, profile, tessdata, *, languages="eng+rus"):
     import pypdfium2
     pdf = pypdfium2.PdfDocument(data)
     blocks = []
@@ -68,7 +70,7 @@ def extract_scan(data, path, digest, profile, tessdata):
                 try:
                     image = bitmap.to_pil().convert('L')
                     try:
-                        lines = list(_lines(image, tessdata))
+                        lines = list(_lines(image, tessdata, languages=languages))
                         if not lines:
                             issues.add('ocr-page-without-text')
                         for key, text, box in lines:

@@ -1,5 +1,5 @@
 import { BOUNDS, hash, isDigest, isRecord, validPath, validRange, StandaloneError,
-  type OriginalRange, type SourceLocator } from './contracts';
+  type OriginalRange, type LexicalLocator } from './contracts';
 import { physicalLines } from './markdown-parse';
 
 export type EditorPosition = { line: number; utf16Column: number };
@@ -67,7 +67,7 @@ export function verifyOriginalRange(range: OriginalRange, raw: Uint8Array): void
       || [...decode(raw.subarray(0,byte))].length !== chars) throw new StandaloneError('INVALID_REQUEST');
   }
 }
-export function containsLocator(range: OriginalRange, locator: SourceLocator): boolean {
+export function containsLocator(range: OriginalRange, locator: LexicalLocator): boolean {
   return locator.locatorKind === 'markdown' && locator.sourceVersion === range.sourceSha256
     && locator.byteStart < locator.byteEnd && locator.charStart < locator.charEnd
     && range.byteStart <= locator.byteStart && locator.byteEnd <= range.byteEnd

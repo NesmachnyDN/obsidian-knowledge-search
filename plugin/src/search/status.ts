@@ -1,11 +1,11 @@
 import type { AdvancedHealth } from '../advanced/health';
 import type { IngestionStatus } from '../advanced/manager';
-import type { EngineState } from '../standalone/engine';
+import type { EngineState,AttachmentCoverage } from '../standalone/engine';
 import { isDigest } from '../standalone/contracts';
 
 // Allowlist, never echo Error.message, arbitrary paths, or backend/document data.
 const CODES = new Set(['INITIALIZATION_FAILED','SETTINGS_INVALID','UNSUPPORTED_FILESYSTEM','IO_FAILURE',
-  'INDEX_UNAVAILABLE','INDEX_INCOMPATIBLE','INDEX_CORRUPT','INDEX_LIMIT','INDEX_PUBLICATION_UNCERTAIN',
+  'ATTACHMENT_UNAVAILABLE','INDEX_UNAVAILABLE','INDEX_INCOMPATIBLE','INDEX_CORRUPT','INDEX_LIMIT','INDEX_PUBLICATION_UNCERTAIN',
   'INDEX_DURABILITY_UNCERTAIN','INDEX_GC_FAILED','INDEX_IO_ERROR','CACHE_PATH_INVALID','CACHE_PATH_REJECTED','CACHE_IDENTITY_INVALID',
   'VAULT_IDENTITY_CHANGED','SOURCE_REJECTED','SOURCE_CHANGED','SOURCE_LIMIT','SOURCE_STALE',
   'PARSER_FAILURE','PARSER_CLOSED','PARSER_TIMEOUT','PARSER_PROTOCOL_ERROR','PARSER_UNAVAILABLE','PARSER_ASSET_INVALID','PARSER_BUSY','PROPERTY_INCOMPATIBLE',
@@ -30,7 +30,13 @@ export function statusSnapshot(engine: EngineState | undefined, enabled: boolean
   const knownState = ['initializing','ready','degraded','failed','unavailable'].includes(state.status) ? state.status : 'failed';
   const status = !enabled ? 'unavailable' : paused && knownState === 'ready' ? 'degraded' : knownState;
   const count = (v: number): number => Number.isSafeInteger(v) && v >= 0 ? v : 0;
-  return { status, generationId: isDigest(state.generationId) ? state.generationId : null,
+  const coverage=state.attachmentCoverage;
+  const safeCoverage=coverage?{
+    pdf:Object.fromEntries(['ok','partial','empty','failed','unsupported','unavailable'].map(key=>[key,count(coverage.pdf?.[key as keyof AttachmentCoverage['pdf']])])),
+    docx:Object.fromEntries(['ok','partial','empty','failed','unsupported','unavailable'].map(key=>[key,count(coverage.docx?.[key as keyof AttachmentCoverage['docx']])])),
+    ocr:'unavailable',
+  } as AttachmentCoverage:undefined;
+  return { ...(safeCoverage?{attachmentCoverage:safeCoverage}:{}),status, generationId: isDigest(state.generationId) ? state.generationId : null,
     sources: count(state.sources), records: count(state.records), busy: state.busy === true,
     error: safeCode(error ?? (!enabled ? 'DISABLED' : state.error)), maintenanceWarning: safeCode(state.maintenanceWarning),
     enabled, paused, advancedTransport: advanced ?? {profile:'none',status:'disabled',error:null,transportOnly:true},
@@ -39,6 +45,6 @@ export function statusSnapshot(engine: EngineState | undefined, enabled: boolean
 }
 export function diagnostics(status: SearchStatus): string {
   // Reconstruct, rather than serialize a caller-owned object or engine state.
-  return JSON.stringify({ apiVersion: 1, profile: 'standalone-markdown-lexical',
+  return JSON.stringify({ apiVersion: 1, profile: status.attachmentCoverage?'standalone-native-document-lexical':'standalone-markdown-lexical',
     ...statusSnapshot(status, status.enabled, status.paused, status.error, status.advancedTransport, status.advancedIngestion) }, null, 2);
 }

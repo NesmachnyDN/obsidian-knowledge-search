@@ -1,5 +1,5 @@
 import { constants, closeSync, fstatSync, openSync, readSync } from 'node:fs';
-import { BOUNDS, StandaloneError, hash, validPath, isDigest, validProperty, type SourceVersion } from './contracts';
+import { BOUNDS, StandaloneError, hash, validPath, isDigest, validProperty, type MarkdownSourceVersion as SourceVersion } from './contracts';
 import type { PolicyMetadataProof } from './shared';
 
 export interface PolicyMetadataParser {

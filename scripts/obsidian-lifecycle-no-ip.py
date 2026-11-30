@@ -83,7 +83,7 @@ def main():
         verify_denial()
         print('DIRECT_NETWORK_DENIED')
     elif len(sys.argv) > 2 and sys.argv[1] == '--':
-        if os.environ.get('OKS_POLICY_2E3A_NO_IP') != '1':
+        if os.environ.get('OKS_POLICY_2E3A_NO_IP') != '1' and os.environ.get('OKS_P1_NATIVE_TEST') != '1':
             raise SystemExit('NO_IP_TEST_MODE_REQUIRED')
         deny_ip()
         # Do not inherit any already-open network socket from the caller.
@@ -102,6 +102,14 @@ def main():
                  'tmp', 'app', 'cli', 'repo', 'package_dir', 'previous_package_dir',
                  'first_sha', 'fixture_sha', 'OKS_POLICY_2E3A_TEST',
                  'OKS_POLICY_2E3A_NO_IP', 'OKS_POLICY_2E3C_TEST', 'OKS_POLICY_2E3D3B_TEST', 'OKS_HOST_NO_ROUTE')
+        if os.environ.get('OKS_P1_NATIVE_TEST') == '1':
+            # Real user-manager IPC is required only for the existing cgroup
+            # supervisor. Direct IP socket denial still applies to the host;
+            # each worker separately verifies its actual kernel cgroup/egress.
+            bus = f'unix:path=/run/user/{os.getuid()}/bus'
+            if os.environ.get('DBUS_SESSION_BUS_ADDRESS') != bus:
+                raise RuntimeError('unverified user manager endpoint')
+            names += ('OKS_P1_NATIVE_TEST', 'OKS_P1_PYTHON', 'DBUS_SESSION_BUS_ADDRESS')
         child_env = {name: os.environ[name] for name in names if name in os.environ}
         child_env.update(PATH='/usr/bin:/bin', LANG='C.UTF-8')
         print('DIRECT_NETWORK_DENIED', flush=True)

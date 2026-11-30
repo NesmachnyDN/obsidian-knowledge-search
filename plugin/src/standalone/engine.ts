@@ -1,10 +1,14 @@
 import { setImmediate } from 'node:timers';
 import {
-  BOUNDS, PROTOCOL, StandaloneError, hash, generationId, makeGeneration, matches, validPath, validateRequest,
+  BOUNDS, PROTOCOL, StandaloneError, hash, generationId, makeGeneration, matches, validPath, validDocumentPath, markdownGeneration, validateRequest,
   type IndexGeneration, type SearchRequest, type SearchResponse, type EvidenceHit, type SourceVersion,
-  type ParsedBlock,
+  type LexicalBlock,
 } from './contracts';
 import { terms } from './markdown';
+import type { AttachmentPort } from './attachment-port';
+import type { AttachmentAuthority } from './attachment-extraction';
+import { collectAttachmentCards,filterAttachmentCards,verifyAttachmentCard,MAX_LINKED_CARDS,
+  type AttachmentLinkResolver,type AttachmentCardRef } from './attachment-cards';
 import { containsLocator, verifyOriginalRange } from './selection-range';
 import { freezeScope, parseScopeSelector, resolveScope, type ScopedSearch, type ScopeSnapshot } from './chat-scope';
 import { metadataAnchor } from './metadata';
@@ -24,10 +28,13 @@ import { authenticateGraphCatalog, buildAuthenticatedGraph, scopeGraph, type Gra
 import { parseGraphQuery } from './graph-expansion';
 import { graphDeadline, materializeGraph, verifyRetainedGraph, type GraphDeadline, type LocalGraphLease, type LocalGraphResult } from './graph-retrieval';
 
+export type AttachmentCoverage=Record<'pdf'|'docx',Record<'ok'|'partial'|'empty'|'failed'|'unsupported'|'unavailable',number>>
+  & {ocr:'unavailable'};
 export type EngineState = {
   status: 'initializing' | 'ready' | 'degraded' | 'failed' | 'unavailable';
   generationId: string | null; sources: number; records: number;
   error: string | null; maintenanceWarning: string | null; busy: boolean;
+  attachmentCoverage?:AttachmentCoverage;
 };
 /** Internal, host-selected evidence lease; not a public search response. */
 export type SelectedCorpus = {
@@ -73,6 +80,8 @@ export class StandaloneEngine {
   private initialized = false;
   private versionHints: string[] | null = null;
   private verifiedAt = 0;
+  private attachmentRun?:AbortController;
+  private unavailableAttachments=new Set<string>();
   private readonly hardSearchScope: HardSearchScope|undefined;
   private scopeRetired = false;
   private readonly revocableScope:boolean;
@@ -80,13 +89,15 @@ export class StandaloneEngine {
   constructor(private readonly provider: SourceProvider, private readonly store: GenerationStore,
     private readonly parser: MarkdownParser,
     private readonly yieldJob: () => Promise<void> = yieldToHost,
-    private readonly now: () => number = Date.now) {
+    private readonly now: () => number = Date.now,
+    private readonly attachments?:AttachmentPort,
+    private readonly resolveAttachmentLink?:AttachmentLinkResolver) {
     if (provider.rootId !== store.rootId) throw new StandaloneError('VAULT_IDENTITY_CHANGED');
     this.hardSearchScope = provider.hardSearchScope;
     this.revocableScope=!!this.hardSearchScope&&'current' in this.hardSearchScope;
     this.sourceRetirementSignal=this.revocableScope?(this.hardSearchScope as RevocableHardSearchScope).retirementSignal:undefined;
   }
-  status(): EngineState { this.scopeCurrent(); return { ...this.state }; }
+  status(): EngineState { this.scopeCurrent(); return structuredClone(this.state); }
   /** Observe the existing scope at controller publication/presentation cuts. */
   sourceScopeCurrent():boolean{return this.scopeCurrent();}
   /** Passive observation of the exact native revocation signal; no host callback. */
@@ -97,6 +108,7 @@ export class StandaloneEngine {
   private retireScope():false {
     if (!this.scopeRetired) {
       this.scopeRetired = true;
+      this.attachmentRun?.abort();
       this.generation = null;
       this.versionHints = null;
       this.pending.clear(); this.all = false;
@@ -124,6 +136,18 @@ export class StandaloneEngine {
     this.graphRevision++;
     this.graphCache = null;
   }
+  private attachmentCoverage():AttachmentCoverage{
+    const counts=()=>({ok:0,partial:0,empty:0,failed:0,unsupported:0,unavailable:0});
+    const result:AttachmentCoverage={pdf:counts(),docx:counts(),ocr:'unavailable'};
+    for(const doc of this.generation?.documents??[]){
+      if(doc.sourceType!=='markdown')result[doc.sourceType][doc.extractionStatus]++;
+    }
+    if(!this.scopeRetired)for(const path of this.unavailableAttachments){
+      const format=path.toLowerCase().endsWith('.pdf')?'pdf':'docx';
+      result[format].unavailable++;
+    }
+    return result;
+  }
   private recordState(status: EngineState['status'], error: string | null): void {
     if (this.scopeRetired) { status = 'unavailable'; error = 'SEARCH_SCOPE_INVALID'; }
     if (status !== 'ready') this.retireGraph();
@@ -133,12 +157,14 @@ export class StandaloneEngine {
       sources: this.generation?.documents.length ?? 0,
       records: this.generation?.documents.reduce((n, d) => n + d.blocks.filter(b => b.terms.length > 0).length, 0) ?? 0,
       busy: this.work !== null,
+      ...(this.attachments?{attachmentCoverage:this.attachmentCoverage()}:{}),
     };
   }
   /** Reuse the source owner's immutable predicate, including for recovered data. */
   private generationAllowed(generation: IndexGeneration): boolean {
     const scope = this.hardSearchScope;
     this.requireScope();
+    if(!this.attachments&&!markdownGeneration(generation))return false;
     const allowed = !scope || (!scope.hasExclusions && !('current' in scope))
       || generation.documents.every(doc => scope.allows(doc.sourceId));
     this.requireScope();
@@ -156,7 +182,7 @@ export class StandaloneEngine {
       if (this.stopped) return;
       // An authenticated rollback may still be inadmissible in the current
       // scope. Never expose it or reuse its parsed documents while rebuilding.
-      const excluded = result.generation !== null && !this.generationAllowed(result.generation);
+      const excluded = result.generation !== null && (!markdownGeneration(result.generation)||!this.generationAllowed(result.generation));
       this.generation = excluded ? null : result.generation;
       this.recoveryNeedsPublication = result.recovered || excluded;
       this.recordState(excluded ? 'initializing' : !result.generation && result.error ? 'failed'
@@ -176,6 +202,7 @@ export class StandaloneEngine {
   changed(path?: string): void {
     if (!this.scopeCurrent() || this.stopped) return;
     this.revision++;
+    this.attachmentRun?.abort();
     this.retireGraph();
     this.enqueueChange(path);
     this.schedule();
@@ -183,7 +210,7 @@ export class StandaloneEngine {
   // Full reconciliation dominates the bounded exact-path set.
   private enqueueChange(path?: string): void {
     if (this.all) return;
-    if (path && validPath(path)) {
+    if (path && (this.attachments?validDocumentPath(path):validPath(path))) {
       this.pending.add(path);
       if (this.pending.size <= BOUNDS.sources) return;
     }
@@ -204,6 +231,7 @@ export class StandaloneEngine {
   cancel(): boolean {
     this.scopeCurrent();
     this.paused = true;
+    this.attachmentRun?.abort();
     this.retireGraph();
     this.pending.clear(); this.all = false;
     if (this.publishing) {
@@ -508,7 +536,7 @@ export class StandaloneEngine {
       throw new StandaloneError('GRAPH_SCOPE_UNSUPPORTED');
     const gen = this.generation, mapping = this.graphMapping, revision = this.graphRevision;
     if (!mapping) throw new StandaloneError('GRAPH_DISABLED');
-    if (!scopeLive || !gen || this.stopped || this.paused || this.state.status!=='ready'
+    if (!scopeLive || this.attachments || !gen || !markdownGeneration(gen) || this.stopped || this.paused || this.state.status!=='ready'
       || this.work || this.all || this.pending.size || this.store.isPublicationUncertain())
       throw new StandaloneError('GRAPH_UNAVAILABLE');
     let retired = false;
@@ -651,6 +679,11 @@ export class StandaloneEngine {
     this.all = false;
     const changes = new Set(this.pending);
     this.pending.clear();
+    const run=this.attachments?new AbortController():undefined;
+    this.attachmentRun=run;
+    const active=()=>this.scopeCurrent()&&!this.stopped&&!this.paused&&revision===this.revision&&!run?.signal.aborted;
+    const authority:AttachmentAuthority={current:active,allows:path=>active()&&(!this.hardSearchScope||this.hardSearchScope.allows(path))};
+    const unavailable=new Set(this.unavailableAttachments);
     try {
       this.requireScope();
       const paths = await this.provider.list();
@@ -662,21 +695,43 @@ export class StandaloneEngine {
       const live = new Set(paths);
       const prior = new Map((this.generation?.documents ?? []).map(doc => [doc.sourceId, doc]));
       for (const path of [...prior.keys()]) if (!live.has(path)) prior.delete(path);
+      for(const path of unavailable)if(!live.has(path))unavailable.delete(path);
       let blocks = [...prior.values()].reduce((count, doc) => count + doc.blocks.length, 0);
       const targets = full ? paths : paths.filter(path => changes.has(path) || !prior.has(path));
       for (const path of targets) {
         if (this.stopped || this.paused || revision !== this.revision) return;
         const previous = prior.get(path);
         this.requireScope();
-        const bytes = await this.provider.read(path);
+        let bytes:Uint8Array;
+        try{bytes=await this.provider.read(path);}catch(error){
+          this.requireScope();
+          if(!active())return;
+          if(!this.attachments||validPath(path))throw error;
+          if(previous)blocks-=previous.blocks.length;
+          prior.delete(path);unavailable.add(path);continue;
+        }
         this.requireScope();
-        if (previous && hash(bytes) === previous.sha256) {
+        if (previous && previous.sourceType==='markdown' && hash(bytes) === previous.sha256) {
           await this.yieldJob();
           this.requireScope();
           continue; // Full audit reuses unchanged, already authenticated documents.
         }
         if (previous) blocks -= previous.blocks.length;
-        const doc = await this.parser.parse(path, bytes, this.provider.rootId);
+        let doc:SourceVersion;
+        if(validPath(path))doc=await this.parser.parse(path,bytes,this.provider.rootId);
+        else{
+          if(!this.attachments||!run)throw new StandaloneError('CAPABILITY_UNAVAILABLE');
+          if(!active())return;
+          try{doc=await this.attachments.parse(path,bytes,authority,run.signal);}
+          catch{
+            this.requireScope();if(!active())return;
+            prior.delete(path);unavailable.add(path);continue;
+          }
+          if(!active())return;
+          if(doc.sourceId!==path||doc.sha256!==hash(bytes)||doc.scopeId!==this.provider.rootId)
+            throw new StandaloneError('EVIDENCE_INCOMPLETE');
+        }
+        unavailable.delete(path);
         this.requireScope();
         blocks += doc.blocks.length;
         if (blocks > BOUNDS.blocks) throw new StandaloneError('INDEX_LIMIT');
@@ -726,23 +781,28 @@ export class StandaloneEngine {
             // Failure or delay of the following fsync/GC cannot strand old state.
             if (!this.scopeCurrent()) return;
             this.generation = published;
+            this.unavailableAttachments=unavailable;
             this.recoveryNeedsPublication = false;
             this.recordState('degraded', 'COMMIT_FINALIZING');
           });
           this.requireScope();
           this.generation = outcome.generation;
+          this.unavailableAttachments=unavailable;
           this.maintenanceWarning = outcome.maintenanceWarning;
         } finally {
           this.publishing = false;
         }
       }
       if (this.stopped) return;
+      this.unavailableAttachments=unavailable;
       this.versionHints = afterHints;
       this.verifiedAt = this.now();
       if (this.paused) {
         this.recordState('degraded', 'CANCEL_DEFERRED');
       } else if (revision !== this.revision) {
         this.recordState('degraded', 'RECONCILING');
+      } else if(unavailable.size||next.documents.some(doc=>doc.sourceType!=='markdown'&&['failed','unsupported'].includes(doc.extractionStatus))){
+        this.recordState('degraded','ATTACHMENT_UNAVAILABLE');
       } else if (this.maintenanceWarning) {
         this.recordState('degraded', this.maintenanceWarning);
       } else {
@@ -759,6 +819,7 @@ export class StandaloneEngine {
       }
       this.recordState(this.generation ? 'degraded' : 'failed', code(error));
     } finally {
+      if(this.attachmentRun===run)this.attachmentRun=undefined;
       // A newer event retires this candidate, not its consumed dirty obligations.
       // Merge them into the same bounded queue before the physical slot drains.
       // Do not reschedule an unchanged failed revision, paused/cancelled work,
@@ -781,6 +842,7 @@ export class StandaloneEngine {
       throw new StandaloneError('INVALID_REQUEST');
     const selected = new Set(paths);
     const gen = this.generation, revision = this.revision;
+    if(this.attachments||gen&&!markdownGeneration(gen))throw new StandaloneError('CAPABILITY_UNAVAILABLE');
     const current = (): boolean => this.scopeCurrent() && !signal.aborted && !this.stopped && !this.paused
       && this.revision === revision && this.generation === gen && gen !== null
       && this.state.status === 'ready' && !this.work && !this.store.isPublicationUncertain();
@@ -854,6 +916,7 @@ export class StandaloneEngine {
     this.scopeCurrent();
     const selector=parseScopeSelector(input);
     const gen=this.generation, revision=this.revision;
+    if(this.attachments||gen&&!markdownGeneration(gen))throw new StandaloneError('CAPABILITY_UNAVAILABLE');
     let retired=false, searching=false, verifying=false;
     const current=():boolean=>{
       if(!this.scopeCurrent())retired=true;
@@ -965,6 +1028,7 @@ export class StandaloneEngine {
     if (this.stopped) return denied('LIFECYCLE_INVALID');
     if (req.requestedMode !== 'lexical') return response('failed', 'CAPABILITY_UNAVAILABLE', [], 0);
     if (!gen) return denied(this.state.error ?? 'INDEX_UNAVAILABLE');
+    if(!this.attachments&&req.scope?.some(path=>!validPath(path)))return denied('INVALID_REQUEST');
     try {
       // Events alone are insufficient. Every search validates the bounded path
       // list AND cheap filesystem version hints, including when there are no
@@ -973,8 +1037,9 @@ export class StandaloneEngine {
       this.requireScope();
       const hints = await this.provider.versionHints(paths);
       this.requireScope();
-      const drift = this.versionHints === null || paths.length !== gen.documents.length
-        || paths.some((path, i) => path !== gen.documents[i]?.sourceId)
+      const indexedPaths=[...gen.documents.map(doc=>doc.sourceId),...this.unavailableAttachments].sort();
+      const drift = this.versionHints === null || paths.length !== indexedPaths.length
+        || paths.some((path, i) => path !== indexedPaths[i])
         || hints.length !== this.versionHints.length
         || hints.some((hint, i) => hint !== this.versionHints![i]);
       const age = this.now() - this.verifiedAt;
@@ -1000,14 +1065,22 @@ export class StandaloneEngine {
       const mandatoryIds = literal || metadataOnly ? [] : req.query.toLowerCase().match(/[\p{L}\p{N}]+(?:[._/-][\p{L}\p{N}]+)+/gu) ?? [];
       const scope = req.scope ? new Set(req.scope) : null;
       const predicates = req.predicates ?? [];
-      const candidates: { doc: SourceVersion; block: ParsedBlock; score: number }[] = [];
+      const nativeCurrent=()=>this.scopeCurrent()&&!this.stopped&&this.generation===gen&&this.revision===rangeRevision;
+      const nativeAuthority:AttachmentAuthority={current:nativeCurrent,allows:path=>nativeCurrent()&&(!this.hardSearchScope||this.hardSearchScope.allows(path))};
+      const cardIndex=this.attachments&&this.resolveAttachmentLink&&!range&&nativeCurrent()
+        ?collectAttachmentCards(gen.documents,this.resolveAttachmentLink,nativeAuthority.allows,scope):new Map();
+      const cardFilter=predicates.length>0||req.metadata!==undefined;
+      const candidates: { doc: SourceVersion; block: LexicalBlock; score: number }[] = [];
       for (const doc of gen.documents) {
-        if ((scope && !scope.has(doc.sourceId)) || !matches(doc.properties, predicates)) continue;
+        if (scope&&!scope.has(doc.sourceId))continue;
+        if(doc.sourceType==='markdown'){
+          if(!matches(doc.properties,predicates))continue;
+        }else if(metadataOnly||cardFilter&&!filterAttachmentCards(cardIndex.get(doc.sourceId)??[],predicates,req.metadata).length)continue;
         if (range && doc.sourceId !== range.sourceId) continue;
         if (doc.extractionStatus !== 'ok' && doc.extractionStatus !== 'partial') continue;
         const metadataEvidence = req.metadata || metadataOnly
           ? metadataAnchor(doc, req.metadata, predicates) : null;
-        if ((req.metadata || metadataOnly) && !metadataEvidence) continue;
+        if (doc.sourceType==='markdown'&&(req.metadata || metadataOnly) && !metadataEvidence) continue;
         if (metadataOnly) {
           // Empty text is never a wildcard: cite exactly one authentic source
           // line bearing the matched property, tag or authored wiki-link.
@@ -1049,6 +1122,8 @@ export class StandaloneEngine {
         || a.block.order - b.block.order);
       const freshness = new Map<string, Uint8Array | null>();
       let stale = 0;
+      const nativeVerified=new Set<string>();
+      const cardRefs=new Map<string,{refs:AttachmentCardRef[];omitted:number}>();
       const hits: EvidenceHit[] = [];
       // Filters, source rehash and full locator validation run before Top-K.
       // Rechecking bytes prevents stale evidence even for missed filesystem events.
@@ -1067,6 +1142,38 @@ export class StandaloneEngine {
         }
         if (!bytes) continue;
         const loc = row.block.locator;
+        if(loc.locatorKind!=='markdown'){
+          if(row.doc.sourceType==='markdown'||!this.attachments||range)continue;
+          if(!nativeVerified.has(row.doc.sourceId)){
+            try{await this.attachments.verify(row.doc,bytes,nativeAuthority);}
+            catch{freshness.set(row.doc.sourceId,null);stale++;continue;}
+            if(!nativeCurrent()){freshness.set(row.doc.sourceId,null);stale++;continue;}
+            nativeVerified.add(row.doc.sourceId);
+          }
+          let cards=cardRefs.get(row.doc.sourceId);
+          if(!cards){
+            const selected=filterAttachmentCards(cardIndex.get(row.doc.sourceId)??[],predicates,req.metadata);
+            const refs:AttachmentCardRef[]=[];let omitted=0;
+            for(const candidate of selected){
+              if(refs.length>=MAX_LINKED_CARDS){omitted++;continue;}
+              try{
+                await verifyAttachmentCard(this.provider,candidate.ref,row.doc.sourceId,this.resolveAttachmentLink!,
+                  nativeCurrent,nativeAuthority.allows);
+                refs.push(candidate.ref);
+              }catch{stale++;}
+            }
+            cards={refs,omitted};cardRefs.set(row.doc.sourceId,cards);
+          }
+          if(cardFilter&&!cards.refs.length)continue;
+          hits.push({sourceId:row.doc.sourceId,sourceSha256:row.doc.sha256,originalExcerpt:row.block.originalText,
+            sourceLocators:[structuredClone(loc)],rank:hits.length+1,lexicalRank:hits.length+1,
+            retrievalMode:'lexical',indexGenerationId:gen.generationId,score:row.score,
+            headings:[...row.block.headings],wikiLinks:[],properties:[],
+            attachmentStatus:row.doc.extractionStatus,sourceFormat:row.doc.sourceType,
+            linkedCards:structuredClone(cards.refs),linkedCardsOmitted:cards.omitted});
+          if(hits.length>=req.limit)break;
+          continue;
+        }
         const excerptBytes = bytes.subarray(loc.byteStart, loc.byteEnd);
         const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
         const original = new TextDecoder('utf-8', { fatal: true }).decode(excerptBytes);
@@ -1102,6 +1209,39 @@ export class StandaloneEngine {
         if (!currentPaths.includes(range.sourceId) || stale || this.revision !== rangeRevision || this.generation !== gen)
           throw new StandaloneError('SOURCE_STALE');
       }
+      // Reverify each returned native source after all earlier asynchronous candidates.
+      for(const path of nativeVerified){
+        const doc=gen.documents.find(value=>value.sourceId===path);
+        if(!doc||doc.sourceType==='markdown')continue;
+        try{
+          if(!nativeCurrent())throw new StandaloneError('SOURCE_CHANGED');
+          const bytes=await this.provider.read(path);
+          if(!nativeCurrent()||hash(bytes)!==doc.sha256)throw new StandaloneError('SOURCE_CHANGED');
+          await this.attachments!.verify(doc,bytes,nativeAuthority);
+          if(!nativeCurrent())throw new StandaloneError('SOURCE_CHANGED');
+        }catch{
+          stale++;for(let i=hits.length-1;i>=0;i--)if(hits[i]!.sourceId===path)hits.splice(i,1);
+        }
+      }
+      // A linked-card filter is not authorization. Reauthenticate every
+      // published reference after the native evidence reads, suppress stale
+      // context, and suppress the attachment itself when the filter loses proof.
+      for(const [path,cards] of cardRefs){
+        const verified:AttachmentCardRef[]=[];
+        for(const ref of cards.refs){
+          try{await verifyAttachmentCard(this.provider,ref,path,this.resolveAttachmentLink!,
+            nativeCurrent,nativeAuthority.allows);verified.push(ref);}catch{stale++;}
+        }
+        for(let i=hits.length-1;i>=0;i--){
+          const hit=hits[i]!;if(hit.sourceId!==path)continue;
+          if(cardFilter&&!verified.length)hits.splice(i,1);
+          else hit.linkedCards=structuredClone(verified);
+        }
+      }
+      if(nativeVerified.size&&!nativeCurrent()){
+        for(let i=hits.length-1;i>=0;i--)if(hits[i]!.sourceFormat)hits.splice(i,1);
+      }
+      for(const [i,hit] of hits.entries()){hit.rank=i+1;hit.lexicalRank=i+1;}
       // A missed event never defeats live hash suppression; queue reconciliation for recovery.
       if (stale && !this.stopped && !this.paused && !this.work) this.reconcile();
       const revoked = visibilityFailure();
@@ -1119,14 +1259,60 @@ export class StandaloneEngine {
       return revoked ? denied(revoked) : response('failed', code(error), [], 0);
     }
   }
+  /** Local Basic navigation only. Reauthenticate the pinned extracted block,
+   * original bytes and compatible private cache before the host opens a file. */
+  async verifyAttachmentHit(input:EvidenceHit):Promise<void>{
+    const hit=structuredClone(input),gen=this.generation,revision=this.revision;
+    const current=()=>this.scopeCurrent()&&!this.stopped&&this.generation===gen&&this.revision===revision
+      &&!this.store.isPublicationUncertain();
+    const authority:AttachmentAuthority={current,allows:path=>current()&&(!this.hardSearchScope||this.hardSearchScope.allows(path))};
+    const reject=():never=>{throw new StandaloneError('NAVIGATION_REJECTED');};
+    if(!current()||!gen||!this.attachments||hit.indexGenerationId!==gen.generationId
+      ||hit.sourceLocators.length!==1||!authority.allows(hit.sourceId))return reject();
+    const doc=gen.documents.find(value=>value.sourceId===hit.sourceId);
+    if(!doc||doc.sourceType==='markdown'||doc.sha256!==hit.sourceSha256
+      ||doc.sourceType!==hit.sourceFormat||doc.extractionStatus!==hit.attachmentStatus
+      ||!['ok','partial'].includes(doc.extractionStatus))return reject();
+    const loc=hit.sourceLocators[0]!,block=doc.blocks[loc.blockOrder];
+    if(!block||loc.locatorKind==='markdown'||JSON.stringify(block.locator)!==JSON.stringify(loc)
+      ||block.originalText!==hit.originalExcerpt)return reject();
+    const bytes=await this.provider.read(doc.sourceId);
+    if(!current()||hash(bytes)!==doc.sha256)return reject();
+    await this.attachments.verify(doc,bytes,authority);
+    if(!current()||!authority.allows(doc.sourceId)||!current())return reject();
+  }
+  async verifyRelatedCard(hit:EvidenceHit,ref:AttachmentCardRef):Promise<EvidenceHit>{
+    const gen=this.generation,revision=this.revision;
+    const current=()=>this.scopeCurrent()&&!this.stopped&&this.generation===gen&&this.revision===revision
+      &&!this.store.isPublicationUncertain();
+    const allowed=(path:string)=>current()&&(!this.hardSearchScope||this.hardSearchScope.allows(path));
+    if(!current()||!gen||!this.resolveAttachmentLink
+      ||!hit.linkedCards?.some(card=>JSON.stringify(card)===JSON.stringify(ref)))
+      throw new StandaloneError('NAVIGATION_REJECTED');
+    await this.verifyAttachmentHit(hit);
+    const candidates=collectAttachmentCards(gen.documents,this.resolveAttachmentLink,allowed,null).get(hit.sourceId)??[];
+    if(!current()||!candidates.some(candidate=>JSON.stringify(candidate.ref)===JSON.stringify(ref)))
+      throw new StandaloneError('NAVIGATION_REJECTED');
+    await verifyAttachmentCard(this.provider,ref,hit.sourceId,this.resolveAttachmentLink,current,allowed);
+    if(!current())throw new StandaloneError('NAVIGATION_REJECTED');
+    return {sourceId:ref.sourceId,sourceSha256:ref.sourceSha256,originalExcerpt:ref.originalExcerpt,
+      sourceLocators:[structuredClone(ref.locator)],rank:1,lexicalRank:1,retrievalMode:'lexical',
+      indexGenerationId:gen.generationId,score:0,headings:[],wikiLinks:[],properties:structuredClone(ref.properties)};
+  }
   async close(): Promise<void> {
     this.scopeCurrent();
     this.stopped = true;
+    this.attachmentRun?.abort();
     this.retireGraph();
     this.revision++;
     this.pending.clear(); this.all = false;
     try {
-      await this.parser.close(); // Interrupt CPU-bound parse immediately on unload.
+      if(this.attachments){
+        const results=await Promise.allSettled([this.parser.close(),this.attachments.close()]);
+        if(this.work)await this.work;
+        const failure=results.find(result=>result.status==='rejected');
+        if(failure?.status==='rejected')throw failure.reason;
+      }else await this.parser.close(); // Interrupt CPU-bound parse immediately on unload.
       this.scopeCurrent();
       if (this.work) await this.work;
       this.scopeCurrent();

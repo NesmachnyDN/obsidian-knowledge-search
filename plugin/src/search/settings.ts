@@ -6,6 +6,7 @@ import { validEffectivePolicyConfig, type EffectivePolicyConfig } from '../ai/ef
 import type { ProviderPreferences } from '../ai/contracts';
 import type { ProbeConfig } from '../controller';
 import type { AdvancedConfig } from '../advanced/health';
+import type { ExtractionConfig } from '../advanced/extraction-protocol';
 import { parseGraphPreference, type GraphPreference } from './graph-settings';
 
 export type IngestionConfig = {
@@ -14,7 +15,7 @@ export type IngestionConfig = {
 };
 export type SearchSettings = {
   version: 6; presentationMode: 'basic' | 'expert'; ai: ProviderPreferences; enabled: boolean; paused: boolean; topK: number; propertiesEnabled: boolean;
-  advanced: AdvancedConfig; ingestion: IngestionConfig; probe: ProbeConfig; markingRules?: NewMaterialRuleConfig; effectivePolicy?: EffectivePolicyConfig; graph?: GraphPreference;
+  advanced: AdvancedConfig; ingestion: IngestionConfig; attachments?:ExtractionConfig; probe: ProbeConfig; markingRules?: NewMaterialRuleConfig; effectivePolicy?: EffectivePolicyConfig; graph?: GraphPreference;
 };
 export const defaultSettings = (): SearchSettings => ({
   version: 6, presentationMode: 'basic', ai: defaultProviderPreferences(), enabled: true, paused: false, topK: 10, propertiesEnabled: false,
@@ -57,6 +58,11 @@ function ingestion(v: unknown): v is IngestionConfig {
     return false;
   return true;
 }
+export function validAttachmentSettings(v:unknown):v is ExtractionConfig{
+  return isRecord(v)&&Object.keys(v).length===3&&keys(v,['enabled','interpreter','entry'])
+    &&typeof v.enabled==='boolean'&&pathString(v.interpreter)&&pathString(v.entry)
+    &&(!v.enabled||isAbsolute(v.interpreter)&&isAbsolute(v.entry)&&v.entry.endsWith('/document_extraction.py'));
+}
 /** Safe v1/v2/v3 migration. Historical settings can NEVER implicitly enable ingestion. */
 export function parseSettings(v: unknown): SearchSettings {
   if (v === null || v === undefined) return defaultSettings();
@@ -66,8 +72,9 @@ export function parseSettings(v: unknown): SearchSettings {
     return { ...defaultSettings(), probe: { ...old } };
   }
   if (!isRecord(v) || ![2,3,4,5,6].includes(v.version as number)
-      || !keys(v, ['version','presentationMode','enabled','paused','topK','propertiesEnabled','advanced','ingestion','probe','ai','markingRules','effectivePolicy','graph'])
+      || !keys(v, ['version','presentationMode','enabled','paused','topK','propertiesEnabled','advanced','ingestion','probe','ai','markingRules','effectivePolicy','graph','attachments'])
       || (Object.hasOwn(v,'effectivePolicy') && (v.version!==6 || !validEffectivePolicyConfig(v.effectivePolicy) || Object.hasOwn(v,'markingRules')))
+      || (Object.hasOwn(v,'attachments')&&(v.version!==6||!validAttachmentSettings(v.attachments)))
       || (Object.hasOwn(v,'graph') && v.version!==6)
       || (Object.hasOwn(v,'markingRules') && (v.version!==6 || !validNewMaterialRuleConfig(v.markingRules)))
       || (v.version === 6 && v.presentationMode !== 'basic' && v.presentationMode !== 'expert')
@@ -88,10 +95,12 @@ export function parseSettings(v: unknown): SearchSettings {
   const ingest = (v.version as number) < 4 ? defaultSettings().ingestion : v.ingestion;
   if (!ingestion(ingest) || ((v.version as number) < 4 && v.ingestion !== undefined) || ((v.version as number) < 5 && v.ai !== undefined))
     throw new StandaloneError('SETTINGS_INVALID');
+  if(validAttachmentSettings(v.attachments)&&v.attachments.enabled&&ingest.enabled)throw new StandaloneError('SETTINGS_INVALID');
   return { version:6, presentationMode:v.version === 6 && v.presentationMode === 'expert' ? 'expert' : 'basic',
     ai: (v.version as number) >= 5 ? parseProviderPreferences(v.ai) : defaultProviderPreferences(), enabled:v.enabled, paused:v.paused, topK:v.topK as number,
     propertiesEnabled:v.propertiesEnabled, advanced:active,
     ingestion: { ...ingest }, probe: { ...v.probe },
+    ...(validAttachmentSettings(v.attachments)?{attachments:{...v.attachments}}:{}),
     ...(v.markingRules===undefined?{}:{markingRules:structuredClone(v.markingRules as NewMaterialRuleConfig)}),
     ...(v.effectivePolicy===undefined?{}:{effectivePolicy:structuredClone(v.effectivePolicy as EffectivePolicyConfig)}),
     ...(Object.hasOwn(v,'graph')?{graph:parseGraphPreference(v.graph)}:{}) };

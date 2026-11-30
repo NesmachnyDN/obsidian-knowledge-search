@@ -1,0 +1,314 @@
+{
+  "version": 1,
+  "scope": "P1.1a synthetic frozen document subset; no extractor results",
+  "historicalOracle": "../extraction/expected.json",
+  "historicalManifest": "../extraction/manifest.json",
+  "positive": [
+    {
+      "source": "m11.md",
+      "format": "markdown",
+      "judgments": [
+        {
+          "query": "CIRCUIT-440",
+          "line": 3
+        },
+        {
+          "query": "NOTE-447",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "source": "b11.pdf",
+      "format": "pdf",
+      "judgments": [
+        {
+          "query": "CIRCUIT-440",
+          "page": 1
+        },
+        {
+          "query": "PDF-441",
+          "page": 1
+        },
+        {
+          "query": "АРХИВ-442",
+          "page": 2
+        },
+        {
+          "query": "PDF-443",
+          "page": 2
+        }
+      ],
+      "pageCount": 2,
+      "pageTexts": [
+        [
+          "CIRCUIT-440",
+          "PDF-441: Verified evidence."
+        ],
+        [
+          "АРХИВ-442: Проверка источника.",
+          "PDF-443: Second page."
+        ]
+      ]
+    },
+    {
+      "source": "b12.docx",
+      "format": "docx",
+      "judgments": [
+        {
+          "query": "CIRCUIT-440",
+          "kind": "heading",
+          "bodyOrdinal": 1
+        },
+        {
+          "query": "DOC-444",
+          "kind": "paragraph",
+          "bodyOrdinal": 2
+        },
+        {
+          "query": "АРХИВ-445",
+          "kind": "list",
+          "bodyOrdinal": 3
+        },
+        {
+          "query": "CELL-446",
+          "kind": "table-cell",
+          "bodyOrdinal": 4,
+          "row": 2,
+          "column": 2
+        },
+        {
+          "query": "HEADER-448",
+          "kind": "header"
+        },
+        {
+          "query": "FOOTER-449",
+          "kind": "footer"
+        }
+      ]
+    },
+    {
+      "source": "b13.pdf",
+      "format": "pdf-scan",
+      "judgments": [
+        {
+          "query": "SCAN-451",
+          "page": 1,
+          "representation": "ocr"
+        },
+        {
+          "query": "СКАН-452",
+          "page": 1,
+          "representation": "ocr"
+        }
+      ],
+      "pageCount": 1,
+      "scan": {
+        "size": [
+          1400,
+          350
+        ],
+        "fontSize": 58,
+        "jpegQuality": 65,
+        "lines": [
+          {
+            "position": [
+              40,
+              40
+            ],
+            "text": "SCAN-451: Source verification"
+          },
+          {
+            "position": [
+              40,
+              170
+            ],
+            "text": "СКАН-452: Проверка архива"
+          }
+        ]
+      }
+    },
+    {
+      "source": "m12.md",
+      "format": "markdown",
+      "judgments": [
+        {
+          "query": "NOTE-461",
+          "line": 3
+        },
+        {
+          "query": "СВЯЗЬ-462",
+          "line": 5
+        }
+      ]
+    },
+    {
+      "source": "b14.pdf",
+      "format": "pdf",
+      "pageCount": 2,
+      "pageTexts": [
+        [
+          "GATE-463: Release controls.",
+          "CACHE-464: Local evidence."
+        ],
+        [
+          "СЛОЙ-465: Версии документов.",
+          "SCOPE-466: Authorized material."
+        ]
+      ],
+      "judgments": [
+        {
+          "query": "GATE-463",
+          "page": 1
+        },
+        {
+          "query": "CACHE-464",
+          "page": 1
+        },
+        {
+          "query": "СЛОЙ-465",
+          "page": 2
+        },
+        {
+          "query": "SCOPE-466",
+          "page": 2
+        }
+      ]
+    },
+    {
+      "source": "b15.docx",
+      "format": "docx",
+      "judgments": [
+        {
+          "query": "POLICY-467",
+          "kind": "heading",
+          "bodyOrdinal": 1
+        },
+        {
+          "query": "МОДУЛЬ-468",
+          "kind": "paragraph",
+          "bodyOrdinal": 2
+        },
+        {
+          "query": "ROW-469",
+          "kind": "table-cell",
+          "bodyOrdinal": 3,
+          "row": 3,
+          "column": 1
+        },
+        {
+          "query": "LIST-470",
+          "kind": "list",
+          "bodyOrdinal": 4
+        },
+        {
+          "query": "HDR-471",
+          "kind": "header"
+        },
+        {
+          "query": "FTR-472",
+          "kind": "footer"
+        }
+      ]
+    },
+    {
+      "source": "b16.pdf",
+      "format": "pdf-scan",
+      "pageCount": 1,
+      "scan": {
+        "size": [
+          1400,
+          450
+        ],
+        "fontSize": 50,
+        "jpegQuality": 65,
+        "lines": [
+          {
+            "position": [
+              35,
+              35
+            ],
+            "text": "INDEX-473: Local retrieval"
+          },
+          {
+            "position": [
+              35,
+              165
+            ],
+            "text": "КОНТУР-474: Поиск текста"
+          },
+          {
+            "position": [
+              35,
+              295
+            ],
+            "text": "SEAL-475: Current version"
+          }
+        ]
+      },
+      "judgments": [
+        {
+          "query": "INDEX-473",
+          "page": 1,
+          "representation": "ocr"
+        },
+        {
+          "query": "КОНТУР-474",
+          "page": 1,
+          "representation": "ocr"
+        },
+        {
+          "query": "SEAL-475",
+          "page": 1,
+          "representation": "ocr"
+        }
+      ]
+    }
+  ],
+  "negative": [
+    {
+      "source": "n11.pdf",
+      "expected": "failed-or-unavailable",
+      "reason": "encrypted"
+    },
+    {
+      "source": "n12.pdf",
+      "expected": "failed-or-unsupported",
+      "reason": "extension-mismatch"
+    },
+    {
+      "source": "n13.docx",
+      "expected": "failed-or-unsupported",
+      "reason": "truncated-container"
+    },
+    {
+      "source": "n14.docx",
+      "expected": "failed-or-unavailable",
+      "reason": "external-relationship"
+    },
+    {
+      "source": "n15.pdf",
+      "expected": "empty-or-partial",
+      "reason": "blank-page"
+    }
+  ],
+  "mixedQueries": [
+    {
+      "query": "CIRCUIT-440",
+      "sources": [
+        "m11.md",
+        "b11.pdf",
+        "b12.docx"
+      ]
+    },
+    {
+      "query": "ABSENT-999",
+      "sources": []
+    }
+  ],
+  "notes": [
+    "One-based PDF pages, DOCX body child ordinal and table coordinates; these are authored structural judgments, not extractor item IDs.",
+    "Historical 02B corpus stays byte-identical and is used only as unchanged regression evidence; each new format has two independently authored positive cases.",
+    "OCR evidence is derived. Native page or item provenance must not be interpreted as byte offsets."
+  ]
+}

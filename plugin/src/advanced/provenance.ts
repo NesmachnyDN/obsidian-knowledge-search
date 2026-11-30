@@ -3,7 +3,7 @@ import { canonical, IngestError, sha, type IngestLocator, type IngestResponse } 
 
 function invalid():never { throw new IngestError('ADVANCED_PROTOCOL_INVALID'); }
 type Boundary={char:number;line:number};
-export function verifyProvenance(reply: IngestResponse,raw:Uint8Array):void {
+export function verifyProvenance(reply: Pick<IngestResponse,'source'|'status'|'chunks'>,raw:Uint8Array):void {
   const source=reply.source;
   if (source===null) {
     if (reply.chunks.length) invalid();

@@ -2,7 +2,7 @@ import { constants, type BigIntStats } from 'node:fs';
 import { homedir } from 'node:os';
 import { lstat, open, opendir, readlink, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
-import { BOUNDS, StandaloneError, hash, isDigest, validPath } from './contracts';
+import { BOUNDS, StandaloneError, hash, isDigest, validPath, validDocumentPath } from './contracts';
 import {captureHardSearchScope,liveRevocationSignal,validHardScopePath,type HardSearchScope,type RevocableHardSearchScope} from './hard-search-scope';
 
 export interface SourceProvider {
@@ -81,7 +81,7 @@ export class BoundedVaultReader implements SourceProvider {
   private constructor(private readonly root: string, private readonly device: number,
     private readonly inode: number, private readonly enumeration: () => string[],
     private readonly searchScope?: HardSearchScope,
-    private readonly liveScope?: RevocableHardSearchScope) {
+    private readonly liveScope?: RevocableHardSearchScope, private readonly attachments=false) {
     this.rootId = hash(JSON.stringify([this.root, device, inode]));
   }
   static async open(root: string, enumerate: () => string[], scopeConfig?:unknown): Promise<BoundedVaultReader> {
@@ -89,15 +89,15 @@ export class BoundedVaultReader implements SourceProvider {
     return this.openScoped(root,enumerate,scope);
   }
   /** Host-only factory: the caller retains ownership of the captured lease. */
-  static async openWithScope(root:string,enumerate:()=>string[],scope:RevocableHardSearchScope):Promise<BoundedVaultReader>{
+  static async openWithScope(root:string,enumerate:()=>string[],scope:RevocableHardSearchScope,attachments=false):Promise<BoundedVaultReader>{
     if(!scope.current())throw new StandaloneError('SEARCH_SCOPE_INVALID');
     try{
-      return await this.openScoped(root,enumerate,scope,scope);
+      return await this.openScoped(root,enumerate,scope,scope,attachments);
     }finally{
       if(!scope.current())throw new StandaloneError('SEARCH_SCOPE_INVALID');
     }
   }
-  private static async openScoped(root:string,enumerate:()=>string[],scope?:HardSearchScope,liveScope?:RevocableHardSearchScope):Promise<BoundedVaultReader>{
+  private static async openScoped(root:string,enumerate:()=>string[],scope?:HardSearchScope,liveScope?:RevocableHardSearchScope,attachments=false):Promise<BoundedVaultReader>{
     if (!isAbsolute(root)) throw new StandaloneError('UNSUPPORTED_FILESYSTEM');
     const absolute = resolve(root);
     try {
@@ -105,7 +105,7 @@ export class BoundedVaultReader implements SourceProvider {
       if (!info.isDirectory() || info.isSymbolicLink()) throw new StandaloneError('UNSUPPORTED_FILESYSTEM');
       const canonical = await realpath(absolute);
       if (canonical !== absolute) throw new StandaloneError('UNSUPPORTED_FILESYSTEM');
-      return new BoundedVaultReader(absolute, info.dev, info.ino, enumerate, scope, liveScope);
+      return new BoundedVaultReader(absolute, info.dev, info.ino, enumerate, scope, liveScope,attachments);
     } catch { throw new StandaloneError('UNSUPPORTED_FILESYSTEM'); }
   }
   get hardSearchScope(): HardSearchScope|undefined { return this.searchScope; }
@@ -167,7 +167,7 @@ export class BoundedVaultReader implements SourceProvider {
       const files = this.enumeration();
       this.checkScope();
       if (!Array.isArray(files) || files.length > BOUNDS.sources) throw new StandaloneError('SOURCE_LIMIT');
-      if (!files.every(validPath) || new Set(files).size !== files.length)
+      if (!files.every(this.attachments?validDocumentPath:validPath) || new Set(files).size !== files.length)
         throw new StandaloneError('SOURCE_REJECTED');
       if((this.liveScope||this.searchScope?.hasExclusions)&&![...files].every(validHardScopePath))throw new StandaloneError('SOURCE_REJECTED');
       const allowed=files.filter(path=>this.allowsScope(path)).sort();
@@ -183,7 +183,7 @@ export class BoundedVaultReader implements SourceProvider {
   async completeMarkdownInventory(signal?: AbortSignal): Promise<CompleteMarkdownInventory> {
     // Never reinterpret a restricted search domain as the historical full-vault lifecycle proof.
     this.checkScope();
-    if(this.liveScope||this.searchScope?.hasExclusions)throw new StandaloneError('SEARCH_SCOPE_RESTRICTED');
+    if(this.attachments||this.liveScope||this.searchScope?.hasExclusions)throw new StandaloneError('SEARCH_SCOPE_RESTRICTED');
     const check = (): void => {
       if (signal?.aborted) throw new StandaloneError('INVENTORY_CANCELLED');
     };
@@ -319,7 +319,7 @@ export class BoundedVaultReader implements SourceProvider {
   private async hintsScoped(paths: readonly string[]): Promise<string[]> {
     try{
       this.checkScope();
-      if (paths.length > BOUNDS.sources || !paths.every(validPath))
+      if (paths.length > BOUNDS.sources || !paths.every(this.attachments?validDocumentPath:validPath))
         throw new StandaloneError('SOURCE_REJECTED');
       for(const path of paths)this.requireScope(path);
       await this.rootCheck();
@@ -347,9 +347,14 @@ export class BoundedVaultReader implements SourceProvider {
           return JSON.stringify([relative, info.dev.toString(), info.ino.toString(),
             info.size.toString(), info.mtimeNs.toString(), info.ctimeNs.toString()]);
         }));
-        for(const value of values){
-          if(value.status==='rejected')throw value.reason;
-          hints.push(value.value);
+        for(const [index,value] of values.entries()){
+          if(value.status==='rejected'){
+            this.checkScope();
+            const relative=batch[index]!;
+            if(!this.attachments||validPath(relative))throw value.reason;
+            this.requireScope(relative);
+            hints.push(JSON.stringify([relative,'attachment-unavailable']));
+          }else hints.push(value.value);
         }
       }
       this.checkScope();
@@ -408,7 +413,7 @@ export class BoundedVaultReader implements SourceProvider {
   private async readScopedOriginal(relative: string): Promise<{bytes: Uint8Array; version: string[]; info: BigIntStats}> {
     try{
       this.checkScope();
-      if (!validPath(relative)) throw new StandaloneError('SOURCE_REJECTED');
+      if (!(this.attachments?validDocumentPath(relative):validPath(relative))) throw new StandaloneError('SOURCE_REJECTED');
       this.requireScope(relative);
       const observed=await this.readDescriptor(relative);
       this.requireScope(relative);

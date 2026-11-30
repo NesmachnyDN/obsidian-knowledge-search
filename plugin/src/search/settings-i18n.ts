@@ -21,6 +21,15 @@ export function settingsLocale(language: string): SettingsLocale {
 }
 
 const russian: Readonly<Record<string, string>> = {
+  'Native document text search':'Полнотекстовый поиск по документам',
+  'Optional local PDF/DOCX text in the same lexical search. Scan OCR unavailable; AI and legacy ingestion are not admitted together with this mode.':'Локальный поиск по тексту PDF/DOCX в общем индексе. OCR сканов недоступен; режим несовместим с ИИ и прежней обработкой документов.',
+  'Native document runtime':'Локальная среда обработки документов',
+  'Configure native document search':'Настроить поиск по документам',
+  'Enable native document search after Save':'Включить поиск по документам после сохранения',
+  'Extraction script (document_extraction.py)':'Скрипт извлечения (document_extraction.py)',
+  'Native document setup draft':'Настройки поиска по документам',
+  'Use an existing trusted local runtime and disable legacy ingestion first.':'Укажите существующую доверенную локальную среду и отключите прежнюю обработку документов.',
+
   'Read-only processing policy': 'Политика обработки без изменения заметок',
   'Read-only policy configured. Provider authorization is separate.': 'Политика настроена. Допуск провайдера проверяется отдельно.',
   'Read-only policy not configured.': 'Политика обработки без изменения заметок не настроена.',
