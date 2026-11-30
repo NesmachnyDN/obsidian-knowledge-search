@@ -1,5 +1,5 @@
 import { BOUNDS, SCHEMA, StandaloneError, type PolicyMetadataProof } from './shared';
-import type { ParsedBlock, Scalar, SourceVersion, TypedProperty } from './contracts';
+import type { ParsedBlock, Scalar, MarkdownSourceVersion as SourceVersion, TypedProperty } from './contracts';
 
 // Preserve technical identifiers as a whole and also their useful components.
 // No stemming, generated context, model vectors or query-language evaluation.

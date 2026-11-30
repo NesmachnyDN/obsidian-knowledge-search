@@ -1,6 +1,6 @@
 /** Internal local-only result. This is deliberately not an AI EvidenceHit
  * envelope. Paths describe authored claims, never confirmed semantic facts. */
-import { StandaloneError, hash, type EvidenceHit, type IndexGeneration, type ParsedBlock, type SourceLocator } from './contracts';
+import { StandaloneError, hash, type EvidenceHit, type IndexGeneration, type LexicalBlock, type SourceLocator } from './contracts';
 import { freezeScope, type ScopeSnapshot } from './chat-scope';
 import { planGraphExpansion, type GraphQuery, type GraphPathStep } from './graph-expansion';
 import type { GraphMapping } from './graph-mapping';
@@ -101,9 +101,9 @@ export async function materializeGraph(gen:IndexGeneration, graph:ScopedGraphSna
   const allowed=new Map(graph.scope.sources.map(s=>[s.sourceId,s.sourceSha256]));
   const bytesBySource=new Map<string,Uint8Array>();
   let contextBytes=0;
-  const evidence=async(sourceId:string,sourceSha256:string,block:ParsedBlock|undefined):Promise<GraphExcerpt>=>{
+  const evidence=async(sourceId:string,sourceSha256:string,block:LexicalBlock|undefined):Promise<GraphExcerpt>=>{
     check();
-    if(!block)throw new StandaloneError('GRAPH_EVIDENCE_MISSING');
+    if(!block||block.locator.locatorKind!=='markdown')throw new StandaloneError('GRAPH_EVIDENCE_MISSING');
     const loc=block.locator;
     if(allowed.get(sourceId)!==sourceSha256||block.sourceId!==sourceId||block.sourceSha256!==sourceSha256
       ||block.blockId!==hash(JSON.stringify([sourceId,sourceSha256,block.order,loc.byteStart,loc.byteEnd])))

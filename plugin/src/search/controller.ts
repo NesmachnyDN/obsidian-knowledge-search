@@ -2007,6 +2007,7 @@ export class SearchController {
       if (this.disposed || !this.enabled || this.paused || this.activeEvidence[role] || !isDigest(scopeId)
         || !this.lastQuery.trim() || !response || response.status !== 'ok'
         || response.executedMode !== 'lexical' || !response.hits.length
+        || response.hits.some(hit=>hit.sourceLocators.some(loc=>loc.locatorKind!=='markdown'))
         || this.engine?.status().generationId !== response.indexGenerationId)
         throw new ProviderFailure('NOT_READY');
       if (response.hits.length > config.limits.maxCandidates

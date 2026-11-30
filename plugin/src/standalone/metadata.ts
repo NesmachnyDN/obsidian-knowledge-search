@@ -1,7 +1,7 @@
 /** Bounded, local, source-authored tag and wiki-link metadata predicates.
  * No Obsidian link graph inference, network requests or derived text in evidence.
  */
-import type { ParsedBlock, Predicate, SourceVersion, SearchMetadata } from './contracts';
+import type { ParsedBlock, Predicate, MarkdownSourceVersion, SourceVersion, SearchMetadata } from './contracts';
 
 const norm = (value: string): string => value.toLowerCase();
 const tagValue = (value: string): string => norm(value.replace(/^#/, ''));
@@ -9,7 +9,7 @@ const TAG = /(?:^|\s)#([\p{L}\p{N}_/-]+)/gu;
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 
 /** Only inspect Markdown lines outside fenced code and parsed frontmatter. */
-function bodyBlocks(doc: SourceVersion): ParsedBlock[] {
+function bodyBlocks(doc: MarkdownSourceVersion): ParsedBlock[] {
   const result: ParsedBlock[] = [];
   let fence: string | null = null;
   for (const block of doc.blocks) {
@@ -24,11 +24,11 @@ function bodyBlocks(doc: SourceVersion): ParsedBlock[] {
   }
   return result;
 }
-function propertyAnchor(doc: SourceVersion, key: string): ParsedBlock | null {
+function propertyAnchor(doc: MarkdownSourceVersion, key: string): ParsedBlock | null {
   return doc.blocks.find(block => block.kind === 'property'
     && block.originalText.startsWith(key + ':')) ?? null;
 }
-function frontmatterTag(doc: SourceVersion, wanted: string): ParsedBlock | null {
+function frontmatterTag(doc: MarkdownSourceVersion, wanted: string): ParsedBlock | null {
   const field = doc.properties.find(p => p.key === 'tags');
   if (!field) return null;
   const values = field.valueType === 'list' && Array.isArray(field.value)
@@ -50,6 +50,7 @@ function linkTarget(block: ParsedBlock, wanted: string): boolean {
  */
 export function metadataAnchor(doc: SourceVersion,
   metadata: SearchMetadata | undefined, predicates: readonly Predicate[]): ParsedBlock | null {
+  if(doc.sourceType!=='markdown')return null;
   const blocks = bodyBlocks(doc);
   let tag: ParsedBlock | null = null;
   let link: ParsedBlock | null = null;

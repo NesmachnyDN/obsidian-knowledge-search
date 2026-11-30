@@ -15,7 +15,7 @@ import type { Candidate, Captured, CorpusSource, QueryInput } from './types';
 
 export function candidate(hit: EvidenceHit): Candidate {
   const locator = hit.sourceLocators[0];
-  if (!locator || hit.sourceLocators.length !== 1) throw Error('CANDIDATE_LOCATOR_INVALID');
+  if (!locator || locator.locatorKind!=='markdown' || hit.sourceLocators.length !== 1) throw Error('CANDIDATE_LOCATOR_INVALID');
   const id = hash(JSON.stringify([hit.sourceId, hit.sourceSha256, locator]));
   return { id, path: hit.sourceId, sourceSha256: hit.sourceSha256,
     excerptSha256: hash(hit.originalExcerpt), locator, originalRank: hit.rank };

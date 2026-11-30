@@ -1,4 +1,4 @@
-import { hash, type SourceVersion } from './contracts';
+import { hash, type MarkdownSourceVersion as SourceVersion } from './contracts';
 import { parseWithDigest } from './markdown-parse';
 export { terms } from './markdown-parse';
 

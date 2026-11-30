@@ -1,4 +1,4 @@
-import { StandaloneError, hash, BOUNDS, type IndexGeneration } from './contracts';
+import { StandaloneError, hash, BOUNDS, markdownGeneration, type IndexGeneration } from './contracts';
 import { freezeScope, resolveScope, type ScopeSelector, type ScopeSnapshot } from './chat-scope';
 import { graphMappingId, type GraphMapping } from './graph-mapping';
 import { deriveGraphProjection, type GraphProjection } from './graph-projection';
@@ -25,6 +25,7 @@ export type GraphScopeLease = Readonly<{
  * The existing source provider enforces the vault boundary and byte cap. */
 export async function authenticateGraphCatalog(gen: IndexGeneration, provider: SourceProvider,
   parser: MarkdownParser, reparse: boolean, check: () => void, yieldJob: () => Promise<void>): Promise<string[]> {
+  if(!markdownGeneration(gen))throw new StandaloneError('GRAPH_UNAVAILABLE');
   const membership = async () => {
     check();
     const paths = await provider.list(); check();

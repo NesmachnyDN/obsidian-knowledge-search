@@ -113,6 +113,8 @@ test('06B.3a graph plan rejects foreign scopes, seeds, versions and author ancho
 test('06B.3a rejects malformed locator shapes, offsets, source/block lineage and missing status as typed errors',async()=>{
   const q=request(),{graph,seed}=await fixture(base,q);
   const edge=graph.edges[0]!,anchor=edge.anchors[0]!,hit=seed('a.md'),loc=hit.sourceLocators[0]!;
+  assert.equal(loc.locatorKind,'markdown');
+  if(loc.locatorKind!=='markdown')throw Error('fixture locator');
   for(const bad of [null,undefined,{}, {...loc,byteStart:-1},{...loc,byteEnd:loc.byteStart},
     {...loc,lineStart:0},{...loc,lineEnd:loc.lineStart+1},{...loc,blockOrder:999999},{...loc,charEnd:65537},{...loc,extra:true}]){
     assert.throws(()=>planGraphExpansion(graph,[{...hit,sourceLocators:[bad]} as unknown as EvidenceHit],q,mapping),/GRAPH_EVIDENCE_INVALID/);

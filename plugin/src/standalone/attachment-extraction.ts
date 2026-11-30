@@ -107,7 +107,7 @@ export class AttachmentExtractionCache{
     return {key,body};
   }
   async resolveCurrent(path:string,identity:AttachmentIdentity,authority:AttachmentAuthority,
-    extractor:AttachmentExtractor):Promise<Readonly<{route:'cache'|'extract';value:CachedExtraction}>>{
+    extractor:AttachmentExtractor,cacheOnly=false):Promise<Readonly<{route:'cache'|'extract';value:CachedExtraction}>>{
     if(!validIdentity(identity)||attachmentRoute(path)?.profileId!==identity.profileId)
       throw new StandaloneError('INVALID_REQUEST');
     const exact=Object.freeze({...identity});
@@ -128,6 +128,7 @@ export class AttachmentExtractionCache{
             current(authority,path);if(actual.sha256!==original.sha256)throw new StandaloneError('SOURCE_CHANGED');};
           if(hit){const reply=strictReply(this.root,hit,original.bytes);await fresh();
             return {route:'cache' as const,value:{...hit,reply}};}
+          if(cacheOnly)throw new StandaloneError('INDEX_UNAVAILABLE');
           await fresh();
           const reply=await extractor.extract({sourceId:path,sha256:original.sha256,profileId:exact.profileId});
           current(authority,path);

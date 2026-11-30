@@ -3,11 +3,11 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import { basename, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import {
-  BOUNDS, SCHEMA, StandaloneError, hash, isDigest, isRecord,
-  validateGeneration, type IndexGeneration,
+  BOUNDS, SCHEMA, MIXED_SCHEMA, StandaloneError, hash, isDigest, isRecord,
+  validateGeneration, type IndexGeneration, type GenerationSchema,
 } from './contracts';
 
-type Pointer = { schemaVersion: typeof SCHEMA; rootId: string; generationId: string; contentSha256: string };
+type Pointer = { schemaVersion: GenerationSchema; rootId: string; generationId: string; contentSha256: string };
 export type LoadResult = { generation: IndexGeneration | null; recovered: boolean; error: string | null };
 export type CommitOutcome = {
   generation: IndexGeneration;
@@ -125,7 +125,7 @@ export class GenerationStore {
     catch { throw new StandaloneError('INDEX_CORRUPT'); }
     if (isRecord(value) && value.rootId !== this.rootId)
       throw new StandaloneError('VAULT_IDENTITY_CHANGED');
-    if (!isRecord(value) || value.schemaVersion !== SCHEMA
+    if (!isRecord(value) || value.schemaVersion !== SCHEMA && value.schemaVersion !== MIXED_SCHEMA
       || !isDigest(value.generationId) || !isDigest(value.contentSha256)
       || Object.keys(value).length !== 4) throw new StandaloneError('INDEX_INCOMPATIBLE');
     return value as Pointer;
@@ -138,7 +138,7 @@ export class GenerationStore {
     try { parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(contents)); }
     catch { throw new StandaloneError('INDEX_CORRUPT'); }
     validateGeneration(parsed, this.rootId);
-    if (parsed.generationId !== pointer.generationId) throw new StandaloneError('INDEX_INCOMPATIBLE');
+    if (parsed.generationId !== pointer.generationId || parsed.schemaVersion !== pointer.schemaVersion) throw new StandaloneError('INDEX_INCOMPATIBLE');
     return parsed;
   }
   private async validFallback(current: Pointer): Promise<Pointer | null> {
@@ -212,7 +212,7 @@ export class GenerationStore {
       actual = parsed;
     } else await atomicFile(this.dir, basename(target), serialized);
     const pointer: Pointer = {
-      schemaVersion: SCHEMA, rootId: this.rootId, generationId: generation.generationId,
+      schemaVersion: generation.schemaVersion, rootId: this.rootId, generationId: generation.generationId,
       contentSha256: hash(serialized),
     };
     // PREVIOUS is the *last completed* publication's rollback, and must NOT

@@ -23,6 +23,7 @@ function anchor(doc: SourceVersion, block: ParsedBlock): GraphAnchor | null {
 /** Canonical typed Properties are authoritative only within the parser's
  * supported original grammar. A malformed catalog is not a unique-ID proof. */
 export function completeMetadata(doc: SourceVersion): boolean {
+  if(doc.sourceType!=='markdown')return false;
   if (doc.extractionStatus !== 'ok' && doc.extractionStatus !== 'partial' && doc.extractionStatus !== 'empty') return false;
   if (doc.diagnostics.some(x => x === 'invalid-front-matter' || x === 'unterminated-front-matter')) return false;
   const first = doc.blocks[0]?.originalText ?? '';
@@ -37,6 +38,7 @@ export function completeMetadata(doc: SourceVersion): boolean {
 }
 
 export function readProperty(doc: SourceVersion, key: string | undefined, scalarOnly = false): PropertyRead {
+  if(doc.sourceType!=='markdown')return {state:'unsupported'};
   if (key === undefined) return { state: 'missing' };
   const p = doc.properties.find(x => x.key === key);
   if (!p) return { state: 'missing' };
@@ -87,6 +89,7 @@ const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 export async function navigationValues(doc: SourceVersion, coverage: Coverage, checkpoint: () => Promise<void>,
   check: () => void): Promise<AuthoredValue[]> {
   check();
+  if(doc.sourceType!=='markdown'){bump(coverage,'unsupported-navigation-document');return [];}
   if (doc.diagnostics.includes('unterminated-front-matter')) { bump(coverage,'unsupported-navigation-document'); return []; }
   const result: AuthoredValue[] = [];
   let fence: string | null = null, uncertain = false;
