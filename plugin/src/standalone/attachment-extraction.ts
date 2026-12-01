@@ -1,5 +1,5 @@
 /** Host-private source-only cache. No second index or implicit route admission. */
-import { unlink } from 'node:fs/promises';
+import { lstat, readFile, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { canonical, canonicalFrame } from '../advanced/protocol';
 import { parseExtractionFrame, EXTRACTION_MAX_RESPONSE, type ExtractionConfig, type ExtractionProfile,
@@ -8,7 +8,7 @@ import { verifyProvenance } from '../advanced/provenance';
 import { readAttachmentSource, type TrustedVaultRoot } from '../advanced/source';
 import { AdvancedIngestRunner } from '../advanced/runner';
 import { withPrivateDerivedDirectory } from '../advanced/private-directory';
-import { persist, syncDirectory } from '../advanced/storage';
+import { parseCanonical, persist, strictFile, syncDirectory } from '../advanced/storage';
 import { privateIndexPath } from './source';
 import { sourceOnlyRoute, isExtractionProfile, type AttachmentRoute } from './document-formats';
 import { hash, isDigest, isRecord, StandaloneError, validVaultRelativePath } from './contracts';
@@ -24,6 +24,52 @@ export type CachedExtraction=Readonly<{sourceId:string;sha256:string;identity:At
 export type AttachmentExtractor=Readonly<{extract(input:Readonly<{sourceId:string;sha256:string;profileId:ExtractionProfile}>):Promise<ExtractionReply>}>;
 const absent=(e:unknown)=>((e as NodeJS.ErrnoException)?.code==='ENOENT');
 const corrupt=():never=>{throw new StandaloneError('INDEX_CORRUPT');};
+const LOCK_SCHEMA='oks-p1-attachment-cache-lock-v1' as const;
+type CacheWriterLock=Readonly<{schema:typeof LOCK_SCHEMA;pid:number;startTicks:string}>;
+const lockRecord=(value:unknown):value is CacheWriterLock=>
+  isRecord(value)&&Object.keys(value).length===3&&value.schema===LOCK_SCHEMA
+    &&Number.isSafeInteger(value.pid)&&Number(value.pid)>0
+    &&typeof value.startTicks==='string'&&/^[0-9]+$/u.test(value.startTicks);
+async function processStartTicks(pid:number):Promise<string|null>{
+  try{
+    const raw=await readFile('/proc/'+pid+'/stat','utf8'),end=raw.lastIndexOf(')');
+    if(end<0)return null;
+    const value=raw.slice(end+2).trim().split(/\s+/u)[19];
+    return typeof value==='string'&&/^[0-9]+$/u.test(value)?value:null;
+  }catch(error){if((error as NodeJS.ErrnoException)?.code==='ENOENT')return null;throw error;}
+}
+const sameFile=(a:Awaited<ReturnType<typeof lstat>>,b:Awaited<ReturnType<typeof lstat>>):boolean=>
+  a.dev===b.dev&&a.ino===b.ino&&a.size===b.size&&a.mtimeMs===b.mtimeMs&&a.ctimeMs===b.ctimeMs;
+async function acquireCacheLock(dir:string):Promise<string>{
+  const lock=join(dir,'write-lock'),startTicks=await processStartTicks(process.pid);
+  if(startTicks===null)throw new StandaloneError('INDEX_UNAVAILABLE');
+  const payload=Buffer.from(canonical({pid:process.pid,schema:LOCK_SCHEMA,startTicks}),'utf8');
+  try{await persist(lock,payload);}
+  catch(error){
+    if((error as NodeJS.ErrnoException)?.code!=='EEXIST')throw error;
+    const uid=process.getuid?.();if(uid===undefined)return corrupt();
+    let before:Awaited<ReturnType<typeof lstat>>,observed:Buffer;
+    try{before=await lstat(lock);observed=await strictFile(lock,1024,uid);}
+    catch{return corrupt();}
+    let owner:unknown;try{owner=parseCanonical(observed);}catch{return corrupt();}
+    if(!lockRecord(owner))return corrupt();
+    let live:string|null;
+    try{live=await processStartTicks(owner.pid);}
+    catch{throw new StandaloneError('INDEX_UNAVAILABLE');}
+    if(live===owner.startTicks)throw new StandaloneError('INDEX_UNAVAILABLE');
+    let after:Awaited<ReturnType<typeof lstat>>,currentBytes:Buffer;
+    try{after=await lstat(lock);currentBytes=await strictFile(lock,1024,uid);}
+    catch{throw new StandaloneError('INDEX_UNAVAILABLE');}
+    if(!sameFile(before,after)||Buffer.compare(observed,currentBytes)!==0)
+      throw new StandaloneError('INDEX_UNAVAILABLE');
+    try{await unlink(lock);await syncDirectory(dir);await persist(lock,payload);}
+    catch(retry){
+      if((retry as NodeJS.ErrnoException)?.code==='EEXIST')throw new StandaloneError('INDEX_UNAVAILABLE');
+      throw retry;
+    }
+  }
+  await syncDirectory(dir);return lock;
+}
 
 export function attachmentRoute(path:string):AttachmentRoute|null{
   return validVaultRelativePath(path) ? sourceOnlyRoute(path) : null;
@@ -85,7 +131,7 @@ export class AttachmentExtractionCache{
       const original=await readAttachmentSource(this.root,path);current(authority,path);
       const result=await withPrivateDerivedDirectory(this.dir,this.root.path,async dir=>{
         current(authority,path);
-        const lock=join(dir,'write-lock');await persist(lock,Buffer.from('owned'));await syncDirectory(dir);
+        const lock=await acquireCacheLock(dir);
         try{
           await this.storage.initialize(dir);current(authority,path);
           const raw=await this.storage.load(dir,path);current(authority,path);
