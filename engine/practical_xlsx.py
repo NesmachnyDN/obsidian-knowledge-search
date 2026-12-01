@@ -9,7 +9,7 @@ SHEET_NS = ('http://schemas.openxmlformats.org/spreadsheetml/2006/main',
             'http://purl.oclc.org/ooxml/spreadsheetml/main')
 MAIN_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'
 MAX_SHEETS = 128
-MAX_CELLS = 32768
+MAX_CELLS = 131072
 CELL = re.compile(r'([A-Z]{1,3})([1-9][0-9]{0,6})')
 NUMBER = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?')
 
@@ -51,7 +51,8 @@ def _value(cell: ET.Element, ns: str, shared: list[str], evidence: Evidence) -> 
     if kind == 'inlineStr':
         node = cell.find(tag(ns, 'is'))
         if node is None:
-            raise FormatError('missing inline string')
+            evidence.partial('inline-string-container-missing')
+            return '', 'cell-text'
         return _rich_text(node, ns, evidence), 'cell-text'
     if kind == 'b':
         if raw not in ('0', '1'):
@@ -116,6 +117,8 @@ def _worksheet(package: Package, part: str, sheet_ref: str, name: str,
 
 def xlsx(data: bytes, evidence: Evidence) -> None:
     package = Package(data)
+    if package.external_content:
+        evidence.partial('external-package-content-unrepresented')
     workbook = package.main(MAIN_TYPE)
     root = package.root(workbook, SHEET_NS, 'workbook')
     ns = namespace(root.tag)
@@ -162,5 +165,6 @@ def xlsx(data: bytes, evidence: Evidence) -> None:
         else:
             raise FormatError('unsupported worksheet relationship')
     if package.has_unrepresented_parts(('xl/media/', 'xl/charts/', 'xl/embeddings/', 'xl/comments',
-                                        'xl/drawings/', 'xl/threadedcomments/', 'xl/pivottables/')):
+                                        'xl/drawings/', 'xl/threadedcomments/', 'xl/pivottables/',
+                                        'xl/externallinks/')):
         evidence.partial('unsupported-embedded-content')

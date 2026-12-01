@@ -85,6 +85,8 @@ def _shape_tree(root: ET.Element, ref: str, evidence: Evidence, heading: str, la
 
 def pptx(data: bytes, evidence: Evidence) -> None:
     package = Package(data)
+    if package.external_content:
+        evidence.partial('external-package-content-unrepresented')
     presentation = package.main(MAIN_TYPE)
     root = package.root(presentation, PRESENTATION_NS, 'presentation')
     ns = namespace(root.tag)

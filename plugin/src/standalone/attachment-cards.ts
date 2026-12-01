@@ -44,7 +44,7 @@ export function collectAttachmentCards(docs:readonly SourceVersion[],resolve:Att
       const target=linkTarget(block.originalText);if(!target)continue;
       const path=resolve(card.sourceId,target,block.locator.lineStart,block.originalText);
       if(!path||!attachments.has(path)||seen.has(path)||!allowed(path)||(scope&&!scope.has(path)))continue;
-      if(++total>BOUNDS.blocks)throw Error('attachment card limit');
+      if(++total>BOUNDS.practicalBlocks)throw Error('attachment card limit');
       seen.add(path);
       const ref:AttachmentCardRef={sourceId:card.sourceId,sourceSha256:card.sha256,
         originalExcerpt:block.originalText,locator:{...block.locator},properties:structuredClone(card.properties)};

@@ -8,8 +8,8 @@ from zipfile import ZipFile
 
 from engine.practical_common import FormatError, xml
 
-MAX_ENTRIES = 512
-MAX_EXPANDED = 8 * 1024 * 1024
+MAX_ENTRIES = 1024
+MAX_EXPANDED = 128 * 1024 * 1024
 MAX_RATIO = 200
 CONTENT_NS = 'http://schemas.openxmlformats.org/package/2006/content-types'
 PACKAGE_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships'
@@ -109,13 +109,16 @@ class Package:
     def __init__(self, data: bytes) -> None:
         self.parts = _read_parts(data)
         self.types = self._content_types()
+        self.external_content = False
         self.relationships: dict[str, dict[str, Relationship]] = {}
         for part, raw in self.parts.items():
             lower = part.casefold()
             mime = self.types.get(part, '').casefold()
-            if (any(marker in lower for marker in ('vbaproject', '/activex/', 'customui/', '/externallinks/'))
-                    or any(marker in mime for marker in ('macroenabled', 'vbaproject', 'activex', 'externallink'))):
-                raise FormatError('active or external package content')
+            if (any(marker in lower for marker in ('vbaproject', '/activex/'))
+                    or any(marker in mime for marker in ('macroenabled', 'vbaproject', 'activex'))):
+                raise FormatError('active package content')
+            if any(marker in lower for marker in ('customui/', '/externallinks/')) or 'externallink' in mime:
+                self.external_content = True
             if part.endswith('.rels'):
                 owner = _owner(part)
                 if owner and owner not in self.parts:
@@ -164,11 +167,19 @@ class Package:
         if root.tag != tag(PACKAGE_REL_NS, 'Relationships'):
             raise FormatError('invalid relationships root')
         result = {}
+        identities: set[str] = set()
         for node in root:
             identity, kind = node.get('Id'), node.get('Type')
             if (node.tag != tag(PACKAGE_REL_NS, 'Relationship') or not identity or not kind
-                    or identity in result or node.get('TargetMode', 'Internal') != 'Internal'):
-                raise FormatError('invalid or external relationship')
+                    or identity in identities):
+                raise FormatError('invalid relationship')
+            identities.add(identity)
+            mode = node.get('TargetMode', 'Internal')
+            if mode == 'External':
+                self.external_content = True
+                continue
+            if mode != 'Internal':
+                raise FormatError('invalid relationship mode')
             target = _target(owner, node.get('Target', ''))
             if target not in self.parts:
                 raise FormatError('missing relationship target')

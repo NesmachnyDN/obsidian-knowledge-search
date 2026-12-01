@@ -227,7 +227,7 @@ function validateBlock(block: unknown, index: number, source: IngestSource): voi
 }
 export function validateProjectedSource(s:unknown,
   req: Pick<IngestRequest,'sourcePath'|'expectedSha256'|'scopeId'|'profileId'>,
-  status: IngestStatus): IngestSource {
+  status: IngestStatus,maxBlocks=8192): IngestSource {
   if (!exact(s,['sourceId','vaultRelativePath','sha256','sourceType','scopeId','profileId',
         'extractionStatus','properties','wikiLinks','diagnostics','pageCount','blocks'])
     || s.sourceId !== req.sourcePath || s.vaultRelativePath !== req.sourcePath
@@ -238,7 +238,7 @@ export function validateProjectedSource(s:unknown,
     || !strs(s.diagnostics,256,128) || !maybe(s.pageCount,x=>uint(x) && x>0)
     || !Array.isArray(s.properties) || s.properties.length > 64
     || !s.properties.every(x=>validProperty(x) && record(x) && Object.keys(x).length===3)
-    || !Array.isArray(s.blocks) || s.blocks.length > 8192) bad();
+    || !Array.isArray(s.blocks) || s.blocks.length > maxBlocks) bad();
   const source = s as IngestSource;
   source.blocks.forEach((block,index) => validateBlock(block,index,source));
   if (status === 'ok' && source.blocks.some(block => block.locator.locatorKind === 'unavailable'

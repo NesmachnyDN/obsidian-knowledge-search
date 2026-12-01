@@ -63,20 +63,22 @@ def extract_document(value: dict) -> dict:
                 return response(req, "failed", error="ADVANCED_RESOURCE_REFUSED")
             check_deadline(deadline)
         from engine.scope import ScopedReader
+        from engine.document_limits import source_bytes
         from engine.extraction import extract_verified
         root = Path(req["rootPath"])
         reader = ScopedReader(root)
         try:
             if wire.source_root_id(str(root), *reader.identity) != req["scopeId"]:
                 return response(req, "failed", error="SOURCE_REJECTED")
-            source = reader.read(req["sourcePath"], 65536)
+            maximum = source_bytes(req["profileId"])
+            source = reader.read(req["sourcePath"], maximum)
             if source.digest != req["expectedSha256"]:
                 return response(req, "failed", error="SOURCE_STALE")
             check_deadline(deadline)
             with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
                 doc = extract_verified(source, req["sourcePath"], req["profileId"])
             check_deadline(deadline)
-            if reader.read(req["sourcePath"], 65536).digest != source.digest:
+            if reader.read(req["sourcePath"], maximum).digest != source.digest:
                 return response(req, "failed", error="SOURCE_STALE")
             if doc.status not in ("ok", "partial", "empty"):
                 return response(req, doc.status, error="EXTRACTION_FAILED")
@@ -123,7 +125,7 @@ def main() -> int:
     except (ValueError, KeyError, TypeError, OverflowError, AttributeError):
         return 2
     try:
-        sys.stdout.buffer.write(wire.encode(identity_request(req) if req.get("operation") == "identity" else extract_document(req)))
+        sys.stdout.buffer.write(wire.encode(identity_request(req) if req.get("operation") == "identity" else extract_document(req), 1024 if req.get("operation") == "identity" else wire.SOURCE_ONLY_MAX_RESPONSE))
         sys.stdout.buffer.flush()
     except (ValueError, OSError):
         return 3

@@ -212,7 +212,7 @@ export class StandaloneEngine {
     if (this.all) return;
     if (path && (this.attachments?validDocumentPath(path):validPath(path))) {
       this.pending.add(path);
-      if (this.pending.size <= BOUNDS.sources) return;
+      if (this.pending.size <= BOUNDS.practicalSources) return;
     }
     this.pending.clear();
     this.all = true; // overflow, folder rename, unknown or missed event
@@ -734,7 +734,8 @@ export class StandaloneEngine {
         unavailable.delete(path);
         this.requireScope();
         blocks += doc.blocks.length;
-        if (blocks > BOUNDS.blocks) throw new StandaloneError('INDEX_LIMIT');
+        if (blocks > (this.attachments?BOUNDS.practicalBlocks:BOUNDS.markdownBlocks))
+          throw new StandaloneError('INDEX_LIMIT');
         prior.set(path, doc);
         await this.yieldJob(); // bounded per-source cooperative scheduling
         this.requireScope();
@@ -1122,7 +1123,8 @@ export class StandaloneEngine {
               + matched.length / tokens.length;
           }
           candidates.push({ doc, block, score });
-          if (candidates.length > BOUNDS.blocks) throw new StandaloneError('INDEX_LIMIT');
+          if (candidates.length > (this.attachments?BOUNDS.practicalBlocks:BOUNDS.markdownBlocks))
+            throw new StandaloneError('INDEX_LIMIT');
         }
       }
       candidates.sort((a, b) => b.score - a.score

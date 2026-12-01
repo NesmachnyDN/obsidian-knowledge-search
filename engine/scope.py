@@ -9,6 +9,11 @@ import sys
 from dataclasses import dataclass
 
 
+# This is only a reader hard stop.  Each source-only caller must request its
+# selected profile's smaller finite limit (see document_limits.source_bytes).
+MAX_SOURCE_BYTES = 64 * 1024 * 1024
+
+
 def open_directory(root: Path) -> int:
     """Anchor every ancestor without following symlinks."""
     if not root.is_absolute() or '..' in root.parts:
@@ -66,7 +71,7 @@ class ScopedReader:
                 or '\\' in relative or '\x00' in relative
                 or any(p in ('', '.', '..') or p in self.ignored for p in relative.split('/'))):
             raise ValueError('scope path')
-        if type(maximum) is not int or not 1 <= maximum <= 65536:
+        if type(maximum) is not int or not 1 <= maximum <= MAX_SOURCE_BYTES:
             raise ValueError('read bound')
         current = os.dup(self.fd)
         try:

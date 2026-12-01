@@ -14,7 +14,9 @@ from engine.document_profiles import PRACTICAL_PROFILES
 VERSION = 3
 MAX_REQUEST = 8192
 MAX_RESPONSE = 8 * 1024 * 1024
+SOURCE_ONLY_MAX_RESPONSE = 64 * 1024 * 1024
 MAX_BLOCKS = 8192
+SOURCE_ONLY_MAX_BLOCKS = 65536
 MAX_CHUNKS = 10000
 HEX = re.compile(r"^[0-9a-f]{64}$")
 NONCE = re.compile(r"^[0-9a-f]{48}$")
@@ -342,8 +344,8 @@ def _cell_locator(cell: Any, block: Any, digest_: str) -> dict:
     return info
 
 
-def project_document(doc: Any, raw: bytes, scope_id: str, profile: str) -> dict:
-    if not digest(doc.digest) or len(doc.blocks) > MAX_BLOCKS:
+def project_document(doc: Any, raw: bytes, scope_id: str, profile: str, *, block_limit: int = MAX_BLOCKS) -> dict:
+    if not digest(doc.digest) or len(doc.blocks) > block_limit:
         raise ValueError("source identity or block bound invalid")
     md = profile == "oks-advanced-markdown-v1"
     properties, md_errors = markdown_properties(raw) if md else ([], [])
@@ -391,14 +393,18 @@ def project_bound_document(doc: Any, raw: bytes, scope_id: str, profile: str,
     Callers retain the existing root, scope, source freshness and lifetime gates.
     No tokenizer or chunking dependency.
     """
+    from engine.document_limits import PROFILE_SOURCE_BYTES
+    maximum = PROFILE_SOURCE_BYTES.get(profile, 65536)
     if (profile not in PROFILE or not digest(scope_id) or not digest(expected_digest)
             or not allowed_path(expected_path)
             or not expected_path.lower().endswith("." + PROFILE[profile].replace("markdown", "md"))
             or doc.path != expected_path or doc.digest != expected_digest
             or doc.extraction_profile != profile or type(raw) is not bytes
-            or len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != expected_digest):
+            # Matches the selected source-only reader envelope. Projection
+            # still validates every block/locator separately on the Node side.
+            or len(raw) > maximum or hashlib.sha256(raw).hexdigest() != expected_digest):
         raise ValueError("extractor source version mismatch")
-    source = project_document(doc, raw, scope_id, profile)
+    source = project_document(doc, raw, scope_id, profile, block_limit=SOURCE_ONLY_MAX_BLOCKS)
     incomplete = any(
         any(item in block["locator"]["diagnostics"] for item in
             ("native-page-location-missing", "source-locator-missing", "native-text-not-verbatim"))

@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { lstat, open, opendir, readlink, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { BOUNDS, StandaloneError, hash, isDigest, validPath, validDocumentPath } from './contracts';
+import { attachmentSourceByteLimit } from './document-formats';
 import {captureHardSearchScope,liveRevocationSignal,validHardScopePath,type HardSearchScope,type RevocableHardSearchScope} from './hard-search-scope';
 
 export interface SourceProvider {
@@ -31,7 +32,8 @@ export type VerifiedOriginalRead = Readonly<{bytes:Uint8Array;proof:DescriptorLi
 /** Shared validation of descriptor-bound bytes before policy interpretation. */
 export function verifiedOriginalDigest(observed:VerifiedOriginalRead,rootId:string,sourceId:string,expectedSha256?:string):string {
   const {bytes,proof}=observed,v=proof?.version;
-  if(!(bytes instanceof Uint8Array)||bytes.byteLength>BOUNDS.fileBytes||!v||v.rootId!==rootId||v.sourceId!==sourceId
+  const maximum=attachmentSourceByteLimit(sourceId)??BOUNDS.fileBytes;
+  if(!(bytes instanceof Uint8Array)||bytes.byteLength>maximum||!v||v.rootId!==rootId||v.sourceId!==sourceId
     ||(expectedSha256!==undefined&&v.sha256!==expectedSha256)||!isDigest(v.versionId)||!isDigest(proof.stableIdentity)||hash(bytes)!==v.sha256)
     throw new StandaloneError('SOURCE_CHANGED');
   return hash(JSON.stringify([v.rootId,v.sourceId,v.sha256,v.versionId,proof.stableIdentity]));
@@ -166,7 +168,7 @@ export class BoundedVaultReader implements SourceProvider {
       this.checkScope();
       const files = this.enumeration();
       this.checkScope();
-      if (!Array.isArray(files) || files.length > BOUNDS.sources) throw new StandaloneError('SOURCE_LIMIT');
+      if (!Array.isArray(files) || files.length > BOUNDS.practicalSources) throw new StandaloneError('SOURCE_LIMIT');
       if (!files.every(this.attachments?validDocumentPath:validPath) || new Set(files).size !== files.length)
         throw new StandaloneError('SOURCE_REJECTED');
       if((this.liveScope||this.searchScope?.hasExclusions)&&![...files].every(validHardScopePath))throw new StandaloneError('SOURCE_REJECTED');
@@ -191,7 +193,7 @@ export class BoundedVaultReader implements SourceProvider {
       check();
       let paths: string[];
       try { paths = this.enumeration(); } catch { throw new StandaloneError('SOURCE_REJECTED'); }
-      if (!Array.isArray(paths) || paths.length > BOUNDS.sources)
+      if (!Array.isArray(paths) || paths.length > BOUNDS.practicalSources)
         throw new StandaloneError('SOURCE_LIMIT');
       if (!paths.every(validPath) || new Set(paths).size !== paths.length)
         throw new StandaloneError('SOURCE_REJECTED');
@@ -287,7 +289,7 @@ export class BoundedVaultReader implements SourceProvider {
             if (!relative.toLowerCase().endsWith('.md')) continue;
             if (!validPath(relative) || !regularOriginal(info) || files.has(relative))
               throw new StandaloneError('SOURCE_REJECTED');
-            if (info.size < 0n || info.size > BigInt(BOUNDS.fileBytes) || files.size >= BOUNDS.sources)
+            if (info.size < 0n || info.size > BigInt(BOUNDS.fileBytes) || files.size >= BOUNDS.practicalSources)
               throw new StandaloneError('SOURCE_LIMIT');
             files.set(relative, versionFields(info));
           }
@@ -319,7 +321,7 @@ export class BoundedVaultReader implements SourceProvider {
   private async hintsScoped(paths: readonly string[]): Promise<string[]> {
     try{
       this.checkScope();
-      if (paths.length > BOUNDS.sources || !paths.every(this.attachments?validDocumentPath:validPath))
+      if (paths.length > BOUNDS.practicalSources || !paths.every(this.attachments?validDocumentPath:validPath))
         throw new StandaloneError('SOURCE_REJECTED');
       for(const path of paths)this.requireScope(path);
       await this.rootCheck();
@@ -451,9 +453,10 @@ export class BoundedVaultReader implements SourceProvider {
         constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       this.checkScope();
       const opened = await handle.stat({ bigint: true });
-      if (!regularOriginal(opened) || opened.size > BigInt(BOUNDS.fileBytes) || opened.size < 0n)
+      const maximum=validPath(relative)?BOUNDS.fileBytes:this.attachments?(attachmentSourceByteLimit(relative)??0):0;
+      if (!maximum || !regularOriginal(opened) || opened.size > BigInt(maximum) || opened.size < 0n)
         throw new StandaloneError('SOURCE_REJECTED');
-      const bytes = Buffer.allocUnsafe(BOUNDS.fileBytes + 1);
+      const bytes = Buffer.allocUnsafe(Number(opened.size) + 1);
       let count = 0;
       while (count < bytes.length) {
         this.requireScope(relative);
@@ -462,7 +465,7 @@ export class BoundedVaultReader implements SourceProvider {
         count += bytesRead;
       }
       this.requireScope(relative);
-      if (count > BOUNDS.fileBytes) throw new StandaloneError('SOURCE_LIMIT');
+      if (count > maximum) throw new StandaloneError('SOURCE_LIMIT');
       const target = join(this.root, ...parts);
       // The opened parent can be moved outside the root during the read.
       // Rewalk nested ancestry without following any substituted symlink.

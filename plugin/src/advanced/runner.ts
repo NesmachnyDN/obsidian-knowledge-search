@@ -8,7 +8,7 @@ import { modelRequest, parseModelFrame, ModelError, type ModelReply, type ModelR
 import { checkedPath } from './health';
 import { extractionRequest, parseExtractionFrame, EXTRACTION_VERSION, type ExtractionConfig,
   type ExtractionRequest, type ExtractionReply, type ExtractionProfile,
-  identityRequest,parseIdentityFrame,type IdentityRequest,type RuntimeIdentity } from './extraction-protocol';
+  identityRequest,parseIdentityFrame,EXTRACTION_MAX_RESPONSE,type IdentityRequest,type RuntimeIdentity } from './extraction-protocol';
 import { canonicalFrame, IngestError, INGEST_VERSION, MAX_REQUEST, MAX_RESPONSE,
   parseIngestFrame, validRequest, type IngestRequest, type IngestResponse,
   type IngestProfile } from './protocol';
@@ -107,7 +107,7 @@ export class AdvancedIngestRunner {
         requestId:randomBytes(24).toString('hex'),rootPath:root.path,scopeId:root.id,
         sourcePath,expectedSha256:sha256,profileId,deadlineUnixMs:Date.now()+deadlineMs,...identity};
       return {payload:extractionRequest(request),parse:(b:Buffer)=>parseExtractionFrame(b,request)};
-    });
+    },EXTRACTION_MAX_RESPONSE);
   }
   /** No Vault path or original bytes enter the runtime preflight. */
   async verifyExtractionRuntime(config:ExtractionConfig,deadlineMs=UNIT_LIMIT):Promise<RuntimeIdentity>{
@@ -118,7 +118,7 @@ export class AdvancedIngestRunner {
     });
   }
   private async runDocument<R>(config:ExtractionConfig,deadlineMs:number,
-    prepare:()=>{payload:Buffer;parse:(b:Buffer)=>R}):Promise<R> {
+    prepare:()=>{payload:Buffer;parse:(b:Buffer)=>R},maxResponse=MAX_RESPONSE):Promise<R> {
     if (this.poison) throw new IngestError('ADVANCED_UNAVAILABLE');
     if (this.running) throw new IngestError('ADVANCED_BUSY');
     if (!config.enabled) throw new IngestError('ADVANCED_UNAVAILABLE');
@@ -148,7 +148,7 @@ export class AdvancedIngestRunner {
       });
       job.child=child;
       if ((job.retired||job.controller.signal.aborted)) throw new IngestError('ADVANCED_CANCELLED');
-      const response = await this.exchange(job,payload,parse,deadlineMs+5000);
+      const response = await this.exchange(job,payload,parse,deadlineMs+5000,maxResponse);
       if ((job.retired||job.controller.signal.aborted)) throw new IngestError('ADVANCED_CANCELLED');
       // --wait covers all child unit exit; explicitly verify no active cgroup.
       if (!(await stopped(job.unit))) throw new IngestError('ADVANCED_UNAVAILABLE');
@@ -204,7 +204,8 @@ export class AdvancedIngestRunner {
       throw new ModelError('MODEL_UNAVAILABLE');
     }finally {if(this.running===job)this.running=undefined;}
   }
-  private exchange<R>(job:Job,payload:Buffer,parse:(value:Buffer)=>R,deadlineMs:number): Promise<R> {
+  private exchange<R>(job:Job,payload:Buffer,parse:(value:Buffer)=>R,deadlineMs:number,
+    maxResponse=MAX_RESPONSE): Promise<R> {
     const child=job.child!;
     return new Promise((resolve,reject)=>{
       let output=Buffer.alloc(0),stderr=0,finished=false;
@@ -231,7 +232,7 @@ export class AdvancedIngestRunner {
       child.on('error',()=>done(new IngestError('ADVANCED_UNAVAILABLE')));
       child.stdout.on('data',(buffer:Buffer)=>{
         if (finished) return;
-        if (output.length+buffer.length > MAX_RESPONSE) {
+        if (output.length+buffer.length > maxResponse) {
           job.controller.abort();done(new IngestError('ADVANCED_PROTOCOL_INVALID'));return;
         }
         output=Buffer.concat([output,buffer]);

@@ -8,8 +8,8 @@ import re
 
 from engine.document import Cell, NativeAnchor, NativeLocation, ParsedBlock, ParsedDocument
 
-MAX_BLOCKS = 8192
-MAX_CHARS = 1_000_000
+MAX_BLOCKS = 65536
+MAX_CHARS = 8_000_000
 CLAUSE = re.compile(r'^(REQ-[A-Za-z0-9-]+|[0-9]+(?:\.[0-9]+)+):')
 
 

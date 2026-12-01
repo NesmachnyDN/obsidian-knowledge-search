@@ -64,12 +64,29 @@ def csv_text(data: bytes, evidence: Evidence) -> None:
             evidence.add('cell', value, f'row:{row_number}:col:{column}', row=row_number)
 
 
+def _bounded_chunks(text: str):
+    raw = text.encode('utf-8')
+    offset = 0
+    while offset < len(raw):
+        end = min(len(raw), offset + MAX_FIELD)
+        while end < len(raw) and (raw[end] & 0xC0) == 0x80:
+            end -= 1
+        if end <= offset:
+            raise FormatError('text chunk boundary')
+        yield raw[offset:end].decode('utf-8')
+        offset = end
+
+
 def plain_text(data: bytes, evidence: Evidence) -> None:
-    # Preserve physical line numbers across blank lines, CRLF and CR.
+    # Preserve physical line numbers across blank lines, CRLF and CR. Long
+    # physical lines are losslessly chunked so search does not truncate them.
     lines = re.split(r'\r\n|\n|\r', decode_text(data))
     if lines and not lines[-1]:
         lines.pop()
     if len(lines) > MAX_ROWS:
         raise FormatError('text line bound')
     for line_number, line in enumerate(lines, 1):
-        evidence.add('line', line, f'line:{line_number}', row=line_number)
+        chunks = list(_bounded_chunks(line)) if len(line.encode('utf-8')) > MAX_FIELD else [line]
+        for chunk_number, chunk in enumerate(chunks, 1):
+            ref = f'line:{line_number}' if len(chunks) == 1 else f'line:{line_number}/chunk:{chunk_number}'
+            evidence.add('line', chunk, ref, row=line_number)

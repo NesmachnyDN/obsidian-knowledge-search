@@ -216,6 +216,61 @@ test('B9: mixed-case and Unicode source order remains stable without false recon
   }
 });
 
+test('P1.5 operational envelope persists 3,588 scoped sources and incrementally reconciles one change',
+  { timeout: 60000 }, async () => {
+  const root=await mkdtemp(join(tmpdir(),'oks-p15-envelope-'));
+  const paths:string[]=[];
+  let engine:StandaloneEngine|undefined, restarted:StandaloneEngine|undefined;
+  let parses=0;
+  const parser={parse:async(path:string,bytes:Uint8Array,rootId:string)=>{
+    parses++;return parseMarkdown(path,bytes,rootId);
+  },close:async()=>{}};
+  try {
+    assert.equal(BOUNDS.sources,512,'AI/graph source guard remains separate');
+    assert.equal(BOUNDS.blocks,32768,'dense evidence limit remains separate');
+    assert.equal(BOUNDS.markdownBlocks,262144);
+    const wideLine=Array.from({length:300},(_,j)=>`term${j}`).join(' ');
+    assert.equal(BOUNDS.practicalSources,8192);
+    assert.equal(BOUNDS.practicalBlocksPerSource,65536);
+    assert.equal(BOUNDS.practicalBlocks,4194304);
+    assert.equal(BOUNDS.generationBytes,256*1024*1024);
+    assert.equal(BOUNDS.practicalGenerationBytes,2*1024*1024*1024);
+    for(let i=0;i<3588;i++){
+      const path=`corpus/${String(i).padStart(4,'0')}.md`;
+      paths.push(path);
+      if(i===0)await mkdir(dirname(join(root,path)),{recursive:true});
+      await writeFile(join(root,path),`# Synthetic ${i}\nP15-TOKEN-${i}\n${'body line\n'.repeat(10)}${i===0?wideLine+'\n':''}`);
+    }
+    const reader=await BoundedVaultReader.open(root,()=>paths);
+    const store=await GenerationStore.open(join(root,'.derived-index'),reader.rootId);
+    engine=new StandaloneEngine(reader,store,parser);
+    await engine.start();await engine.whenIdle();
+    const first=engine.status().generationId;
+    assert.equal(engine.status().sources,3588);
+    assert.ok(engine.status().records>32768);
+    assert.equal((await engine.search(search('term299'))).hits[0]?.sourceId,paths[0]);
+    assert.equal(parses,3588);
+    for(let i=0;i<3;i++){
+      const result:SearchResponse=await engine.search(search('P15-ABSENT'));
+      assert.equal(result.status,'ok');assert.equal(result.indexGenerationId,first);
+    }
+    assert.equal(parses,3588,'ordinary queries must not rebuild the generation');
+    await engine.close();engine=undefined;
+    restarted=new StandaloneEngine(reader,await GenerationStore.open(store.dir,reader.rootId),parser);
+    await restarted.start();await restarted.whenIdle();
+    assert.equal(restarted.status().generationId,first);
+    assert.equal(parses,3588,'compatible persisted source records must be reused');
+    const changed=paths[1700]!;
+    await writeFile(join(root,changed),'# Changed\nP15-UPDATED\n');
+    restarted.changed(changed);await restarted.whenIdle();
+    assert.equal(parses,3589,'one changed source must be the only reparsed source');
+    assert.equal((await restarted.search(search('P15-UPDATED'))).hits[0]?.sourceId,changed);
+  } finally {
+    await engine?.close();await restarted?.close();
+    await rm(root,{force:true,recursive:true});
+  }
+});
+
 test('invalid protocol, query, scope, type, version, unsupported source', async () => {
   const { engine, reader, cleanup } = await setup();
   try {

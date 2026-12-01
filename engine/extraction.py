@@ -1,7 +1,7 @@
-"""Explicit, bounded extraction profiles for the synthetic document experiment.
+"""Explicit, bounded extraction profiles for local document processing.
 
-Run in an isolated process tree and a network namespace. No profile is a
-fallback for another, and no model is downloaded by this module.
+Run in an isolated supervised process tree. No profile is a fallback for
+another, and no model is downloaded by this module.
 """
 from dataclasses import dataclass
 from hashlib import sha256
@@ -11,12 +11,11 @@ import stat
 from zipfile import ZipFile
 
 from engine.document import ParsedDocument
+from engine.document_limits import source_bytes
 from engine.document_profiles import PRACTICAL_PROFILES
 from engine.native_document import furniture_kind, map_document
 from engine.scope import ScopedReader, Source
 
-# PoC input budget matches the existing scoped-reader ceiling, not a proposed
-# production PDF/DOCX maximum. Larger files require a separate scope decision.
 MAX_BYTES = 65536
 MAX_PAGES = 8
 MAX_PAGE_POINTS = 2000
@@ -25,10 +24,10 @@ MAX_ZIP_EXPANDED = 8 * 1024 * 1024
 DOCX = 'docling-docx-2.151.1'
 PDF = 'docling-native-pdf-2.151.1'
 OCR = 'tesseract-cli-5.3.4-eng-rus'
-# Experiment-only candidate; not admitted by the production ingestion wire.
 OCR_RUS_FIRST = 'tesseract-cli-5.3.4-rus-eng'
 STRUCTURED_PDF = 'docling-heron-tableformer-fast-2.151.1'
 STRUCTURED_SCAN = 'docling-heron-tableformer-fast-tesseract-2.151.1'
+
 
 @dataclass(frozen=True)
 class NativeLimits:
@@ -40,8 +39,20 @@ class NativeLimits:
 
 
 PILOT_LIMITS = NativeLimits(MAX_BYTES, MAX_PAGES, MAX_ZIP_ENTRIES, MAX_ZIP_EXPANDED, 20)
-# Measured experiment only. No production worker or host route selects this.
+# Historical P1.3a measured experiment remains an oracle, not production admission.
 SCALE_EXPERIMENT_V1 = NativeLimits(2 * 1024**2, 128, 512, 16 * 1024**2, 60)
+# P1.5 sanitized corpus maxima: PDF 49.1 MiB / 964 pages; DOCX 8.1 MiB /
+# 51.6 MiB expanded. Finite headroom remains under the existing supervised worker.
+PDF_OPERATIONAL_LIMITS = NativeLimits(source_bytes(PDF), 2048, 1024, 128 * 1024**2, 60)
+DOCX_OPERATIONAL_LIMITS = NativeLimits(source_bytes(DOCX), 2048, 1024, 128 * 1024**2, 60)
+
+
+def operational_limits(profile: str) -> NativeLimits:
+    if profile == PDF:
+        return PDF_OPERATIONAL_LIMITS
+    if profile == DOCX:
+        return DOCX_OPERATIONAL_LIMITS
+    raise ValueError('no native operational limits')
 
 
 def _docx_preflight(data, limits=PILOT_LIMITS):
@@ -59,22 +70,22 @@ def _docx_preflight(data, limits=PILOT_LIMITS):
                     or '..' in PurePosixPath(name).parts or item.flag_bits & 1
                     or stat.S_ISLNK(item.external_attr >> 16)):
                 raise ValueError('unsafe archive entry')
+            if item.file_size and (item.compress_size <= 0 or item.file_size > 200 * item.compress_size):
+                raise ValueError('docx compression ratio bound')
             names.add(name)
-            if limits is SCALE_EXPERIMENT_V1:
-                # The candidate verifies actual expanded bytes and CRC before
-                # conversion, not only the untrusted central directory sizes.
-                entry_bytes = 0
-                with archive.open(item) as stream:
-                    while True:
-                        block = stream.read(65536)
-                        if not block:
-                            break
-                        entry_bytes += len(block)
-                        actual_expanded += len(block)
-                        if entry_bytes > item.file_size or actual_expanded > limits.zip_expanded:
-                            raise ValueError('docx actual expansion bound')
-                if entry_bytes != item.file_size:
-                    raise ValueError('docx expanded size mismatch')
+            # Verify actual expanded bytes and CRC, not only central-directory claims.
+            entry_bytes = 0
+            with archive.open(item) as stream:
+                while True:
+                    block = stream.read(65536)
+                    if not block:
+                        break
+                    entry_bytes += len(block)
+                    actual_expanded += len(block)
+                    if entry_bytes > item.file_size or actual_expanded > limits.zip_expanded:
+                        raise ValueError('docx actual expansion bound')
+            if entry_bytes != item.file_size:
+                raise ValueError('docx expanded size mismatch')
             if name.endswith('.rels'):
                 root = fromstring(archive.read(item))
                 if any(e.get('TargetMode', '').casefold() == 'external' for e in root):
@@ -142,41 +153,57 @@ def _docling(data, path, digest, profile, artifacts=None, tessdata=None, *, limi
         if not {'page_header', 'page_footer'} <= labels:
             diagnostics.append('docx-furniture-not-fully-classified')
     return map_document(result.document, path, digest, profile, diagnostics,
-                        require_page_anchors=(profile != DOCX), text_representation=('ocr-native-text' if profile == STRUCTURED_SCAN
-                                             else 'native-text'))
+                        require_page_anchors=(profile != DOCX),
+                        text_representation=('ocr-native-text' if profile == STRUCTURED_SCAN else 'native-text'))
 
 
 def extract(reader: ScopedReader, path: str, profile: str, tessdata=None, artifacts=None) -> ParsedDocument:
     """Never implicitly downgrade a requested extraction profile."""
     try:
-        source = reader.read(path, MAX_BYTES)
+        maximum = source_bytes(profile) if profile in (DOCX, PDF, *PRACTICAL_PROFILES) else MAX_BYTES
+        source = reader.read(path, maximum)
     except (OSError, ValueError):
         return ParsedDocument(path, None, 'failed', (), ('source-read-rejected',),
                               extraction_profile=profile)
-
     return extract_verified(source, path, profile, tessdata, artifacts)
 
 
 def extract_verified(source: Source, path: str, profile: str, tessdata=None, artifacts=None, *,
-                     limits=PILOT_LIMITS) -> ParsedDocument:
+                     limits: NativeLimits | None = None) -> ParsedDocument:
     """Parse exactly the supplied verified bytes, never reopen the source."""
-    if limits is not PILOT_LIMITS and (limits is not SCALE_EXPERIMENT_V1 or profile not in (DOCX, PDF)):
-        raise ValueError("unadmitted extraction limits")
+    if profile in PRACTICAL_PROFILES:
+        if limits is not None:
+            raise ValueError('practical profiles own their structural limits')
+        if (type(source.data) is not bytes or len(source.data) > source_bytes(profile)
+                or sha256(source.data).hexdigest() != source.digest):
+            raise ValueError('invalid verified source')
+        from engine.practical_formats import extract as practical_extract
+        return practical_extract(source.data, path, source.digest, profile)
+
+    if limits is None:
+        limits = operational_limits(profile) if profile in (DOCX, PDF) else PILOT_LIMITS
+    elif limits is SCALE_EXPERIMENT_V1:
+        if profile not in (DOCX, PDF):
+            raise ValueError('unadmitted extraction limits')
+    elif limits in (PDF_OPERATIONAL_LIMITS, DOCX_OPERATIONAL_LIMITS):
+        if profile not in (DOCX, PDF) or limits is not operational_limits(profile):
+            raise ValueError('profile source limit mismatch')
+    elif limits is not PILOT_LIMITS:
+        raise ValueError('unadmitted extraction limits')
+
     if (type(source.data) is not bytes or len(source.data) > limits.input_bytes
             or sha256(source.data).hexdigest() != source.digest):
         raise ValueError('invalid verified source')
-    if profile in PRACTICAL_PROFILES:
-        from engine.practical_formats import extract as practical_extract
-        return practical_extract(source.data,path,source.digest,profile)
     if (profile == DOCX and not path.lower().endswith('.docx')
-            or profile in (PDF, OCR, OCR_RUS_FIRST, STRUCTURED_PDF, STRUCTURED_SCAN) and not path.lower().endswith('.pdf')
+            or profile in (PDF, OCR, OCR_RUS_FIRST, STRUCTURED_PDF, STRUCTURED_SCAN)
+            and not path.lower().endswith('.pdf')
             or profile not in (DOCX, PDF, OCR, OCR_RUS_FIRST, STRUCTURED_PDF, STRUCTURED_SCAN)):
         return ParsedDocument(path, source.digest, 'unsupported', (), ('format-profile-mismatch',),
                               extraction_profile=profile)
     try:
         if profile in (OCR, OCR_RUS_FIRST):
             from engine.ocr import extract_scan
-            _pdf_preflight(source.data)
+            _pdf_preflight(source.data, limits)
             return extract_scan(source.data, path, source.digest, profile, tessdata,
                                 languages="rus+eng" if profile == OCR_RUS_FIRST else "eng+rus")
         return _docling(source.data, path, source.digest, profile, artifacts, tessdata, limits=limits)

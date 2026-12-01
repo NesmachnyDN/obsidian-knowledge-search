@@ -6,6 +6,8 @@ import { isDigest, isRecord } from '../standalone/contracts';
 import { sourceOnlyRoute, type ExtractionProfile } from '../standalone/document-formats';
 
 export const EXTRACTION_VERSION = 5 as const;
+export const EXTRACTION_MAX_RESPONSE = 64 * 1024 * 1024;
+export const EXTRACTION_MAX_BLOCKS = 65536;
 export type { ExtractionProfile } from '../standalone/document-formats';
 export type RuntimeIdentity=Readonly<{buildId:string;runtimeId:string}>;
 export type ExtractionConfig = { enabled: boolean; interpreter: string; entry: string };
@@ -43,7 +45,7 @@ export function extractionRequest(v:unknown):Buffer {
 }
 export function parseExtractionFrame(frame:Buffer, req:ExtractionRequest):ExtractionReply {
   extractionRequest(req);
-  const v=decodeFrame(frame,MAX_RESPONSE);
+  const v=decodeFrame(frame,EXTRACTION_MAX_RESPONSE);
   if (!exact(v,['protocolVersion','requestId','operation','status','source','error'])
     || v.protocolVersion!==EXTRACTION_VERSION || v.requestId!==req.requestId
     || v.operation!=='extract' || typeof v.status!=='string'
@@ -53,7 +55,7 @@ export function parseExtractionFrame(frame:Buffer, req:ExtractionRequest):Extrac
       || !['SOURCE_REJECTED','SOURCE_STALE','ADVANCED_RESOURCE_REFUSED','ADVANCED_TIMEOUT','EXTRACTION_FAILED'].includes(v.error)) bad();
   } else {
     if (v.error!==null || v.source===null) bad();
-    const source=validateProjectedSource(v.source,req,v.status as IngestStatus);
+    const source=validateProjectedSource(v.source,req,v.status as IngestStatus,EXTRACTION_MAX_BLOCKS);
     if ((v.status==='empty' && source.blocks.length!==0)
       || (v.status==='ok' && source.blocks.length===0)
       || source.blocks.some(b=>b.locator.nativeRepresentation?.startsWith('ocr'))) bad();

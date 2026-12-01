@@ -1,29 +1,28 @@
 /** Host-private source-only cache. No second index or implicit route admission. */
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { opendir, rename, unlink } from 'node:fs/promises';
+import { unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { isDigest, isRecord, StandaloneError, validVaultRelativePath } from './contracts';
-import { privateIndexPath } from './source';
-import { sourceOnlyRoute, isExtractionProfile, type AttachmentRoute } from './document-formats';
-export type { AttachmentRoute } from './document-formats';
-import { canonical, canonicalFrame, MAX_RESPONSE } from '../advanced/protocol';
-import { parseExtractionFrame, type ExtractionConfig, type ExtractionProfile,
+import { canonical, canonicalFrame } from '../advanced/protocol';
+import { parseExtractionFrame, EXTRACTION_MAX_RESPONSE, type ExtractionConfig, type ExtractionProfile,
   type ExtractionReply, type ExtractionRequest,type RuntimeIdentity } from '../advanced/extraction-protocol';
 import { verifyProvenance } from '../advanced/provenance';
 import { readAttachmentSource, type TrustedVaultRoot } from '../advanced/source';
 import { AdvancedIngestRunner } from '../advanced/runner';
 import { withPrivateDerivedDirectory } from '../advanced/private-directory';
-import { strictFile, parseCanonical, persist, syncDirectory } from '../advanced/storage';
+import { persist, syncDirectory } from '../advanced/storage';
+import { privateIndexPath } from './source';
+import { sourceOnlyRoute, isExtractionProfile, type AttachmentRoute } from './document-formats';
+import { isDigest, isRecord, StandaloneError, validVaultRelativePath } from './contracts';
+import { AttachmentCacheStorage } from './attachment-cache-storage';
+export type { AttachmentRoute } from './document-formats';
 
-const SCHEMA='oks-p1-attachment-cache-v1';
-const MAX_BYTES=16*1024*1024;
-const MAX_ENTRIES=32;
+const IDENTITY_SCHEMA='oks-p1-attachment-cache-v1' as const;
 export type AttachmentAuthority=Readonly<{current():boolean;allows(path:string):boolean}>;
-export type AttachmentIdentity=Readonly<{schema:typeof SCHEMA;profileId:ExtractionProfile;
+export type AttachmentIdentity=Readonly<{schema:typeof IDENTITY_SCHEMA;profileId:ExtractionProfile;
   optionsDigest:string;buildId:string;runtimeId:string}>;
 export type CachedExtraction=Readonly<{sourceId:string;sha256:string;identity:AttachmentIdentity;reply:ExtractionReply}>;
 export type AttachmentExtractor=Readonly<{extract(input:Readonly<{sourceId:string;sha256:string;profileId:ExtractionProfile}>):Promise<ExtractionReply>}>;
-type Body={schema:typeof SCHEMA;rootId:string;entries:CachedExtraction[]};
+const absent=(e:unknown)=>((e as NodeJS.ErrnoException)?.code==='ENOENT');
+const corrupt=():never=>{throw new StandaloneError('INDEX_CORRUPT');};
 
 export function attachmentRoute(path:string):AttachmentRoute|null{
   return validVaultRelativePath(path) ? sourceOnlyRoute(path) : null;
@@ -37,72 +36,35 @@ function current(authority:AttachmentAuthority,path:string):void{
     throw new StandaloneError('SOURCE_CHANGED');
 }
 function validIdentity(value:unknown):value is AttachmentIdentity{
-  return isRecord(value)&&Object.keys(value).length===5&&value.schema===SCHEMA
-    &&isExtractionProfile(value.profileId)
-    &&[value.optionsDigest,value.buildId,value.runtimeId].every(isDigest);
+  return isRecord(value)&&Object.keys(value).length===5&&value.schema===IDENTITY_SCHEMA
+    &&isExtractionProfile(value.profileId)&&[value.optionsDigest,value.buildId,value.runtimeId].every(isDigest);
 }
-const corrupt=():never=>{throw new StandaloneError('INDEX_CORRUPT');};
-const mac=(key:Buffer,body:Body):string=>createHmac('sha256',key).update(canonical(body)).digest('hex');
-const absent=(e:unknown)=>((e as NodeJS.ErrnoException)?.code==='ENOENT');
-async function boundedRead(path:string,max:number):Promise<Buffer|null>{
-  const uid=process.getuid?.();if(uid===undefined)throw new StandaloneError('CACHE_PATH_REJECTED');
-  try{return await strictFile(path,max,uid);}catch(e){if(absent(e))return null;throw e;}
-}
-async function inventory(dir:string):Promise<void>{
-  const entries=await opendir(dir);let count=0;
-  try{
-    while(true){const entry=await entries.read();if(!entry)break;
-      if(++count>8||!entry.isFile()||!['key','snapshot','write-lock'].includes(entry.name)
-        &&!/^\.stage-[a-f0-9-]{36}$/.test(entry.name))corrupt();
-    }
-  }finally{await entries.close();}
+function cached(value:unknown,path:string):CachedExtraction{
+  if(!isRecord(value)||Object.keys(value).length!==4||value.sourceId!==path||!isDigest(value.sha256)
+    ||!validIdentity(value.identity)||attachmentRoute(path)?.profileId!==value.identity.profileId
+    ||!isRecord(value.reply)||!['ok','partial','empty'].includes(String(value.reply.status)))return corrupt();
+  return value as CachedExtraction;
 }
 function strictReply(root:TrustedVaultRoot,entry:CachedExtraction,bytes:Uint8Array):ExtractionReply{
   const req:ExtractionRequest={protocolVersion:5,requestId:entry.reply.requestId,operation:'extract',
     rootPath:root.path,scopeId:root.id,sourcePath:entry.sourceId,expectedSha256:entry.sha256,
     profileId:entry.identity.profileId,deadlineUnixMs:1};
-  const reply=parseExtractionFrame(canonicalFrame(entry.reply,MAX_RESPONSE),req);
+  const reply=parseExtractionFrame(canonicalFrame(entry.reply,EXTRACTION_MAX_RESPONSE),req);
   verifyProvenance({...reply,chunks:[]},bytes);
   return reply;
 }
-function validateBody(value:unknown,rootId:string):Body{
-  if(!isRecord(value)||Object.keys(value).length!==3||value.schema!==SCHEMA||value.rootId!==rootId
-    ||!Array.isArray(value.entries)||value.entries.length>MAX_ENTRIES)return corrupt();
-  const ids=new Set<string>();
-  for(const entry of value.entries){
-    if(!isRecord(entry)||Object.keys(entry).length!==4||typeof entry.sourceId!=='string'
-      ||ids.has(entry.sourceId)||!isDigest(entry.sha256)||!validIdentity(entry.identity)
-      ||attachmentRoute(entry.sourceId)?.profileId!==entry.identity.profileId
-      ||!isRecord(entry.reply)||!['ok','partial','empty'].includes(String(entry.reply.status)))corrupt();
-    ids.add(entry.sourceId as string);
-  }
-  return value as Body;
-}
-/** Single bounded authenticated snapshot, not an evidence authority. Key is
- * private to this local user/root; arbitrary same-user code remains trusted.
- * A crash-interrupted writer lock refuses further use until explicit recovery.
- * No failed/unsupported result is persisted as a reusable extraction. */
+
+/** Authenticated per-source cache with a small manifest. Existing v1 monolithic
+ * snapshots are deliberately diagnosed as incompatible derived state and must
+ * be rebuilt once; extraction identity itself remains compatible. */
 export class AttachmentExtractionCache{
   private busy=false;
   readonly dir:string;
+  private readonly storage:AttachmentCacheStorage;
   constructor(private readonly root:TrustedVaultRoot,pluginId:string){
     this.root=Object.freeze({...root});
     this.dir=join(dirname(privateIndexPath(root.path,root.id,pluginId)),'attachment-extraction');
-  }
-  private async load(dir:string):Promise<{key:Buffer;body:Body}>{
-    let key=await boundedRead(join(dir,'key'),32);
-    const bytes=await boundedRead(join(dir,'snapshot'),MAX_BYTES);
-    if(!key){
-      if(bytes)corrupt();
-      key=randomBytes(32);await persist(join(dir,'key'),key);await syncDirectory(dir);
-    }
-    if(key.length!==32)corrupt();
-    if(!bytes)return {key,body:{schema:SCHEMA,rootId:this.root.id,entries:[]}};
-    const value=parseCanonical(bytes);
-    if(!isRecord(value)||Object.keys(value).length!==2||!isDigest(value.mac))return corrupt();
-    const body=validateBody(value.body,this.root.id);
-    if(!timingSafeEqual(Buffer.from(value.mac,'hex'),Buffer.from(mac(key,body),'hex')))corrupt();
-    return {key,body};
+    this.storage=new AttachmentCacheStorage(root.id);
   }
   async resolveCurrent(path:string,identity:AttachmentIdentity,authority:AttachmentAuthority,
     extractor:AttachmentExtractor,cacheOnly=false):Promise<Readonly<{route:'cache'|'extract';value:CachedExtraction}>>{
@@ -115,17 +77,18 @@ export class AttachmentExtractionCache{
       current(authority,path);
       const original=await readAttachmentSource(this.root,path);current(authority,path);
       const result=await withPrivateDerivedDirectory(this.dir,this.root.path,async dir=>{
-        current(authority,path);await inventory(dir);current(authority,path);
-        // Exclusive, descriptor-anchored local writer; unknown owner is not removed.
-        const lock=join(dir,'write-lock');await persist(lock,Buffer.from('owned'));
+        current(authority,path);
+        const lock=join(dir,'write-lock');await persist(lock,Buffer.from('owned'));await syncDirectory(dir);
         try{
-          const {key,body}=await this.load(dir);current(authority,path);
-          const hit=body.entries.find(e=>e.sourceId===path&&e.sha256===original.sha256
-            &&canonical(e.identity)===canonical(exact));
+          await this.storage.initialize(dir);current(authority,path);
+          const raw=await this.storage.load(dir,path);current(authority,path);
+          const hit=raw===null?null:cached(raw,path);
           const fresh=async()=>{current(authority,path);const actual=await readAttachmentSource(this.root,path);
             current(authority,path);if(actual.sha256!==original.sha256)throw new StandaloneError('SOURCE_CHANGED');};
-          if(hit){const reply=strictReply(this.root,hit,original.bytes);await fresh();
-            return {route:'cache' as const,value:{...hit,reply}};}
+          if(hit&&hit.sha256===original.sha256&&canonical(hit.identity)===canonical(exact)){
+            const reply=strictReply(this.root,hit,original.bytes);await fresh();
+            return {route:'cache' as const,value:{...hit,reply}};
+          }
           if(cacheOnly)throw new StandaloneError('INDEX_UNAVAILABLE');
           await fresh();
           const reply=await extractor.extract({sourceId:path,sha256:original.sha256,profileId:exact.profileId});
@@ -133,17 +96,13 @@ export class AttachmentExtractionCache{
           const candidate:CachedExtraction={sourceId:path,sha256:original.sha256,identity:exact,reply};
           const value:CachedExtraction={...candidate,reply:strictReply(this.root,candidate,original.bytes)};await fresh();
           if(!['ok','partial','empty'].includes(value.reply.status))return {route:'extract' as const,value};
-          const next:Body={schema:SCHEMA,rootId:this.root.id,entries:
-            [...body.entries.filter(e=>e.sourceId!==path),value]};
-          if(next.entries.length>MAX_ENTRIES)throw new StandaloneError('INDEX_LIMIT');
-          const payload=Buffer.from(canonical({body:next,mac:mac(key,next)}),'utf8');
-          if(payload.length>MAX_BYTES)throw new StandaloneError('INDEX_LIMIT');
-          const stage=join(dir,'.stage-'+randomUUID());
-          try{await persist(stage,payload);await fresh();current(authority,path);
-            await rename(stage,join(dir,'snapshot'));await syncDirectory(dir);await fresh();
-          }finally{await unlink(stage).catch(e=>{if(!absent(e))throw e;});}
+          await this.storage.save(dir,path,value,async()=>{await fresh();current(authority,path);});
+          await fresh();
           return {route:'extract' as const,value};
-        }finally{await unlink(lock);await syncDirectory(dir);}
+        }finally{
+          await unlink(lock).catch(e=>{if(!absent(e))throw e;});
+          await syncDirectory(dir);
+        }
       },true);
       current(authority,path);
       const final=await readAttachmentSource(this.root,path);current(authority,path);

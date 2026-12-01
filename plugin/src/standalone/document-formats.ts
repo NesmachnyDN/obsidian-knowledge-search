@@ -8,6 +8,16 @@ export const ATTACHMENT_PROFILES = Object.freeze({
   csv: 'oks-csv-native-v1',
   txt: 'oks-txt-native-v1',
 } as const);
+export const ATTACHMENT_SOURCE_BYTES = Object.freeze({
+  pdf: 64 * 1024 * 1024,
+  docx: 16 * 1024 * 1024,
+  xlsx: 4 * 1024 * 1024,
+  pptx: 64 * 1024 * 1024,
+  archimate: 4 * 1024 * 1024,
+  csv: 4 * 1024 * 1024,
+  txt: 4 * 1024 * 1024,
+} as const);
+
 export type AttachmentFormat = keyof typeof ATTACHMENT_PROFILES;
 export type ExtractionProfile = typeof ATTACHMENT_PROFILES[AttachmentFormat];
 export type AttachmentRoute = Readonly<{sourceType: AttachmentFormat; profileId: ExtractionProfile}>;
@@ -16,6 +26,14 @@ export function attachmentFormat(path: string): AttachmentFormat | null {
   const suffix = path.slice(path.lastIndexOf('.') + 1).toLowerCase();
   return path.includes('.') && Object.hasOwn(ATTACHMENT_PROFILES, suffix)
     ? suffix as AttachmentFormat : null;
+}
+export function attachmentSourceByteLimit(path: string): number | null {
+  const format = attachmentFormat(path);
+  return format ? ATTACHMENT_SOURCE_BYTES[format] : null;
+}
+export function profileSourceByteLimit(profile: unknown): number | null {
+  const format = formatForProfile(profile);
+  return format ? ATTACHMENT_SOURCE_BYTES[format] : null;
 }
 export function sourceOnlyRoute(path: string): AttachmentRoute | null {
   const sourceType = attachmentFormat(path);
