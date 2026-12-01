@@ -614,7 +614,7 @@ export class SearchSettingsTab extends PluginSettingTab {
     const root = this.containerEl;
     root.replaceChildren();
     applySettingsLayout(root, true);
-    root.createEl('h2', { text: 'Obsidian Knowledge Search' });
+    root.createEl('h2', { text: 'Knowledge Search' });
     const expert = this.current().presentationMode === 'expert';
     const modeError = alert(root);
     new Setting(root).setName(t('Settings view'))
