@@ -108,8 +108,14 @@ export function decode(stdout,request) {
   }else if(size(stdout)>MAX_BYTES+64)fail('TRANSPORT_OUTPUT_LIMIT');
   if(size(text)>MAX_BYTES+64)fail('TRANSPORT_OUTPUT_LIMIT');
   let envelope;
-  try { envelope=JSON.parse(text.startsWith('=> ')?text.slice(3):text); }
-  catch { fail('INVALID_RESPONSE'); }
+  // The trusted eval expression emits compact JSON.stringify output. Requiring
+  // an exact round trip rejects duplicate members (including escaped aliases),
+  // noncanonical numbers and malformed/ambiguous frames without a second parser.
+  const payload=text.startsWith('=> ')?text.slice(3):text;
+  try {
+    envelope=JSON.parse(payload);
+    if(JSON.stringify(envelope)!==payload)fail('INVALID_RESPONSE');
+  } catch { fail('INVALID_RESPONSE'); }
   if(!envelope||envelope.apiVersion!==1||typeof envelope.ok!=='boolean')fail('INVALID_RESPONSE');
   if(!envelope.ok)return {apiVersion:1,ok:false,error:typeof envelope.error==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/u.test(envelope.error)?envelope.error:'INTERNAL_FAILURE'};
   if(!envelope.value||typeof envelope.value!=='object')fail('INVALID_RESPONSE');
