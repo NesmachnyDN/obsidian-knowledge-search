@@ -1,6 +1,6 @@
 {
   "platform": "Linux x86_64 Python 3.12.3",
-  "lock_sha256": "22a02f1b337f45c9a550319365d45be639aa16ad116e18342ac3b5f0861cfb09",
+  "lock_sha256": "c6e55b64b507fc2ded113dad89611b9b55dcc3adbac43219657c1413746b2ada",
   "installed_distributions": [
     {
       "package": "accelerate",
@@ -277,6 +277,12 @@
       "version": "2.21.0",
       "declared_license": "BSD-2-Clause",
       "notice_count": 2
+    },
+    {
+      "package": "pylatexenc",
+      "version": "2.10",
+      "declared_license": "MIT",
+      "notice_count": 1
     },
     {
       "package": "pypdf",

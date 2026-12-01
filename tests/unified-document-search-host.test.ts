@@ -111,6 +111,8 @@ test('P1 mixed real documents: one generation, authentic locators, cache restart
       const stale=await e.search(request('АРХИВ-442'));
       assert.equal(stale.hits.some(hit=>hit.sourceId==='b11.pdf'),false);
       await e.whenIdle();
+      assert.equal(e.status().status,'degraded');
+      assert.equal(e.status().error,'EVIDENCE_INCOMPLETE');
       const markdown=await e.search(request('NOTE-447'));
       assert.ok(markdown.hits.some(hit=>hit.sourceId==='m11.md'));
       assert.notEqual(markdown.status,'failed');

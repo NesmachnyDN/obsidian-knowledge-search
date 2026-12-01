@@ -106,7 +106,7 @@ No production indexing, automatic fallback or changes to 02A metrics.
   [installed package inventory](full-cpu-installed-inventory.json).
   Linux x86_64 / CPython 3.12; PyTorch 2.14.1+cpu and torchvision 0.29.1+cpu,
   Docling IBM Models 4.0.4, Transformers 5.18.0, headless OpenCV 4.14.0.94.
-  Resolved 75 installed distributions; no CUDA/NVIDIA packages. Additional
+  Resolved 76 installed distributions; no CUDA/NVIDIA packages. Additional
   wheel budget 294,039,877 bytes (including 61,960,165 bytes OpenCV, required
   by the table predictor); model artifacts 317,123,044 bytes. The full isolated
   environment occupies about 1.4 GiB. Reserve 8 GiB free disk for installation,

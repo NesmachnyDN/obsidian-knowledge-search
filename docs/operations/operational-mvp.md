@@ -98,6 +98,7 @@ Check, in order:
 7. restart reuse and whether only affected sources are being reprocessed.
 
 One malformed or unsupported attachment must not block search over the remaining ready corpus. Do not hide incomplete coverage by removing a problematic source from acceptance data.
+`ATTACHMENT_UNAVAILABLE` means the attachment route itself is unavailable; document-specific failed/unsupported extraction with a live route is reported as `EVIDENCE_INCOMPLETE`. Both keep the index visibly degraded without misrepresenting the underlying cause.
 
 ## Zero cloud inference cost
 
