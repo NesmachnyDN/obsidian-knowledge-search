@@ -70,6 +70,20 @@ test('CLI validates actual host framing and distinguishes native degraded, faile
   assert.throws(()=>a.decode(JSON.stringify({apiVersion:1,ok:true,value:{}}),req));
   assert.throws(()=>a.parseArgs(['search','--vault','../private','--query','x']));
 });
+test('CLI accepts bounded Obsidian eval echoes before exactly one framed response',async()=>{
+  const a=await adapter(), req=a.requestFor(a.parseArgs(['search','--vault','synthetic','--query','ARCH-CLI']));
+  const ok={apiVersion:1,ok:true,value:assistantResponse(req.request,{...response([hit('a.md','ARCH-CLI')]),requestId:req.request.requestId},state,req.output)};
+  const frame='=> '+JSON.stringify(ok), echo='Received CLI command '+JSON.stringify(['eval','code=synthetic-private-diagnostic']);
+  assert.deepEqual(a.decode(echo+'\n'+echo+'\n'+frame+'\n',req),ok);
+  assert.deepEqual(a.decode(echo+'\r\n'+frame+'\r\n',req),ok);
+  assert.deepEqual(a.decode(JSON.stringify(ok),req),ok);
+  for(const invalid of [echo+'\n'+JSON.stringify(ok),echo+'\n'+frame+'\n'+frame,
+    echo+'\nprivate diagnostic\n'+frame, 'Received CLI command not-json\n'+frame,
+    'Received CLI command '+JSON.stringify(['open','file=private'])+'\n'+frame,
+    echo+'\n'+frame+'\n'+echo,echo+'\n=> '+JSON.stringify({...ok,value:{...ok.value,response:{...ok.value.response,requestId:'different-id'}}})])
+    assert.throws(()=>a.decode(invalid,req),/INVALID_RESPONSE/);
+  assert.throws(()=>a.decode('Received CLI command '+JSON.stringify(['eval','code='+('x'.repeat(16384))])+'\n'+frame,req),/TRANSPORT_OUTPUT_LIMIT/);
+});
 test('CLI transport failure emits only machine JSON and no raw diagnostic',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'oks-assistant-cli-test-'));
   try{
