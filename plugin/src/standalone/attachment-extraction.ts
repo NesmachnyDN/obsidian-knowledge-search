@@ -1,5 +1,5 @@
 /** Host-private source-only cache. No second index or implicit route admission. */
-import { lstat, readFile, unlink } from 'node:fs/promises';
+import { lstat, readFile, readlink, symlink, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { canonical, canonicalFrame } from '../advanced/protocol';
 import { parseExtractionFrame, EXTRACTION_MAX_RESPONSE, type ExtractionConfig, type ExtractionProfile,
@@ -8,7 +8,7 @@ import { verifyProvenance } from '../advanced/provenance';
 import { readAttachmentSource, type TrustedVaultRoot } from '../advanced/source';
 import { AdvancedIngestRunner } from '../advanced/runner';
 import { withPrivateDerivedDirectory } from '../advanced/private-directory';
-import { parseCanonical, persist, strictFile, syncDirectory } from '../advanced/storage';
+import { parseCanonical, syncDirectory } from '../advanced/storage';
 import { privateIndexPath } from './source';
 import { sourceOnlyRoute, isExtractionProfile, type AttachmentRoute } from './document-formats';
 import { hash, isDigest, isRecord, StandaloneError, validVaultRelativePath } from './contracts';
@@ -39,37 +39,37 @@ async function processStartTicks(pid:number):Promise<string|null>{
     return value;
   }catch(error){if((error as NodeJS.ErrnoException)?.code==='ENOENT')return null;throw error;}
 }
-const sameFile=(a:Awaited<ReturnType<typeof lstat>>,b:Awaited<ReturnType<typeof lstat>>):boolean=>
-  a.dev===b.dev&&a.ino===b.ino&&a.size===b.size&&a.mtimeMs===b.mtimeMs&&a.ctimeMs===b.ctimeMs;
+const sameLink=(a:Awaited<ReturnType<typeof lstat>>,b:Awaited<ReturnType<typeof lstat>>):boolean=>
+  a.isSymbolicLink()&&b.isSymbolicLink()&&a.dev===b.dev&&a.ino===b.ino
+    &&a.uid===b.uid&&a.mtimeMs===b.mtimeMs&&a.ctimeMs===b.ctimeMs;
 async function acquireCacheLock(dir:string):Promise<string>{
   const lock=join(dir,'write-lock'),startTicks=await processStartTicks(process.pid);
   if(startTicks===null)throw new StandaloneError('INDEX_UNAVAILABLE');
-  const payload=Buffer.from(canonical({pid:process.pid,schema:LOCK_SCHEMA,startTicks}),'utf8');
-  try{await persist(lock,payload);}
-  catch(error){
-    if((error as NodeJS.ErrnoException)?.code!=='EEXIST')throw error;
-    const uid=process.getuid?.();if(uid===undefined)return corrupt();
-    let before:Awaited<ReturnType<typeof lstat>>,observed:Buffer;
-    try{before=await lstat(lock);observed=await strictFile(lock,1024,uid);}
-    catch{return corrupt();}
-    let owner:unknown;try{owner=parseCanonical(observed);}catch{return corrupt();}
-    if(!lockRecord(owner))return corrupt();
-    let live:string|null;
-    try{live=await processStartTicks(owner.pid);}
-    catch{throw new StandaloneError('INDEX_UNAVAILABLE');}
-    if(live===owner.startTicks)throw new StandaloneError('INDEX_UNAVAILABLE');
-    let after:Awaited<ReturnType<typeof lstat>>,currentBytes:Buffer;
-    try{after=await lstat(lock);currentBytes=await strictFile(lock,1024,uid);}
-    catch{throw new StandaloneError('INDEX_UNAVAILABLE');}
-    if(!sameFile(before,after)||Buffer.compare(observed,currentBytes)!==0)
-      throw new StandaloneError('INDEX_UNAVAILABLE');
-    try{await unlink(lock);await syncDirectory(dir);await persist(lock,payload);}
-    catch(retry){
-      if((retry as NodeJS.ErrnoException)?.code==='EEXIST')throw new StandaloneError('INDEX_UNAVAILABLE');
-      throw retry;
-    }
-  }
-  await syncDirectory(dir);return lock;
+  const payload=canonical({pid:process.pid,schema:LOCK_SCHEMA,startTicks});
+  const publish=async():Promise<boolean>=>{
+    try{await symlink(payload,lock);await syncDirectory(dir);return true;}
+    catch(error){if((error as NodeJS.ErrnoException)?.code==='EEXIST')return false;throw error;}
+  };
+  if(await publish())return lock;
+  const uid=process.getuid?.();if(uid===undefined)return corrupt();
+  let before:Awaited<ReturnType<typeof lstat>>,observed:string;
+  try{before=await lstat(lock);observed=await readlink(lock);}
+  catch{return corrupt();}
+  if(!before.isSymbolicLink()||before.uid!==uid||before.nlink!==1)return corrupt();
+  let owner:unknown;try{owner=parseCanonical(Buffer.from(observed,'utf8'));}catch{return corrupt();}
+  if(!lockRecord(owner))return corrupt();
+  let live:string|null;
+  try{live=await processStartTicks(owner.pid);}
+  catch{throw new StandaloneError('INDEX_UNAVAILABLE');}
+  if(live===owner.startTicks)throw new StandaloneError('INDEX_UNAVAILABLE');
+  let after:Awaited<ReturnType<typeof lstat>>,current:string;
+  try{after=await lstat(lock);current=await readlink(lock);}
+  catch{throw new StandaloneError('INDEX_UNAVAILABLE');}
+  if(!sameLink(before,after)||current!==observed)throw new StandaloneError('INDEX_UNAVAILABLE');
+  try{await unlink(lock);await syncDirectory(dir);}
+  catch{throw new StandaloneError('INDEX_UNAVAILABLE');}
+  if(!await publish())throw new StandaloneError('INDEX_UNAVAILABLE');
+  return lock;
 }
 
 export function attachmentRoute(path:string):AttachmentRoute|null{
