@@ -4,7 +4,7 @@ import unittest
 
 from engine.document_limits import SCOPED_READER_HARD_MAX, source_bytes
 from engine.extraction import (DOCX, OCR, PDF, PILOT_LIMITS, SCALE_EXPERIMENT_V1,
-                               DOCX_OPERATIONAL_LIMITS, PDF_OPERATIONAL_LIMITS, extract_verified)
+                               DOCX_OPERATIONAL_LIMITS, PDF_OPERATIONAL_LIMITS, extract_verified, _docx_relationship_is_inert)
 from engine.practical_ooxml import MAX_ENTRIES, MAX_EXPANDED
 from engine.scope import Source
 from benchmarks.multiformat.scale_fixtures import CASES,rows
@@ -24,6 +24,14 @@ class ScaleProbeTest(unittest.TestCase):
         self.assertEqual(DOCX_OPERATIONAL_LIMITS.zip_entries, 1024)
         self.assertEqual(DOCX_OPERATIONAL_LIMITS.zip_expanded, 128 * 1024**2)
         self.assertEqual((MAX_ENTRIES, MAX_EXPANDED), (1024, 128 * 1024**2))
+    def test_docx_external_hyperlink_is_inert_but_active_external_relationships_remain_rejected(self):
+        prefix = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+        self.assertTrue(_docx_relationship_is_inert('External', prefix + 'hyperlink'))
+        self.assertTrue(_docx_relationship_is_inert('', prefix + 'image'))
+        for relationship_type in ('image', 'attachedTemplate', 'oleObject', 'unknown-active-kind'):
+            with self.subTest(relationship_type=relationship_type):
+                self.assertFalse(_docx_relationship_is_inert('External', prefix + relationship_type))
+
     def test_existing_limit_and_no_implicit_expansion(self):
         raw=b'x'*(PILOT_LIMITS.input_bytes+1)
         source=Source(raw,sha256(raw).hexdigest())

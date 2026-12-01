@@ -5,6 +5,8 @@ import sys
 import tempfile
 import time
 import unittest
+import io
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
@@ -73,3 +75,33 @@ class ExtractionWorkerTests(unittest.TestCase):
                 reader.read(self.path.name,65536)
         finally:
             reader.close()
+
+    def test_persistent_worker_reuses_verified_runtime_identity_but_not_source_preflight(self):
+        identity={'buildId':'b'*64,'runtimeId':'c'*64}
+        req=dict(self.req,**identity)
+        def parse(source,path,profile):
+            return ParsedDocument(path,source.digest,'empty',(),extraction_profile=profile)
+        worker._SESSION_IDENTITY=None
+        self.addCleanup(setattr,worker,'_SESSION_IDENTITY',None)
+        with patch.object(worker,'resource_preflight') as preflight, \
+                patch('engine.runtime_identity.extraction_identity',return_value=identity) as runtime, \
+                patch('engine.extraction.extract_verified',side_effect=parse):
+            first=worker.extract_document(req)
+            second=worker.extract_document(dict(req,requestId='b'*48))
+        self.assertEqual((first['status'],second['status']),('empty','empty'))
+        self.assertEqual(runtime.call_count,1)
+        self.assertEqual(preflight.call_count,2)
+
+    def test_sequential_frames_repeat_resource_preflight_and_correlate(self):
+        second=dict(self.req,requestId='b'*48)
+        stdin=SimpleNamespace(buffer=io.BytesIO(wire.encode(self.req)+wire.encode(second)))
+        stdout=SimpleNamespace(buffer=io.BytesIO())
+        def parse(source,path,profile):
+            return ParsedDocument(path,source.digest,'empty',(),extraction_profile=profile)
+        with patch.object(worker.sys,'stdin',stdin),patch.object(worker.sys,'stdout',stdout), \
+                patch.object(worker,'resource_preflight') as preflight, \
+                patch('engine.extraction.extract_verified',side_effect=parse):
+            self.assertEqual(worker.main(),0)
+        replies=[wire.decode(line+b'\n') for line in stdout.buffer.getvalue().splitlines()]
+        self.assertEqual([value['requestId'] for value in replies],[self.req['requestId'],second['requestId']])
+        self.assertEqual(preflight.call_count,2)

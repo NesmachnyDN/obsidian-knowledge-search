@@ -8,10 +8,11 @@ import { canonical } from '../advanced/protocol';
 import type { ExtractionConfig } from '../advanced/extraction-protocol';
 import type { TrustedVaultRoot } from '../advanced/source';
 import { AdvancedIngestRunner } from '../advanced/runner';
+import type { SegmentedAttachmentSource } from './segmented-generation';
 
 export type AttachmentPort=Readonly<{
   parse(path:string,raw:Uint8Array,authority:AttachmentAuthority,signal:AbortSignal):Promise<AttachmentSourceVersion>;
-  verify(doc:AttachmentSourceVersion,raw:Uint8Array,authority:AttachmentAuthority):Promise<void>;
+  verify(doc:AttachmentSourceVersion|SegmentedAttachmentSource,raw:Uint8Array,authority:AttachmentAuthority):Promise<void>;
   close():Promise<void>;
 }>;
 export function createAttachmentPort(root:TrustedVaultRoot,pluginId:string,config:ExtractionConfig,
@@ -50,10 +51,13 @@ export function createAttachmentPort(root:TrustedVaultRoot,pluginId:string,confi
     async verify(doc,raw,authority){
       const id=identity(doc.sourceId);
       if(canonical(id)!==canonical(doc.attachmentIdentity))throw new StandaloneError('INDEX_INCOMPATIBLE');
-      const result=await cache.resolveCurrent(doc.sourceId,id,guard(authority),{
-        extract:async()=>{throw new StandaloneError('INDEX_UNAVAILABLE');}
-      },true);
-      if(canonical(attachmentDocument(result.value,root.id,raw))!==canonical(doc))
+      const observed=await cache.verifyObserved(doc.sourceId,id,raw,guard(authority));
+      if(observed.sha256!==doc.sha256||observed.reply.status!==doc.extractionStatus)
+        throw new StandaloneError('EVIDENCE_INCOMPLETE');
+      // Unsegmented callers (navigation during a just-built generation) retain
+      // the historical full projection check. Segmented search authenticates
+      // individual immutable evidence records in its store instead.
+      if(!('segmented' in doc)&&canonical(attachmentDocument(observed,root.id,raw))!==canonical(doc))
         throw new StandaloneError('EVIDENCE_INCOMPLETE');
     },
     async close(){closed=true;await runner.stop();},
@@ -65,29 +69,40 @@ export function createAttachmentPort(root:TrustedVaultRoot,pluginId:string,confi
 export function createVerifiedAttachmentPort(root:TrustedVaultRoot,pluginId:string,
   config:ExtractionConfig,runner=new AdvancedIngestRunner()):AttachmentPort{
   const exact=Object.freeze({...config});
-  let port:AttachmentPort|undefined,closed=false,failed=false;
+  let port:AttachmentPort|undefined,closed=false,failed=false,admission:Promise<AttachmentPort>|undefined;
+  const admit=(authority:AttachmentAuthority,signal?:AbortSignal,path?:string):Promise<AttachmentPort>=>{
+    const live=()=>!closed&&!failed&&!signal?.aborted&&authority.current()&&(!path||authority.allows(path));
+    if(port)return live()?Promise.resolve(port):Promise.reject(new StandaloneError('SOURCE_CHANGED'));
+    if(!live())return Promise.reject(new StandaloneError('ATTACHMENT_UNAVAILABLE'));
+    if(admission)return admission.then(value=>live()?value:Promise.reject(new StandaloneError('SOURCE_CHANGED')));
+    let drain:Promise<void>|undefined;
+    const retire=()=>{drain??=runner.stop();void drain.catch(()=>{});};
+    signal?.addEventListener('abort',retire,{once:true});
+    admission=(async()=>{
+      try{
+        const identity=await runner.verifyExtractionRuntime(exact);
+        if(!live())throw new StandaloneError('SOURCE_CHANGED');
+        const created=createAttachmentPort(root,pluginId,exact,identity.buildId,identity.runtimeId,runner,true);
+        port=created;return created;
+      }catch(error){if(!signal?.aborted&&!closed&&authority.current())failed=true;throw error;}
+      finally{signal?.removeEventListener('abort',retire);if(drain)await drain;}
+    })();
+    void admission.finally(()=>{admission=undefined;}).catch(()=>{});
+    return admission;
+  };
   return Object.freeze({
     async parse(path,raw,authority,signal){
       if(closed||failed||signal.aborted||!authority.current()||!authority.allows(path))
         throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
-      if(!port){
-        let drain:Promise<void>|undefined;
-        const retire=()=>{drain??=runner.stop();void drain.catch(()=>{});};
-        signal.addEventListener('abort',retire,{once:true});
-        try{
-          const identity=await runner.verifyExtractionRuntime(exact);
-          if(closed||signal.aborted||!authority.current()||!authority.allows(path))
-            throw new StandaloneError('SOURCE_CHANGED');
-          port=createAttachmentPort(root,pluginId,exact,identity.buildId,identity.runtimeId,runner,true);
-        }catch(error){if(!signal.aborted&&!closed)failed=true;throw error;}
-        finally{signal.removeEventListener('abort',retire);if(drain)await drain;}
-      }
-      return port.parse(path,raw,authority,signal);
+      const current=await admit(authority,signal,path);
+      return current.parse(path,raw,authority,signal);
     },
     async verify(doc,raw,authority){
-      if(closed||!port)throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
-      await port.verify(doc,raw,authority);
+      if(closed||failed||!authority.current()||!authority.allows(doc.sourceId))
+        throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
+      const current=await admit(authority,undefined,doc.sourceId);
+      await current.verify(doc,raw,authority);
     },
-    async close(){closed=true;if(port)await port.close();else await runner.stop();},
+    async close(){closed=true;await runner.stop();if(port)await port.close();await admission?.catch(()=>{});},
   });
 }

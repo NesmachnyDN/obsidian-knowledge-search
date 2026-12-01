@@ -125,7 +125,7 @@ test('P1.1b incompatible or unknown writer and symlinked key refused',async()=>{
     await assert.rejects(cache.resolveCurrent('a.pdf',identity(),authority,extractor));
   });
 });
-test('P1.1b wrong root, malformed reply and failed extraction never reused',async()=>{
+test('P1.5 wrong root is refused and unchanged deterministic failure is reused until retry window',async()=>{
   await fixture(async(root,cache)=>{
     await assert.rejects(cache.resolveCurrent('a.pdf',identity(),authority,{extract:async input=>{
       const reply=empty(root,input);reply.source!.scopeId=hash('foreign');return reply;
@@ -134,7 +134,7 @@ test('P1.1b wrong root, malformed reply and failed extraction never reused',asyn
     const failed:AttachmentExtractor={extract:async()=>{calls++;return {protocolVersion:5,requestId:'a'.repeat(48),
       operation:'extract',status:'failed',source:null,error:'EXTRACTION_FAILED'};}};
     assert.equal((await cache.resolveCurrent('a.pdf',identity(),authority,failed)).value.reply.status,'failed');
-    assert.equal((await cache.resolveCurrent('a.pdf',identity(),authority,failed)).route,'extract');
-    assert.equal(calls,2);
+    assert.equal((await cache.resolveCurrent('a.pdf',identity(),authority,failed)).route,'cache');
+    assert.equal(calls,1,'restart/reconcile must not reinvoke a deterministic failure for unchanged bytes');
   });
 });

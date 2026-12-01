@@ -1,4 +1,4 @@
-"""One-shot extraction-only v5 worker, independent of tokenizer and models."""
+"""Sequential extraction-only v5 worker, independent of tokenizer and models."""
 from __future__ import annotations
 
 import contextlib
@@ -41,6 +41,23 @@ def request(value: dict) -> dict:
     return value
 
 
+_SESSION_IDENTITY = None
+
+
+def session_identity():
+    """Verify the loaded extraction runtime once per bounded worker process.
+
+    A persistent worker cannot change its already-loaded runtime between requests;
+    source/scope/deadline/resource checks are still repeated for every document.
+    Failed identity verification is never cached.
+    """
+    global _SESSION_IDENTITY
+    if _SESSION_IDENTITY is None:
+        from engine.runtime_identity import extraction_identity
+        _SESSION_IDENTITY = extraction_identity()
+    return _SESSION_IDENTITY
+
+
 def response(req: dict, status: str, source=None, error=None) -> dict:
     return {"protocolVersion": VERSION, "requestId": req["requestId"], "operation": "extract",
             "status": status, "source": source, "error": error}
@@ -57,8 +74,7 @@ def extract_document(value: dict) -> dict:
         if not time.time_ns() // 1_000_000 < deadline <= time.time_ns() // 1_000_000 + 120_000:
             raise TimeoutError("deadline")
         if "buildId" in req:
-            from engine.runtime_identity import extraction_identity
-            actual = extraction_identity()
+            actual = session_identity()
             if any(actual[k] != req[k] for k in ("buildId", "runtimeId")):
                 return response(req, "failed", error="ADVANCED_RESOURCE_REFUSED")
             check_deadline(deadline)
@@ -109,8 +125,7 @@ def identity_request(req):
         deadline = req["deadlineUnixMs"]
         if not time.time_ns() // 1_000_000 < deadline <= time.time_ns() // 1_000_000 + 120_000:
             return result
-        from engine.runtime_identity import extraction_identity
-        identity = extraction_identity()
+        identity = session_identity()
         check_deadline(deadline)
         return {**result, **identity, "status": "ok"}
     except Exception:
@@ -118,18 +133,26 @@ def identity_request(req):
 
 
 def main() -> int:
-    try:
-        req = wire.decode(sys.stdin.buffer.readline(wire.MAX_REQUEST + 1))
-        if req.get("operation") != "identity":
-            request(req)
-    except (ValueError, KeyError, TypeError, OverflowError, AttributeError):
-        return 2
-    try:
-        sys.stdout.buffer.write(wire.encode(identity_request(req) if req.get("operation") == "identity" else extract_document(req), 1024 if req.get("operation") == "identity" else wire.SOURCE_ONLY_MAX_RESPONSE))
-        sys.stdout.buffer.flush()
-    except (ValueError, OSError):
-        return 3
-    return 0
+    while True:
+        try:
+            frame = sys.stdin.buffer.readline(wire.MAX_REQUEST + 1)
+            if not frame:
+                return 0
+            req = wire.decode(frame)
+            if req.get("operation") != "identity":
+                request(req)
+        except (ValueError, KeyError, TypeError, OverflowError, AttributeError):
+            return 2
+        try:
+            reply = identity_request(req) if req.get("operation") == "identity" else extract_document(req)
+            maximum = 1024 if req.get("operation") == "identity" else wire.SOURCE_ONLY_MAX_RESPONSE
+            sys.stdout.buffer.write(wire.encode(reply, maximum))
+            sys.stdout.buffer.flush()
+            # Do not retain a request, projected evidence, or source-backed
+            # response between newline-delimited exchanges.
+            del req, reply, frame
+        except (ValueError, OSError):
+            return 3
 
 
 if __name__ == "__main__":

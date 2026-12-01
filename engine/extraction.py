@@ -55,6 +55,13 @@ def operational_limits(profile: str) -> NativeLimits:
     raise ValueError('no native operational limits')
 
 
+def _docx_relationship_is_inert(target_mode, relationship_type):
+    """External hyperlinks are inert metadata; other external OOXML relationships are active/untrusted."""
+    if str(target_mode).casefold() != 'external':
+        return True
+    return str(relationship_type).rsplit('/', 1)[-1].casefold() == 'hyperlink'
+
+
 def _docx_preflight(data, limits=PILOT_LIMITS):
     from defusedxml.ElementTree import fromstring
 
@@ -88,8 +95,15 @@ def _docx_preflight(data, limits=PILOT_LIMITS):
                 raise ValueError('docx expanded size mismatch')
             if name.endswith('.rels'):
                 root = fromstring(archive.read(item))
-                if any(e.get('TargetMode', '').casefold() == 'external' for e in root):
-                    raise ValueError('external document relationship')
+                for relationship in root:
+                    if relationship.get('TargetMode', '').casefold() != 'external':
+                        continue
+                    # Hyperlinks are inert authored metadata for the local DOCX extractor.
+                    # They are not dereferenced and therefore do not grant any network
+                    # capability. External templates, images, OLE and unknown relationship
+                    # kinds remain rejected before document conversion.
+                    if not _docx_relationship_is_inert(relationship.get('TargetMode', ''), relationship.get('Type', '')):
+                        raise ValueError('external active document relationship')
             if name.endswith('vbaProject.bin'):
                 raise ValueError('active document content')
         if 'word/document.xml' not in names or '[Content_Types].xml' not in names:

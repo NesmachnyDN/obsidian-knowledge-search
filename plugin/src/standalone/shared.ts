@@ -1,7 +1,7 @@
 export const SCHEMA = 'oks-04a-markdown-v1';
 export const PROTOCOL = 2;
 export const BOUNDS = Object.freeze({
-  // P1.5 measured envelope covers 3,588 scoped sources with >2x source-count headroom.
+  // P1.5 measured envelope covers 3,610 scoped sources with >2x source-count headroom.
   // These are independently bounded admission limits, not a promise to retain
   // every byte of an arbitrarily large corpus in memory.  Format adapters keep
   // their own page/archive/XML/item limits below.
@@ -17,7 +17,7 @@ export const BOUNDS = Object.freeze({
   // while remaining well below the supervised 4 GiB worker ceiling.
   generationBytes: 256 * 1024 * 1024, practicalGenerationBytes: 2 * 1024 * 1024 * 1024,
   queryBytes: 512, limit: 50, predicates: 32, propertyBytes: 128,
-  termsPerQuery: 64, indexedTermsPerBlock: 512, listItems: 64,
+  termsPerQuery: 64, indexedTermsPerBlock: 8192, listItems: 64,
 });
 
 export class StandaloneError extends Error {

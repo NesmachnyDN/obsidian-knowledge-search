@@ -6,7 +6,7 @@ OKS is a planned local-first hybrid search and retrieval plugin for Obsidian, de
 
 ## Project status
 
-Pre-alpha. Standalone Markdown lexical indexing, search UI, a release-shaped package candidate and canonical opt-in advanced ingestion have landed in `develop`; this does **not** imply final MVP acceptance or a production-ready AI API. The mandatory base is **Obsidian + OKS plugin only**, with autonomous offline text-occurrence/Properties search and without additional software, network or manual runtime setup. The revised AI-provider requirements are documented in ADR-0015; implementation and acceptance remain separately gated.
+Operational MVP candidate. Standalone local lexical indexing and search cover Markdown plus the accepted practical PDF, DOCX, XLSX, PPTX, ArchiMate, CSV and TXT profiles through one evidence pipeline; this does **not** imply OCR, semantic search, cloud inference or a production-ready AI API. The mandatory base is **Obsidian + OKS plugin only**, with autonomous offline text-occurrence/Properties search and without additional software, network or manual runtime setup. The revised AI-provider requirements are documented in ADR-0015; implementation and acceptance remain separately gated.
 
 ## Goals
 
@@ -67,3 +67,5 @@ MIT for repository code; third-party libraries and model artifacts retain their 
 ## Planned multi-format document profile
 
 [ADR-0017](docs/adr/0017-extensible-multiformat-extraction.md) and OKS-06G target actual searchable contents of Office (legacy and modern), PDF, Visio VSDX, draw.io, Mermaid/UML, images with local OCR, Outlook MSG, Markdown and TXT. A reviewed extensible extractor registry shares canonical evidence, local indexes and managed runtime; no custom preview required. This is a future full-document profile, not a current format-support claim.
+
+Operational deployment and rollback: [Operational MVP runbook](docs/operations/operational-mvp.md).

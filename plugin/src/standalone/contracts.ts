@@ -80,7 +80,7 @@ export function validPath(path: unknown): path is string {
 export function validDocumentPath(path: unknown): path is string {
   return validVaultRelativePath(path) && (validPath(path) || attachmentFormat(path) !== null);
 }
-export function markdownGeneration(value:IndexGeneration):boolean {
+export function markdownGeneration(value:{schemaVersion:GenerationSchema;documents:readonly {sourceType:string}[]}):value is IndexGeneration {
   return value.schemaVersion===SCHEMA && value.documents.every(doc=>doc.sourceType==='markdown');
 }
 function scalar(value: unknown): value is Scalar {

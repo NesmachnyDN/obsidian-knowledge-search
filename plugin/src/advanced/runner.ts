@@ -14,6 +14,7 @@ import { canonicalFrame, IngestError, INGEST_VERSION, MAX_REQUEST, MAX_RESPONSE,
   type IngestProfile } from './protocol';
 import type { IngestionConfig } from '../search/settings';
 import type { TrustedVaultRoot } from './source';
+import { ExtractionSession } from './extraction-session';
 
 const exec = promisify(execFile);
 const UNIT_LIMIT = 120000;
@@ -21,11 +22,13 @@ const MAX_STDERR = 16384;
 const RESOURCE_MEMORY = 4 * 1024 ** 3;
 const FREE_RESERVE = (5 * 1024 ** 3) / 2;
 const FREE_DISK = 1024 ** 3;
-const PROPERTIES = [
+const BASE_PROPERTIES = [
   'MemoryMax=4G','MemorySwapMax=0','CPUQuota=200%','TasksMax=64',
-  'KillMode=control-group','RuntimeMaxSec=120s','TimeoutStopSec=1s',
+  'KillMode=control-group','TimeoutStopSec=1s',
   'RestrictAddressFamilies=AF_UNIX','NoNewPrivileges=yes',
 ];
+const PROPERTIES = [...BASE_PROPERTIES,'RuntimeMaxSec=120s'];
+const EXTRACTION_PROPERTIES = [...BASE_PROPERTIES,'RuntimeMaxSec=300s'];
 const WHITELIST_ENV = ['XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS'] as const;
 const localEnv = (): NodeJS.ProcessEnv => {
   const env: NodeJS.ProcessEnv = {
@@ -75,8 +78,10 @@ async function resourceAdmission(): Promise<void> {
 
 type Job = { unit:string; controller:AbortController; child?:ChildProcessWithoutNullStreams;
   stopPromise?: Promise<void>; retired?:boolean };
+type ExtractionOwner={job:Job;session:ExtractionSession;interpreter:string;entry:string};
 export class AdvancedIngestRunner {
   private running?: Job;
+  private extraction?:ExtractionOwner;
   private poison = false;
   private failedOwner?: Job;
   readonly maxResponseBytes = MAX_RESPONSE;
@@ -102,12 +107,49 @@ export class AdvancedIngestRunner {
   /** Same physical admission slot and retirement owner, but no tokenizer or model. */
   async extract(config:ExtractionConfig,root:TrustedVaultRoot,sourcePath:string,
     sha256:string,profileId:ExtractionProfile,deadlineMs=UNIT_LIMIT,identity?:RuntimeIdentity):Promise<ExtractionReply> {
-    return this.runDocument(config,deadlineMs,()=>{
+    if(this.poison)throw new IngestError('ADVANCED_UNAVAILABLE');
+    if(this.running)throw new IngestError('ADVANCED_BUSY');
+    if(!config.enabled)throw new IngestError('ADVANCED_UNAVAILABLE');
+    if(!Number.isSafeInteger(deadlineMs)||deadlineMs<100||deadlineMs>UNIT_LIMIT)
+      throw new IngestError('ADVANCED_RESOURCE_REFUSED');
+    let owner=this.extraction;
+    let slot=owner?.job??this.extractionJob();
+    this.running=slot;
+    try{
+      if(owner?.session.failure){
+        const failure=owner.session.failure;
+        const retired=owner;await this.retireExtraction(retired);
+        owner=undefined;
+        throw failure;
+      }
+      if(owner&&(owner.interpreter!==config.interpreter||owner.entry!==config.entry
+          ||!owner.session.canStart(deadlineMs+5000))){
+        const retired=owner;await this.retireExtraction(retired);
+        owner=undefined;slot=this.extractionJob();this.running=slot;
+      }
+      try{
+        // Preserve the existing host/path admission on every request.  The
+        // worker independently repeats its resource preflight inside the unit.
+        await resourceAdmission();await checkedPath(config.interpreter,true);await checkedPath(config.entry,false);
+      }catch{throw new IngestError('ADVANCED_RESOURCE_REFUSED');}
+      if(owner?.job.controller.signal.aborted)throw new IngestError('ADVANCED_CANCELLED');
+      if(!owner){
+        owner=this.startExtractionSession(config,slot);this.extraction=owner;
+      }
       const request:ExtractionRequest={protocolVersion:EXTRACTION_VERSION,operation:'extract',
         requestId:randomBytes(24).toString('hex'),rootPath:root.path,scopeId:root.id,
         sourcePath,expectedSha256:sha256,profileId,deadlineUnixMs:Date.now()+deadlineMs,...identity};
-      return {payload:extractionRequest(request),parse:(b:Buffer)=>parseExtractionFrame(b,request)};
-    },EXTRACTION_MAX_RESPONSE);
+      const reply=await owner.session.exchange(extractionRequest(request),
+        b=>parseExtractionFrame(b,request),deadlineMs+5000,EXTRACTION_MAX_RESPONSE,owner.job.controller.signal);
+      if(owner.job.retired||owner.job.controller.signal.aborted)throw new IngestError('ADVANCED_CANCELLED');
+      return reply;
+    }catch(error){
+      if(owner&&(owner.job.child||owner.job.retired||owner.job.controller.signal.aborted)){
+        try{await this.retireExtraction(owner);}catch{this.poison=true;throw new IngestError('ADVANCED_UNAVAILABLE');}
+      }
+      if(error instanceof IngestError)throw error;
+      throw new IngestError('ADVANCED_UNAVAILABLE');
+    }finally{if(this.running===slot)this.running=undefined;}
   }
   /** No Vault path or original bytes enter the runtime preflight. */
   async verifyExtractionRuntime(config:ExtractionConfig,deadlineMs=UNIT_LIMIT):Promise<RuntimeIdentity>{
@@ -124,6 +166,8 @@ export class AdvancedIngestRunner {
     if (!config.enabled) throw new IngestError('ADVANCED_UNAVAILABLE');
     if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 100 || deadlineMs > UNIT_LIMIT)
       throw new IngestError('ADVANCED_RESOURCE_REFUSED');
+    await this.retireIdleExtraction();
+    if(this.poison)throw new IngestError('ADVANCED_UNAVAILABLE');
     const job: Job = {unit:'oks-ingest-'+randomBytes(12).toString('hex')+'.service',
       controller:new AbortController()};
     this.running=job;
@@ -169,6 +213,7 @@ export class AdvancedIngestRunner {
     if(this.poison)throw new ModelError('MODEL_UNAVAILABLE');
     if(this.running)throw new ModelError('MODEL_BUSY');
     if(!config.enabled)throw new ModelError('MODEL_UNAVAILABLE');
+    try{await this.retireIdleExtraction();}catch{throw new ModelError('MODEL_UNAVAILABLE');}
     const job:Job={unit:'oks-ingest-'+randomBytes(12).toString('hex')+'.service',
       controller:new AbortController()};
     this.running=job;
@@ -249,6 +294,31 @@ export class AdvancedIngestRunner {
       child.stdin.end(payload);
     });
   }
+  private extractionJob():Job{
+    return {unit:'oks-ingest-'+randomBytes(12).toString('hex')+'.service',controller:new AbortController()};
+  }
+  private startExtractionSession(config:ExtractionConfig,job:Job):ExtractionOwner{
+    const argv=['--user','--quiet','--collect','--wait','--pipe','--service-type=exec',
+      '--unit='+job.unit,...EXTRACTION_PROPERTIES.map(p=>'--property='+p),
+      ...['HF_HUB_OFFLINE','TRANSFORMERS_OFFLINE','HF_DATASETS_OFFLINE'].map(k=>'--setenv='+k+'=1'),
+      '--setenv=OMP_NUM_THREADS=2','--setenv=OMP_THREAD_LIMIT=2',
+      '--',config.interpreter,'-I','-B',config.entry];
+    const child=spawn('/usr/bin/systemd-run',argv,{shell:false,detached:true,env:localEnv(),stdio:['pipe','pipe','pipe']});
+    job.child=child;
+    return {job,session:new ExtractionSession(child),interpreter:config.interpreter,entry:config.entry};
+  }
+  private async retireExtraction(owner:ExtractionOwner):Promise<void>{
+    owner.session.retire();
+    try{await this.cancelJob(owner.job);}
+    finally{if(this.extraction===owner&&!this.poison)this.extraction=undefined;}
+  }
+  private async retireIdleExtraction():Promise<void>{
+    const owner=this.extraction;if(!owner)return;
+    if(this.running)throw new IngestError('ADVANCED_BUSY');
+    this.running=owner.job;
+    try{await this.retireExtraction(owner);}
+    finally{if(this.running===owner.job)this.running=undefined;}
+  }
   private async cancelJob(job:Job): Promise<void> {
     job.retired=true;
     if (job.stopPromise) return job.stopPromise;
@@ -298,7 +368,8 @@ export class AdvancedIngestRunner {
     return job.stopPromise;
   }
   async stop(): Promise<void> {
-    const job=this.running??this.failedOwner;
+    const owner=this.extraction;
+    const job=this.running??owner?.job??this.failedOwner;
     // A rejected shutdown is not evidence that an old cgroup disappeared.
     // Preserve the failed concrete owner and reject every ownership transfer.
     if (!job) {
@@ -306,8 +377,10 @@ export class AdvancedIngestRunner {
       return;
     }
     job.retired=true;
+    if(owner?.job===job)owner.session.retire();
     try { job.controller.abort(); }
     finally { await this.cancelJob(job); }
+    if(owner?.job===job&&!this.poison)this.extraction=undefined;
     if(this.poison)throw new IngestError('ADVANCED_UNAVAILABLE');
   }
 }

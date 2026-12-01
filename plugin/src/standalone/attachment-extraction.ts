@@ -11,7 +11,7 @@ import { withPrivateDerivedDirectory } from '../advanced/private-directory';
 import { persist, syncDirectory } from '../advanced/storage';
 import { privateIndexPath } from './source';
 import { sourceOnlyRoute, isExtractionProfile, type AttachmentRoute } from './document-formats';
-import { isDigest, isRecord, StandaloneError, validVaultRelativePath } from './contracts';
+import { hash, isDigest, isRecord, StandaloneError, validVaultRelativePath } from './contracts';
 import { AttachmentCacheStorage } from './attachment-cache-storage';
 export type { AttachmentRoute } from './document-formats';
 
@@ -19,7 +19,8 @@ const IDENTITY_SCHEMA='oks-p1-attachment-cache-v1' as const;
 export type AttachmentAuthority=Readonly<{current():boolean;allows(path:string):boolean}>;
 export type AttachmentIdentity=Readonly<{schema:typeof IDENTITY_SCHEMA;profileId:ExtractionProfile;
   optionsDigest:string;buildId:string;runtimeId:string}>;
-export type CachedExtraction=Readonly<{sourceId:string;sha256:string;identity:AttachmentIdentity;reply:ExtractionReply}>;
+export type ExtractionRetry=Readonly<{kind:'deterministic-failure';attempts:number;retryAfterUnixMs:number;error:string}>;
+export type CachedExtraction=Readonly<{sourceId:string;sha256:string;identity:AttachmentIdentity;reply:ExtractionReply;retry?:ExtractionRetry}>;
 export type AttachmentExtractor=Readonly<{extract(input:Readonly<{sourceId:string;sha256:string;profileId:ExtractionProfile}>):Promise<ExtractionReply>}>;
 const absent=(e:unknown)=>((e as NodeJS.ErrnoException)?.code==='ENOENT');
 const corrupt=():never=>{throw new StandaloneError('INDEX_CORRUPT');};
@@ -40,9 +41,15 @@ function validIdentity(value:unknown):value is AttachmentIdentity{
     &&isExtractionProfile(value.profileId)&&[value.optionsDigest,value.buildId,value.runtimeId].every(isDigest);
 }
 function cached(value:unknown,path:string):CachedExtraction{
-  if(!isRecord(value)||Object.keys(value).length!==4||value.sourceId!==path||!isDigest(value.sha256)
+  if(!isRecord(value)||![4,5].includes(Object.keys(value).length)||value.sourceId!==path||!isDigest(value.sha256)
     ||!validIdentity(value.identity)||attachmentRoute(path)?.profileId!==value.identity.profileId
-    ||!isRecord(value.reply)||!['ok','partial','empty'].includes(String(value.reply.status)))return corrupt();
+    ||!isRecord(value.reply)||!['ok','partial','empty','failed','unsupported'].includes(String(value.reply.status)))return corrupt();
+  const failed=value.reply.status==='failed'||value.reply.status==='unsupported';
+  if(failed!==Object.hasOwn(value,'retry'))return corrupt();
+  if(failed&&(!isRecord(value.retry)||Object.keys(value.retry).length!==4||value.retry.kind!=='deterministic-failure'
+    ||!Number.isSafeInteger(value.retry.attempts)||Number(value.retry.attempts)<1||Number(value.retry.attempts)>32
+    ||!Number.isSafeInteger(value.retry.retryAfterUnixMs)||Number(value.retry.retryAfterUnixMs)<0
+    ||typeof value.retry.error!=='string'||value.retry.error!==value.reply.error))return corrupt();
   return value as CachedExtraction;
 }
 function strictReply(root:TrustedVaultRoot,entry:CachedExtraction,bytes:Uint8Array):ExtractionReply{
@@ -61,7 +68,7 @@ export class AttachmentExtractionCache{
   private busy=false;
   readonly dir:string;
   private readonly storage:AttachmentCacheStorage;
-  constructor(private readonly root:TrustedVaultRoot,pluginId:string){
+  constructor(private readonly root:TrustedVaultRoot,pluginId:string,private readonly now:()=>number=Date.now){
     this.root=Object.freeze({...root});
     this.dir=join(dirname(privateIndexPath(root.path,root.id,pluginId)),'attachment-extraction');
     this.storage=new AttachmentCacheStorage(root.id);
@@ -85,7 +92,8 @@ export class AttachmentExtractionCache{
           const hit=raw===null?null:cached(raw,path);
           const fresh=async()=>{current(authority,path);const actual=await readAttachmentSource(this.root,path);
             current(authority,path);if(actual.sha256!==original.sha256)throw new StandaloneError('SOURCE_CHANGED');};
-          if(hit&&hit.sha256===original.sha256&&canonical(hit.identity)===canonical(exact)){
+          if(hit&&hit.sha256===original.sha256&&canonical(hit.identity)===canonical(exact)
+            &&(!hit.retry||hit.reply.status==='unsupported'||this.now()<hit.retry.retryAfterUnixMs)){
             const reply=strictReply(this.root,hit,original.bytes);await fresh();
             return {route:'cache' as const,value:{...hit,reply}};
           }
@@ -93,9 +101,14 @@ export class AttachmentExtractionCache{
           await fresh();
           const reply=await extractor.extract({sourceId:path,sha256:original.sha256,profileId:exact.profileId});
           current(authority,path);
-          const candidate:CachedExtraction={sourceId:path,sha256:original.sha256,identity:exact,reply};
+          const priorAttempts=hit?.retry?.attempts??0;
+          const retry=reply.status==='failed'||reply.status==='unsupported'?{
+            kind:'deterministic-failure' as const,attempts:Math.min(32,priorAttempts+1),
+            retryAfterUnixMs:reply.status==='unsupported'?Number.MAX_SAFE_INTEGER:
+              this.now()+Math.min(24*60*60*1000,60*60*1000*2**Math.min(4,priorAttempts)),error:reply.error!,
+          }:undefined;
+          const candidate:CachedExtraction={sourceId:path,sha256:original.sha256,identity:exact,reply,...(retry?{retry}:{})};
           const value:CachedExtraction={...candidate,reply:strictReply(this.root,candidate,original.bytes)};await fresh();
-          if(!['ok','partial','empty'].includes(value.reply.status))return {route:'extract' as const,value};
           await this.storage.save(dir,path,value,async()=>{await fresh();current(authority,path);});
           await fresh();
           return {route:'extract' as const,value};
@@ -109,5 +122,22 @@ export class AttachmentExtractionCache{
       if(final.sha256!==original.sha256)throw new StandaloneError('SOURCE_CHANGED');
       return result;
     }finally{this.busy=false;}
+  }
+  /** Authenticate the exact cache entry against bytes already read by the
+   * canonical search owner.  The caller performs the final current-original
+   * read immediately before publication; do not re-read or re-project the
+   * complete extraction here. */
+  async verifyObserved(path:string,identity:AttachmentIdentity,bytes:Uint8Array,
+    authority:AttachmentAuthority):Promise<CachedExtraction>{
+    if(!validIdentity(identity)||attachmentRoute(path)?.profileId!==identity.profileId)throw new StandaloneError('INVALID_REQUEST');
+    current(authority,path);const sha256=hash(bytes);
+    const result=await withPrivateDerivedDirectory(this.dir,this.root.path,async dir=>{
+      await this.storage.initialize(dir);current(authority,path);
+      const raw=await this.storage.load(dir,path);current(authority,path);
+      if(raw===null)throw new StandaloneError('INDEX_UNAVAILABLE');const hit=cached(raw,path);
+      if(hit.sha256!==sha256||canonical(hit.identity)!==canonical(identity))throw new StandaloneError('SOURCE_CHANGED');
+      return {...hit,reply:strictReply(this.root,hit,bytes)};
+    },true);
+    current(authority,path);return result;
   }
 }
