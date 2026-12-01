@@ -1,4 +1,8 @@
 export const SCHEMA = 'oks-04a-markdown-v1';
+// Generation schema stays compatible; only the Markdown parser projection changes.
+export const MARKDOWN_PROFILE = 'oks-04a-markdown-v2' as const;
+export const isMarkdownProfile = (value:unknown):value is typeof SCHEMA|typeof MARKDOWN_PROFILE =>
+  value===SCHEMA||value===MARKDOWN_PROFILE;
 export const PROTOCOL = 2;
 export const BOUNDS = Object.freeze({
   // P1.5 measured envelope covers 3,610 scoped sources with >2x source-count headroom.

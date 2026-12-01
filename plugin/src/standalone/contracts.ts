@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { BOUNDS, SCHEMA, PROTOCOL, StandaloneError } from './shared';
+import { BOUNDS, SCHEMA, MARKDOWN_PROFILE, isMarkdownProfile, PROTOCOL, StandaloneError } from './shared';
 import { attachmentFormat, ATTACHMENT_PROFILES, type AttachmentFormat } from './document-formats';
 import type { AttachmentCardRef } from './attachment-cards';
 import { validateAttachmentDocument, type AttachmentSourceVersion, type NativeParsedBlock, type NativeLocator } from './native-document';
-export { BOUNDS, SCHEMA, PROTOCOL, StandaloneError } from './shared';
+export { BOUNDS, SCHEMA, MARKDOWN_PROFILE, isMarkdownProfile, PROTOCOL, StandaloneError } from './shared';
 
 export type ExtractionStatus = 'ok' | 'partial' | 'empty' | 'failed' | 'unsupported';
 export type PropertyType = 'string' | 'number' | 'boolean' | 'date' | 'null' | 'list';
@@ -22,7 +22,7 @@ export type ParsedBlock = {
 };
 export type MarkdownSourceVersion = {
   sourceId: string; vaultRelativePath: string; sha256: string; sourceType: 'markdown';
-  scopeId: string; extractionStatus: ExtractionStatus; profileId: typeof SCHEMA;
+  scopeId: string; extractionStatus: ExtractionStatus; profileId: typeof SCHEMA|typeof MARKDOWN_PROFILE;
   properties: TypedProperty[]; wikiLinks: string[]; diagnostics: string[];
   blocks: ParsedBlock[];
 };
@@ -227,7 +227,7 @@ export function validateGeneration(value: unknown, rootId: string): asserts valu
       validateAttachmentDocument(doc,rootId);
       continue;
     }
-    if(!validPath(doc.sourceId)||doc.profileId!==SCHEMA)throw new StandaloneError('INDEX_INCOMPATIBLE');
+    if(!validPath(doc.sourceId)||!isMarkdownProfile(doc.profileId))throw new StandaloneError('INDEX_INCOMPATIBLE');
     for (let j = 0; j < blocks.length; j++) {
       const block = blocks[j];
       if (!isRecord(block) || block.order !== j || block.sourceId !== doc.sourceId || block.sourceSha256 !== doc.sha256

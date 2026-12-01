@@ -13,7 +13,7 @@ import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { canonical } from '../advanced/protocol';
 import {
-  BOUNDS, MIXED_SCHEMA, StandaloneError, hash, isDigest, isRecord, validProperty,
+  BOUNDS, MIXED_SCHEMA, isMarkdownProfile, StandaloneError, hash, isDigest, isRecord, validProperty,
   validDocumentPath, validPath, type ExtractionStatus, type MarkdownSourceVersion,
   type SourceVersion,
 } from './contracts';
@@ -215,7 +215,7 @@ export function validateSegmentedGeneration(v:unknown,rootId:string):asserts v i
     const d=docs[i],entry=v.sourceVersionSet[i];
     if(segmentedAttachment(d)){validateDescriptor(d,rootId);blocks+=d.blockCount;}
     else{
-      if(!isRecord(d)||d.sourceType!=='markdown'||!validPath(d.sourceId)||d.scopeId!==rootId||!isDigest(d.sha256)
+      if(!isRecord(d)||d.sourceType!=='markdown'||!isMarkdownProfile(d.profileId)||!validPath(d.sourceId)||d.scopeId!==rootId||!isDigest(d.sha256)
         ||!Array.isArray(d.blocks)||d.blocks.length>BOUNDS.blocksPerSource||!Array.isArray(d.properties)||!d.properties.every(p=>validProperty(p)))
         throw new StandaloneError('INDEX_INCOMPATIBLE');
       blocks+=d.blocks.length;

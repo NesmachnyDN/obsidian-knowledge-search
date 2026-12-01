@@ -1,5 +1,6 @@
-import { BOUNDS, SCHEMA, StandaloneError, type PolicyMetadataProof } from './shared';
+import { BOUNDS, MARKDOWN_PROFILE, StandaloneError, type PolicyMetadataProof } from './shared';
 import type { ParsedBlock, Scalar, MarkdownSourceVersion as SourceVersion, TypedProperty } from './contracts';
+import { normalizeBasicFrontmatter } from './basic-frontmatter';
 
 // Preserve technical identifiers as a whole and also their useful components.
 // No stemming, generated context, model vectors or query-language evaluation.
@@ -89,6 +90,13 @@ export function frontmatter(lines: string[]): { properties: TypedProperty[]; val
     return { properties: [], valid: false };
   }
 }
+// Only Basic search gets the additional admitted physical YAML forms. Policy
+// proofs and graph completeness continue to interpret original strict lines.
+export function basicFrontmatter(lines:string[]):ReturnType<typeof frontmatter>{
+  const strict=frontmatter(lines);if(strict.valid)return strict;
+  const normalized=normalizeBasicFrontmatter(lines);
+  return normalized===null?strict:frontmatter(normalized);
+}
 type Line = { text: string; start: number; end: number; charStart: number; charEnd: number; number: number };
 export function physicalLines(raw: Uint8Array): Line[] {
   let contents: string;
@@ -172,7 +180,7 @@ export function parseWithDigest(path: string, data: Uint8Array, rootId: string, 
   const hasFront = lines[0]?.text === '---';
   const closing = hasFront ? lines.findIndex((line, i) => i > 0 && line.text === '---') : -1;
   const metadata = hasFront && closing > 0
-    ? frontmatter(lines.slice(1, closing).map(l => l.text))
+    ? basicFrontmatter(lines.slice(1, closing).map(l => l.text))
     : { properties: [], valid: !hasFront };
   const diagnostics: string[] = [];
   if (!metadata.valid) diagnostics.push(closing < 0 ? 'unterminated-front-matter' : 'invalid-front-matter');
@@ -228,7 +236,7 @@ export function parseWithDigest(path: string, data: Uint8Array, rootId: string, 
   const extractionStatus = diagnostics.length ? 'partial' : lines.some(l => l.text.trim()) ? 'ok' : 'empty';
   return {
     sourceId: path, vaultRelativePath: path, sha256: sha, sourceType: 'markdown',
-    scopeId: rootId, profileId: SCHEMA, extractionStatus,
+    scopeId: rootId, profileId: MARKDOWN_PROFILE, extractionStatus,
     properties: metadata.properties, wikiLinks: [...new Set(allLinks)],
     diagnostics: [...new Set(diagnostics)].sort(), blocks,
   };

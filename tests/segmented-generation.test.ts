@@ -5,7 +5,11 @@ const fsPromises=require('node:fs/promises') as typeof import('node:fs/promises'
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { canonical,sha } from '../plugin/src/advanced/protocol';
-import { hash } from '../plugin/src/standalone/contracts';
+import { hash,SCHEMA,MARKDOWN_PROFILE,PROTOCOL } from '../plugin/src/standalone/contracts';
+import { BoundedVaultReader } from '../plugin/src/standalone/source';
+import { GenerationStore } from '../plugin/src/standalone/storage';
+import { StandaloneEngine } from '../plugin/src/standalone/engine';
+import { captureHardSearchScope,HARD_SEARCH_SCOPE_VERSION } from '../plugin/src/standalone/hard-search-scope';
 import { terms } from '../plugin/src/standalone/markdown-parse';
 import { parseMarkdown } from '../plugin/src/standalone/markdown';
 import { NATIVE_LOCATOR_VERSION,type AttachmentSourceVersion,type NativeParsedBlock } from '../plugin/src/standalone/native-document';
@@ -211,5 +215,33 @@ test('P1.5 segmented ambiguous CURRENT rejects further writes',async()=>{
       assert.equal(store.isPublicationUncertain(),true);
       await assert.rejects(store.commit([a]),/INDEX_PUBLICATION_UNCERTAIN/);
     }finally{(fsPromises as {rename:typeof rename}).rename=rename;}
+  });
+});
+
+
+test('P1.5 Markdown profile migration repairs persisted Properties once and reuses attachment shards',async()=>{
+  await fixture(async parent=>{
+    const vault=join(parent,'vault');await mkdir(vault,{mode:0o700});
+    const raw=Buffer.from('---\nproject: synthetic\nstatus: active\ntags:\n- alpha\n---\nbody marker\n');
+    await writeFile(join(vault,'card.md'),raw);await writeFile(join(vault,'a.txt'),'alpha');
+    const abort=new AbortController();const fixed=captureHardSearchScope({version:HARD_SEARCH_SCOPE_VERSION,excludedFolders:[],excludedFiles:[]});
+    const reader=await BoundedVaultReader.openWithScope(vault,()=>['card.md','a.txt'],{...fixed,current:()=>!abort.signal.aborted,retirementSignal:abort.signal},true);
+    const index=join(parent,'index');
+    const store=await GenerationStore.open(index,reader.rootId);const segmented=await SegmentedGenerationStore.open(store.dir,reader.rootId);
+    const old:ReturnType<typeof parseMarkdown>={...parseMarkdown('card.md',raw,reader.rootId),profileId:SCHEMA,properties:[],diagnostics:['invalid-front-matter'],extractionStatus:'partial' as const};
+    const attachment=await segmented.stageAttachment({...document('a.txt',['alpha']),scopeId:reader.rootId});
+    const initial=await segmented.commit([old,attachment]);
+    let parses=0,extracts=0;let engine:StandaloneEngine|undefined;
+    const open=async()=>{engine=new StandaloneEngine(reader,await GenerationStore.open(index,reader.rootId),{parse:async(path,bytes,id)=>{parses++;return parseMarkdown(path,bytes,id);},close:async()=>{}},undefined,undefined,{parse:async()=>{extracts++;throw Error('unexpected extraction');},verify:async()=>{},close:async()=>{}});await engine.start();await engine.whenIdle();return engine;};
+    try{
+      const first=await open();assert.equal(first.status().status,'ready');assert.notEqual(first.status().generationId,initial.generation.generationId);
+      assert.equal(parses,1);assert.equal(extracts,0);
+      const result=await first.search({protocolVersion:PROTOCOL,requestId:'profile-migration',query:'body marker',requestedMode:'lexical',matchMode:'literal',limit:10,predicates:[{key:'status',valueType:'string',operator:'eq',value:'active'}]});
+      assert.equal(result.hits[0]?.sourceId,'card.md');
+      const loaded=await segmented.load();assert.equal(loaded.generation?.documents.find(d=>d.sourceId==='card.md')?.profileId,MARKDOWN_PROFILE);
+      assert.deepEqual(loaded.generation?.documents.find(d=>d.sourceId==='a.txt'),attachment);
+      const generation=first.status().generationId;await first.close();engine=undefined;
+      const second=await open();assert.equal(second.status().generationId,generation);assert.equal(parses,1);assert.equal(extracts,0);
+    }finally{await engine?.close();abort.abort();}
   });
 });

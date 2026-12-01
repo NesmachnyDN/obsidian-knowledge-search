@@ -2583,3 +2583,20 @@ test('canonical source selectors apply before Top-K and never widen an intersect
     assert.equal(unavailable.status,'failed');assert.equal(unavailable.error,'CAPABILITY_UNAVAILABLE');
   }finally{await cleanup();}
 });
+
+
+test('P1.5 Obsidian flat YAML forms restore local Properties without expanding policy or graph authority',async()=>{
+  const {parsePolicyMetadata,basicFrontmatter}=await import('../plugin/src/standalone/markdown-parse');
+  const {completeMetadata}=await import('../plugin/src/standalone/graph-source');
+  const {metadataAnchor}=await import('../plugin/src/standalone/metadata');
+  const raw=Buffer.from(["---","project: synthetic","status: active","tags:","- alpha","- 'two","  words'","description: one","  - two","note: 'first","  second ''quoted'''","enabled: true","version: 2","llm_processing: external","---","body marker"].join('\n'));
+  const doc=parseMarkdown('card.md',raw,hash('root'));
+  assert.deepEqual(Object.fromEntries(doc.properties.map(p=>[p.key,p.value])),{project:'synthetic',status:'active',tags:['alpha','two words'],description:'one - two',note:"first second 'quoted'",enabled:true,version:2,llm_processing:'external'});
+  assert.equal(doc.diagnostics.includes('invalid-front-matter'),false);
+  assert.equal(parsePolicyMetadata('card.md',raw,hash('root'),hash(raw)).state,'unresolved');
+  assert.equal(completeMetadata(doc),false);
+  assert.equal(metadataAnchor(doc,{tag:'alpha'},[])?.originalText,'tags:');
+  for(const lines of [ ['a:','- alpha','a: repeated'],['a:','- &anchor value'],['a:','- *anchor'],['a:','- nested: mapping'],['a:','- one','  - two'],['a:','- [1,2]'],['a:',"- 'unclosed"],['a: |','  text','b:','- one'],['a:','- one','b: [invalid]'] ]) {
+    assert.equal(basicFrontmatter(lines).valid,false,JSON.stringify(lines));
+  }
+});

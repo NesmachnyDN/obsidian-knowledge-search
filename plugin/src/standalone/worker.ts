@@ -1,5 +1,5 @@
 import { constants, closeSync, fstatSync, openSync, readSync } from 'node:fs';
-import { BOUNDS, StandaloneError, hash, validPath, isDigest, validProperty, type MarkdownSourceVersion as SourceVersion } from './contracts';
+import { BOUNDS, MARKDOWN_PROFILE, StandaloneError, hash, validPath, isDigest, validProperty, type MarkdownSourceVersion as SourceVersion } from './contracts';
 import type { PolicyMetadataProof } from './shared';
 
 export interface PolicyMetadataParser {
@@ -130,7 +130,7 @@ export class WorkerMarkdownParser implements MarkdownParser, PolicyMetadataParse
       try { this.port.send({ id, path, rootId, sha, bytes }); }
       catch { this.fail('PARSER_PROTOCOL_ERROR'); }
     });
-    if (doc.sha256 !== sha || doc.sourceId !== path || doc.scopeId !== rootId
+    if (doc.profileId!==MARKDOWN_PROFILE || doc.sha256 !== sha || doc.sourceId !== path || doc.scopeId !== rootId
       || doc.blocks.length > BOUNDS.blocksPerSource
       || !Array.isArray(doc.properties) || doc.properties.length > BOUNDS.propertiesPerSource
       || !Array.isArray(doc.wikiLinks) || doc.wikiLinks.length > BOUNDS.wikiLinksPerSource)

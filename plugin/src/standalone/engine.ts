@@ -1,6 +1,6 @@
 import { setImmediate } from 'node:timers';
 import {
-  BOUNDS, PROTOCOL, StandaloneError, hash, generationId, makeGeneration, matches, validPath, validDocumentPath, markdownGeneration, validateRequest,
+  BOUNDS, MARKDOWN_PROFILE, PROTOCOL, StandaloneError, hash, generationId, makeGeneration, matches, validPath, validDocumentPath, markdownGeneration, validateRequest,
   type IndexGeneration, type SearchRequest, type SearchResponse, type EvidenceHit, type SourceVersion,
   type LexicalBlock, type MarkdownSourceVersion,
 } from './contracts';
@@ -194,9 +194,10 @@ export class StandaloneEngine {
       const excluded = result.generation !== null && !this.generationAllowed(result.generation);
       this.generation = excluded ? null : result.generation;
       this.recoveryNeedsPublication = result.recovered || excluded;
+      const oldMarkdown=this.generation?.documents.some(doc=>doc.sourceType==='markdown'&&doc.profileId!==MARKDOWN_PROFILE)??false;
       this.recordState(excluded ? 'initializing' : !result.generation && result.error ? 'failed'
-        : result.error || result.recovered ? 'degraded'
-        : result.generation ? 'ready' : 'initializing', excluded ? 'SEARCH_SCOPE_RESTRICTED' : result.error);
+        : result.error || result.recovered || oldMarkdown ? 'degraded'
+        : result.generation ? 'ready' : 'initializing', excluded ? 'SEARCH_SCOPE_RESTRICTED' : result.error??(oldMarkdown?'RECONCILING':null));
       // Unknown, foreign or corrupt cache must not be silently overwritten at startup.
       if (!result.generation && result.error) return;
       this.reconcile();
@@ -731,14 +732,18 @@ export class StandaloneEngine {
               if(item.previous)blocks-=mixedBlockCount(item.previous);
               prior.delete(item.path);unavailable.add(item.path);continue;
             }
-            if(!item.previous||item.digest!==item.previous.sha256)fullChanged.add(item.path);else fullUnchanged++;
+            if(!item.previous||item.digest!==item.previous.sha256
+              ||item.previous.sourceType==='markdown'&&item.previous.profileId!==MARKDOWN_PROFILE)fullChanged.add(item.path);else fullUnchanged++;
           }
           // provider.read() is already asynchronous; do not introduce an extra
           // physical lifecycle yield before the existing parse/publication cuts.
           this.requireScope();if(this.stopped||this.paused||revision!==this.revision)return;
         }
       }
-      const targets = full ? (fullChanged?[...fullChanged]:paths) : paths.filter(path => changes.has(path) || !prior.has(path));
+      const targets = full ? (fullChanged?[...fullChanged]:paths) : paths.filter(path => {
+        const previous=prior.get(path);
+        return changes.has(path)||!previous||previous.sourceType==='markdown'&&previous.profileId!==MARKDOWN_PROFILE;
+      });
       // Sources parsed in this run need a second byte check before publication.
       // Reused authenticated versions were already byte-verified above; the
       // before/after version-hint fence detects ordinary concurrent drift, while
@@ -758,7 +763,8 @@ export class StandaloneEngine {
           prior.delete(path);unavailable.add(path);continue;
         }
         this.requireScope();
-        if (previous && hash(bytes) === previous.sha256) {
+        if (previous && hash(bytes) === previous.sha256
+          &&(previous.sourceType!=='markdown'||previous.profileId===MARKDOWN_PROFILE)) {
           await this.yieldJob();
           this.requireScope();
           continue; // Full audit reuses unchanged, already authenticated documents.
