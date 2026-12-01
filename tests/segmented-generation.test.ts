@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp,readFile,readdir,rm,writeFile } from 'node:fs/promises';
+import { mkdir,mkdtemp,readFile,readdir,rm,truncate,writeFile } from 'node:fs/promises';
 const fsPromises=require('node:fs/promises') as typeof import('node:fs/promises');
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -9,7 +9,8 @@ import { hash } from '../plugin/src/standalone/contracts';
 import { terms } from '../plugin/src/standalone/markdown-parse';
 import { parseMarkdown } from '../plugin/src/standalone/markdown';
 import { NATIVE_LOCATOR_VERSION,type AttachmentSourceVersion,type NativeParsedBlock } from '../plugin/src/standalone/native-document';
-import { SegmentedGenerationStore,type SegmentedAttachmentSource } from '../plugin/src/standalone/segmented-generation';
+import { SEGMENTED_RESOURCE_LIMITS,SegmentedGenerationStore,segmentedDiskAdmission,segmentedManifestAdmission,
+  type SegmentedAttachmentSource } from '../plugin/src/standalone/segmented-generation';
 
 const ROOT=hash('segmented-root');
 const PROFILE='oks-txt-native-v1' as const;
@@ -36,6 +37,28 @@ async function fixture(action:(parent:string)=>Promise<void>):Promise<void>{
   try{await action(parent);}finally{await rm(parent,{recursive:true,force:true});}
 }
 
+
+
+test('P1.5 segmented resource admission is bounded at measured manifest, shard and corpus limits',()=>{
+  assert.equal(SEGMENTED_RESOURCE_LIMITS.manifestBytes,256*1024*1024);
+  assert.equal(SEGMENTED_RESOURCE_LIMITS.evidenceBytes,96*1024*1024);
+  assert.equal(SEGMENTED_RESOURCE_LIMITS.evidenceIndexBytes,16*1024*1024);
+  assert.equal(SEGMENTED_RESOURCE_LIMITS.postingsBytes,16*1024*1024);
+  assert.equal(SEGMENTED_RESOURCE_LIMITS.totalBytes,8*1024*1024*1024);
+  assert.doesNotThrow(()=>segmentedManifestAdmission(SEGMENTED_RESOURCE_LIMITS.manifestBytes));
+  assert.throws(()=>segmentedManifestAdmission(SEGMENTED_RESOURCE_LIMITS.manifestBytes+1),/INDEX_LIMIT/);
+  assert.doesNotThrow(()=>segmentedDiskAdmission(SEGMENTED_RESOURCE_LIMITS.totalBytes-1,1));
+  assert.throws(()=>segmentedDiskAdmission(SEGMENTED_RESOURCE_LIMITS.totalBytes-1,2),/INDEX_LIMIT/);
+});
+
+test('P1.5 segmented store rejects an existing corpus beyond the aggregate disk envelope',async()=>{
+  await fixture(async parent=>{
+    const dir=join(parent,'segmented');await mkdir(dir,{mode:0o700});
+    const oversized=join(dir,'oversize-derived-file');await writeFile(oversized,Buffer.alloc(1));
+    await truncate(oversized,SEGMENTED_RESOURCE_LIMITS.totalBytes+1);
+    await assert.rejects(SegmentedGenerationStore.open(parent,ROOT),/INDEX_LIMIT/);
+  });
+});
 
 test('P1.5 mixed owner publishes and reuses Markdown when every configured attachment is unavailable',async()=>{
   await fixture(async parent=>{

@@ -8,6 +8,28 @@ The installed Obsidian plugin ID is `oks-synthetic-evidence` (historical develop
 
 Basic Markdown search requires no Python, model or network access. The practical document profile uses the separately admitted local extraction runtime configured for that workstation. It is local-only; it does not confer any AI-provider permission. Embedding, reranking and generation providers remain independently disabled unless a separate accepted profile explicitly enables them.
 
+## Privacy-safe operational preflight
+
+Before indexing an authorized real Vault, inventory it locally without emitting source names or content. Pass the target Vault's already-approved hard exclusions explicitly; the tool reports only aggregate counts and bytes by accepted format.
+
+```sh
+node scripts/operational-corpus.mjs inventory --vault-path /absolute/local/vault --exclude '<configured-excluded-root>'
+```
+
+After the accepted plugin is loaded, initial indexing is monitored through the same bounded Assistant CLI status surface; this does not create a second index or bypass Obsidian scope.
+
+```sh
+node scripts/operational-corpus.mjs wait-ready --vault <vault-name-or-id> --timeout-ms 600000
+```
+
+The operational tool must never be used to publish real source names, paths, excerpts or query text into repository/CI evidence. Retain deployment-specific reports only in the authorized local operational contour.
+
+### Measured resource envelope
+
+The P1.5 segmented store is bounded to 8 GiB including transient publication writes. The extraction cache is independently bounded to 4 GiB. Query-loaded postings and evidence-index sidecars are each limited to 16 MiB per source; evidence sidecars are limited to 96 MiB and read by authenticated ranges rather than wholesale during result materialization. A manifest is both published and loaded under the same 256 MiB limit. These limits were selected from sanitized real-corpus measurements with growth headroom; `INDEX_LIMIT` is an explicit admission failure, not permission to consume unbounded disk or memory. Verify adequate free disk before initial indexing or rebuild.
+
+Shard hashes and individual evidence-record digests are authenticated lazily when a shard is queried; startup authenticates manifest identity, descriptors and sidecar shape/size. This avoids reading the entire multi-GiB derivative corpus on every restart while keeping queried evidence fail-closed.
+
 ## Build and package verification
 
 From the exact accepted repository commit:

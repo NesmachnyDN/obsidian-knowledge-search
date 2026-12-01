@@ -55,9 +55,9 @@ export type ChatScopeLease = {
 // Every search checks the complete path catalog and lstat-based version hints.
 // Returned evidence is always rehashed from the live original, so a stale hit is
 // never published. A slower full-content audit remains as the independent missed-
-// event recovery path for pathological same-metadata changes without making a
-// multi-GiB corpus scan compete with normal queries every 30 seconds.
-const SOURCE_FULL_AUDIT_INTERVAL_MS = 10 * 60_000;
+// event recovery path for pathological same-metadata changes. It remains
+// query-driven at the accepted 30-second freshness interval; there is no timer.
+const SOURCE_FULL_AUDIT_INTERVAL_MS = 30_000;
 const yieldToHost = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0));
 
 export class StandaloneEngine {

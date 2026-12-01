@@ -17,7 +17,9 @@ const entryPattern=/^entry-([a-f0-9]{64})-([a-f0-9]{64})$/;
 const stagePattern=/^\.stage-[a-f0-9-]{36}$/;
 const MAX_MANIFEST_BYTES=4*1024*1024;
 const MAX_ENTRY_BYTES=EXTRACTION_MAX_RESPONSE+2*1024*1024;
-const MAX_TOTAL_BYTES=8*1024*1024*1024;
+// Measured P1.5 real-corpus cache is ~1.6 GiB; 4 GiB keeps >2x headroom
+// while bounding the combined extraction+segmented derivative footprint.
+const MAX_TOTAL_BYTES=4*1024*1024*1024;
 const MAX_ENTRIES=BOUNDS.practicalSources;
 export const ATTACHMENT_CACHE_LIMITS=Object.freeze({
   maxManifestBytes:MAX_MANIFEST_BYTES,maxEntryBytes:MAX_ENTRY_BYTES,

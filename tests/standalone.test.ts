@@ -1198,13 +1198,13 @@ test('P1.5 frequent searches use metadata hints while bounded full-content audit
   const engine=newEngine(reader,store,undefined,()=>now);await engine.start();await engine.whenIdle();
   const actualRead=reader.read.bind(reader),reads=new Map<string,number>();reader.read=async path=>{reads.set(path,(reads.get(path)??0)+1);return actualRead(path);};
   try {
-    now+=31_000;const frequent=await engine.search(search('AUDIT-A'));await engine.whenIdle();
+    now+=10_000;const frequent=await engine.search(search('AUDIT-A'));await engine.whenIdle();
     assert.equal(frequent.status,'ok');assert.equal(reads.get('a.md'),1,'returned hit is live-rehashed');
-    assert.equal(reads.get('b.md')??0,0,'30-second query does not start a corpus byte scan');
-    reads.clear();now+=10*60_000;const periodic=await engine.search(search('AUDIT-A'));await engine.whenIdle();
+    assert.equal(reads.get('b.md')??0,0,'sub-30-second query does not start a corpus byte scan');
+    reads.clear();now+=20_001;const periodic=await engine.search(search('AUDIT-A'));await engine.whenIdle();
     assert.equal(periodic.status,'degraded');assert.equal(periodic.error,'RECONCILING');
-    assert.ok((reads.get('a.md')??0)>=2,'hit plus full audit authenticate the selected source');
-    assert.equal(reads.get('b.md'),1,'bounded full-content audit still covers an unreturned source');
+    assert.ok((reads.get('a.md')??0)>=2,'hit plus 30-second full audit authenticate the selected source');
+    assert.equal(reads.get('b.md'),1,'30-second query-driven audit covers an unreturned source');
   } finally {reader.read=actualRead;await engine.close();await rm(root,{force:true,recursive:true});}
 });
 
@@ -1291,7 +1291,7 @@ test('B6: bounded full-content audit repairs metadata-invisible edits without an
     reader.versionHints = async () => baseline;
     assert.equal((await engine.search(search('REQ-NEW-99'))).hits.length, 0);
     assert.equal(engine.status().busy, false); // No background polling when idle.
-    clock += 10 * 60_000 + 1;
+    clock += 30_001;
     const pending = await engine.search(search('REQ-NEW-99'));
     assert.equal(pending.status,'degraded');
     assert.equal(pending.error,'RECONCILING');

@@ -85,7 +85,7 @@ test('P1.5 per-source cache persists multiple entries without leaking source nam
     assert.ok(objects.every(name=>/^entry-[a-f0-9]{64}-[a-f0-9]{64}$/.test(name)));
     assert.ok(names.every(name=>!name.includes('a.pdf')&&!name.includes('b.pdf')));
     assert.equal(ATTACHMENT_CACHE_LIMITS.maxEntries,8192);
-    assert.equal(ATTACHMENT_CACHE_LIMITS.maxTotalBytes,8*1024*1024*1024);
+    assert.equal(ATTACHMENT_CACHE_LIMITS.maxTotalBytes,4*1024*1024*1024);
     assert.ok(ATTACHMENT_CACHE_LIMITS.maxEntryBytes>64*1024*1024);
   });
 });

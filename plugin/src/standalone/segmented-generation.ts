@@ -30,11 +30,28 @@ const EVIDENCE_INDEX_SCHEMA='oks-p15-source-evidence-index-v1' as const;
 const TERM_SCHEMA='oks-p15-source-term-postings-v1' as const;
 const GRAM_SCHEMA='oks-p15-source-gram-postings-v1' as const;
 const TERM_BLOOM_BYTES=1024,GRAM_BLOOM_BYTES=4096,BLOOM_PROBES=4;
-const MAX_MANIFEST_BYTES=256*1024*1024;
-const MAX_POSTINGS_BYTES=256*1024*1024;
-const MAX_EVIDENCE_INDEX_BYTES=256*1024*1024;
-const MAX_EVIDENCE_BYTES=128*1024*1024;
+export const SEGMENTED_RESOURCE_LIMITS=Object.freeze({
+  // Measured P1.5 corpus: ~98 MiB manifest, 2.7 GiB store, max evidence 45.9 MiB,
+  // max evidence-index 2.8 MiB and max postings 6.3 MiB. Keep bounded growth
+  // headroom without allowing a single query shard or derivative corpus to grow
+  // to the historical multi-GiB theoretical envelope.
+  manifestBytes:256*1024*1024,evidenceBytes:96*1024*1024,
+  evidenceIndexBytes:16*1024*1024,postingsBytes:16*1024*1024,
+  totalBytes:8*1024*1024*1024,
+});
+const MAX_MANIFEST_BYTES=SEGMENTED_RESOURCE_LIMITS.manifestBytes;
+const MAX_POSTINGS_BYTES=SEGMENTED_RESOURCE_LIMITS.postingsBytes;
+const MAX_EVIDENCE_INDEX_BYTES=SEGMENTED_RESOURCE_LIMITS.evidenceIndexBytes;
+const MAX_EVIDENCE_BYTES=SEGMENTED_RESOURCE_LIMITS.evidenceBytes;
+const MAX_TOTAL_BYTES=SEGMENTED_RESOURCE_LIMITS.totalBytes;
 const MAX_GENERATIONS=4;
+export function segmentedManifestAdmission(bytes:number):void{
+  if(!Number.isSafeInteger(bytes)||bytes<1||bytes>MAX_MANIFEST_BYTES)throw new StandaloneError('INDEX_LIMIT');
+}
+export function segmentedDiskAdmission(currentBytes:number,writeBytes:number):void{
+  if(!Number.isSafeInteger(currentBytes)||currentBytes<0||!Number.isSafeInteger(writeBytes)||writeBytes<0
+    ||currentBytes>MAX_TOTAL_BYTES||writeBytes>MAX_TOTAL_BYTES-currentBytes)throw new StandaloneError('INDEX_LIMIT');
+}
 
 export type SegmentedAttachmentSource={
   segmented:true;sourceId:string;vaultRelativePath:string;sha256:string;sourceType:AttachmentFormat;
@@ -242,12 +259,19 @@ function insertTop<T extends {score:number;doc:SegmentedAttachmentSource;order:n
 
 export class SegmentedGenerationStore{
   private current:Pointer|null=null;private previous:Pointer|null=null;private uncertain=false;
-  private constructor(readonly dir:string,readonly rootId:string){}
+  private constructor(readonly dir:string,readonly rootId:string,private diskBytes:number){}
   static async open(parent:string,rootId:string):Promise<SegmentedGenerationStore>{
     if(!isDigest(rootId)||!isAbsolute(parent))throw new StandaloneError('CACHE_PATH_INVALID');
     const dir=resolve(join(parent,'segmented'));await privateDir(dir);
     for(const name of await readdir(dir))if(name.startsWith('.stage-'))await unlink(join(dir,name)).catch(()=>{});
-    return new SegmentedGenerationStore(dir,rootId);
+    let diskBytes=0;
+    for(const name of await readdir(dir)){
+      const stat=await lstat(join(dir,name));
+      if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1)throw new StandaloneError('INDEX_CORRUPT');
+      if(!Number.isSafeInteger(stat.size)||stat.size<0)throw new StandaloneError('INDEX_CORRUPT');
+      segmentedDiskAdmission(diskBytes,stat.size);diskBytes+=stat.size;
+    }
+    return new SegmentedGenerationStore(dir,rootId,diskBytes);
   }
   isPublicationUncertain():boolean{return this.uncertain;}
   private async pointer(name:'CURRENT'|'PREVIOUS'|'INFLIGHT_PREVIOUS'):Promise<Pointer|null>{
@@ -289,10 +313,25 @@ export class SegmentedGenerationStore{
     const existing=(await readdir(this.dir)).some(name=>name==='CURRENT'||name==='PREVIOUS'||name==='INFLIGHT_PREVIOUS'||/^generation-[a-f0-9]{64}\.json$/.test(name));
     return {generation:null,recovered:false,error:error??(existing?'INDEX_CORRUPT':null)};
   }
+  private async replaceFile(name:string,data:Buffer):Promise<void>{
+    let prior=0;
+    try{const stat=await lstat(join(this.dir,name));
+      if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1)throw new StandaloneError('INDEX_CORRUPT');prior=stat.size;
+    }catch(error){if(!absent(error))throw error;}
+    // atomic() writes a staged copy before rename, so admission is against the
+    // complete current directory plus the transient write, not merely net growth.
+    segmentedDiskAdmission(this.diskBytes,data.length);
+    await atomic(this.dir,name,data,undefined,()=>{this.diskBytes=this.diskBytes-prior+data.length;});
+  }
+  private async removeFile(name:string):Promise<void>{
+    let stat;try{stat=await lstat(join(this.dir,name));}catch(error){if(absent(error))return;throw error;}
+    if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1)throw new StandaloneError('INDEX_CORRUPT');
+    await unlink(join(this.dir,name));this.diskBytes=Math.max(0,this.diskBytes-stat.size);
+  }
   private async publishFile(name:string,data:Buffer):Promise<void>{
     const existing=await readBounded(join(this.dir,name),Math.max(data.length,1));
     if(existing){if(hash(existing)!==hash(data))throw new StandaloneError('INDEX_CORRUPT');return;}
-    await atomic(this.dir,name,data);
+    await this.replaceFile(name,data);
   }
   /** Stage exactly one validated parser result, then let the engine release the
    * large extraction object before processing the next source. Immutable,
@@ -319,6 +358,7 @@ export class SegmentedGenerationStore{
     validateSegmentedGeneration(generation,this.rootId);
     const generationName=`generation-${generationId}.json`;
     let body:Buffer<ArrayBufferLike>=Buffer.from(JSON.stringify(generation),'utf8');
+    segmentedManifestAdmission(body.length);
     const existing=await readBounded(join(this.dir,generationName),MAX_MANIFEST_BYTES);
     let actual=generation;
     if(existing){let parsed:unknown;try{parsed=JSON.parse(existing.toString('utf8'));}catch{throw new StandaloneError('INDEX_CORRUPT');}
@@ -336,16 +376,20 @@ export class SegmentedGenerationStore{
       catch(error){if(!(error instanceof StandaloneError&&(error.code==='INDEX_CORRUPT'||error.code==='INDEX_INCOMPATIBLE')))throw error;inFlight=null;}
       if(inFlight&&!samePointer(inFlight,this.current)){
         let saved:Pointer|null;try{saved=await this.pointer('PREVIOUS');}catch{saved=null;}
-        if(!samePointer(saved,inFlight))await atomic(this.dir,'PREVIOUS',Buffer.from(JSON.stringify(inFlight)));
+        if(!samePointer(saved,inFlight))await this.replaceFile('PREVIOUS',Buffer.from(JSON.stringify(inFlight)));
       }
-      if(!(await this.pointer('PREVIOUS')))await atomic(this.dir,'PREVIOUS',Buffer.from(JSON.stringify(this.current)));
-      await atomic(this.dir,'INFLIGHT_PREVIOUS',Buffer.from(JSON.stringify(this.current)));
+      if(!(await this.pointer('PREVIOUS')))await this.replaceFile('PREVIOUS',Buffer.from(JSON.stringify(this.current)));
+      await this.replaceFile('INFLIGHT_PREVIOUS',Buffer.from(JSON.stringify(this.current)));
     }
     let renamed=false;let warning:SegmentedCommitOutcome['maintenanceWarning']=null;
     let publication:SegmentedCommitOutcome['publication']='rename-confirmed';
     const advances=!samePointer(pointer,this.current),prior=this.previous;
     const promote=(verified:SegmentedGeneration):void=>{this.previous=advances?this.current:prior;this.current=pointer;published?.(verified);};
-    try{await atomic(this.dir,'CURRENT',Buffer.from(JSON.stringify(pointer)),begin,()=>{renamed=true;promote(actual);});}
+    try{
+      const currentBytes=Buffer.from(JSON.stringify(pointer));segmentedDiskAdmission(this.diskBytes,currentBytes.length);
+      let priorCurrent=0;try{priorCurrent=(await lstat(join(this.dir,'CURRENT'))).size;}catch(error){if(!absent(error))throw error;}
+      await atomic(this.dir,'CURRENT',currentBytes,begin,()=>{renamed=true;this.diskBytes=this.diskBytes-priorCurrent+currentBytes.length;promote(actual);});
+    }
     catch(error){
       if(!renamed)try{
         const observed=await this.pointer('CURRENT');
@@ -362,7 +406,7 @@ export class SegmentedGenerationStore{
     }
     // CURRENT is visible and the in-flight bridge is durable; PREVIOUS can
     // now advance. Keep the bridge when this maintenance step fails.
-    if(this.previous)try{await atomic(this.dir,'PREVIOUS',Buffer.from(JSON.stringify(this.previous)));}
+    if(this.previous)try{await this.replaceFile('PREVIOUS',Buffer.from(JSON.stringify(this.previous)));}
     catch{warning='INDEX_DURABILITY_UNCERTAIN';}
     if(!warning)try{
       const inFlight=await this.pointer('INFLIGHT_PREVIOUS');
@@ -372,9 +416,9 @@ export class SegmentedGenerationStore{
         referenced.add(d.evidenceFile);referenced.add(d.evidenceIndexFile);referenced.add(d.termFile);referenced.add(d.gramFile);
       }
       const generations=(await readdir(this.dir)).filter(n=>/^generation-[a-f0-9]{64}\.json$/.test(n));
-      if(generations.length>MAX_GENERATIONS)for(const name of generations){const id=name.slice(11,-5);if(!keep.has(id))await unlink(join(this.dir,name));}
+      if(generations.length>MAX_GENERATIONS)for(const name of generations){const id=name.slice(11,-5);if(!keep.has(id))await this.removeFile(name);}
       for(const name of await readdir(this.dir))if((name.startsWith('evidence-')||name.startsWith('terms-')||name.startsWith('grams-'))
-        &&!referenced.has(name))await unlink(join(this.dir,name));
+        &&!referenced.has(name))await this.removeFile(name);
       await syncDir(this.dir);
     }catch{warning='INDEX_GC_FAILED';}
     return {generation:actual,publication,maintenanceWarning:warning};
