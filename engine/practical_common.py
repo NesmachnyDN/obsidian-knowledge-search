@@ -4,14 +4,14 @@ from xml.etree import ElementTree as ET
 
 from engine.document import NativeAnchor, ParsedBlock
 
-# The accepted pilot input budget and Standalone block ceiling are unchanged.
-MAX_INPUT = 65536
-MAX_XML_BYTES = 8 * 1024 * 1024
+# Source admission is bounded separately from the XML/archive/item limits
+# below.  Practical adapters never inherit an unbounded corpus-wide read.
+MAX_XML_BYTES = 16 * 1024 * 1024
 MAX_XML_DEPTH = 64
 MAX_XML_NODES = 65536
-MAX_BLOCKS = 4096
+MAX_BLOCKS = 32768
 MAX_FIELD = 65536
-MAX_TEXT_BYTES = 1024 * 1024
+MAX_TEXT_BYTES = 8 * 1024 * 1024
 MAX_ROWS = 8192
 MAX_COLUMNS = 256
 

@@ -1,12 +1,23 @@
 export const SCHEMA = 'oks-04a-markdown-v1';
 export const PROTOCOL = 2;
 export const BOUNDS = Object.freeze({
-  fileBytes: 65536, sources: 512, blocks: 32768, blocksPerSource: 4096,
-  inventoryDepth: 16, inventoryDirectoryEntries: 1024, inventoryEntries: 8192,
+  // P1.5 measured envelope covers 3,610 scoped sources with >2x source-count headroom.
+  // These are independently bounded admission limits, not a promise to retain
+  // every byte of an arbitrarily large corpus in memory.  Format adapters keep
+  // their own page/archive/XML/item limits below.
+  fileBytes: 2 * 1024 * 1024, sources: 512, practicalSources: 8192,
+  blocks: 32768, blocksPerSource: 4096,
+  // Measured operational Markdown corpus: 87,769 physical lines.
+  markdownBlocks: 262144,
+  practicalBlocks: 4194304, practicalBlocksPerSource: 65536,
+  inventoryDepth: 16, inventoryDirectoryEntries: 4096, inventoryEntries: 16384,
   propertiesPerSource: 128, wikiLinksPerSource: 256, wikiLinksPerBlock: 64,
-  generationBytes: 16 * 1024 * 1024,
+  // JSON is authenticated and parsed only after this strict disk/read bound.
+  // A generation may retain extracted evidence for the operational envelope,
+  // while remaining well below the supervised 4 GiB worker ceiling.
+  generationBytes: 256 * 1024 * 1024, practicalGenerationBytes: 2 * 1024 * 1024 * 1024,
   queryBytes: 512, limit: 50, predicates: 32, propertyBytes: 128,
-  termsPerQuery: 64, indexedTermsPerBlock: 256, listItems: 64,
+  termsPerQuery: 64, indexedTermsPerBlock: 8192, listItems: 64,
 });
 
 export class StandaloneError extends Error {

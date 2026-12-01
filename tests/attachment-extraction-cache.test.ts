@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm, symlink, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, symlink, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { hash, validDocumentPath } from '../plugin/src/standalone/contracts';
 import { AttachmentExtractionCache, attachmentRoute, type AttachmentIdentity,
   type AttachmentExtractor } from '../plugin/src/standalone/attachment-extraction';
 import { trustedVaultRoot, type TrustedVaultRoot } from '../plugin/src/advanced/source';
+import { ATTACHMENT_CACHE_LIMITS } from '../plugin/src/standalone/attachment-cache-storage';
 import type { ExtractionReply } from '../plugin/src/advanced/extraction-protocol';
 
 const identity=(profileId:AttachmentIdentity['profileId']='docling-native-pdf-2.151.1'):AttachmentIdentity=>
@@ -57,29 +58,60 @@ test('P1.1b exact current source and compatible identity reuse across restart',a
     assert.equal(calls,3);
   });
 });
-test('P1.1b corrupt or forged snapshot fails closed without parser fallback',async()=>{
+test('P1.5 corrupt or forged cache manifest fails closed without parser fallback',async()=>{
   await fixture(async(root,cache)=>{
     let calls=0;const extractor:AttachmentExtractor={extract:async input=>{calls++;return empty(root,input);}};
     await cache.resolveCurrent('a.pdf',identity(),authority,extractor);
-    const file=join(cache.dir,'snapshot');const bytes=await readFile(file,'utf8');
+    const file=join(cache.dir,'manifest');const bytes=await readFile(file,'utf8');
     await writeFile(file,bytes.replace(/"mac":"[a-f0-9]{64}"/,'"mac":"'+'0'.repeat(64)+'"'));
     await assert.rejects(cache.resolveCurrent('a.pdf',identity(),authority,extractor),/INDEX_CORRUPT/);
     assert.equal(calls,1);
   });
 });
+
+test('P1.5 per-source cache persists multiple entries without leaking source names in filenames',async()=>{
+  await fixture(async(root,cache)=>{
+    await writeFile(join(root.path,'b.pdf'),'synthetic second');
+    let calls=0;const extractor:AttachmentExtractor={extract:async input=>{calls++;return empty(root,input);}};
+    await cache.resolveCurrent('a.pdf',identity(),authority,extractor);
+    await cache.resolveCurrent('b.pdf',identity(),authority,extractor);
+    const reopened=new AttachmentExtractionCache(root,'synthetic');
+    assert.equal((await reopened.resolveCurrent('a.pdf',identity(),authority,extractor)).route,'cache');
+    assert.equal((await reopened.resolveCurrent('b.pdf',identity(),authority,extractor)).route,'cache');
+    assert.equal(calls,2);
+    const names=await readdir(cache.dir);
+    const objects=names.filter(name=>name.startsWith('entry-'));
+    assert.equal(objects.length,2);
+    assert.ok(objects.every(name=>/^entry-[a-f0-9]{64}-[a-f0-9]{64}$/.test(name)));
+    assert.ok(names.every(name=>!name.includes('a.pdf')&&!name.includes('b.pdf')));
+    assert.equal(ATTACHMENT_CACHE_LIMITS.maxEntries,8192);
+    assert.equal(ATTACHMENT_CACHE_LIMITS.maxTotalBytes,4*1024*1024*1024);
+    assert.ok(ATTACHMENT_CACHE_LIMITS.maxEntryBytes>64*1024*1024);
+  });
+});
+test('P1.5 legacy monolithic snapshot is explicitly incompatible derived state',async()=>{
+  await fixture(async(root,cache)=>{
+    const extractor:AttachmentExtractor={extract:async input=>empty(root,input)};
+    await cache.resolveCurrent('a.pdf',identity(),authority,extractor);
+    await writeFile(join(cache.dir,'snapshot'),'legacy',{mode:0o600});
+    const reopened=new AttachmentExtractionCache(root,'synthetic');
+    await assert.rejects(reopened.resolveCurrent('a.pdf',identity(),authority,extractor),/INDEX_INCOMPATIBLE/);
+  });
+});
+
 test('P1.1b revoked authority and mutation cannot persist or activate a result',async()=>{
   await fixture(async(root,cache)=>{
     let calls=0;
     const changing:AttachmentExtractor={extract:async input=>{calls++;await writeFile(join(root.path,'a.pdf'),'replacement');return empty(root,input);}};
     await assert.rejects(cache.resolveCurrent('a.pdf',identity(),authority,changing),/SOURCE_CHANGED/);
-    await assert.rejects(readFile(join(cache.dir,'snapshot')),{code:'ENOENT'});
+    await assert.rejects(readFile(join(cache.dir,'manifest')),{code:'ENOENT'});
     const denied={current:()=>true,allows:()=>false};
     await assert.rejects(cache.resolveCurrent('a.pdf',identity(),denied,changing),/SOURCE_CHANGED/);
     assert.equal(calls,1);
     let live=true;
     const revoked:AttachmentExtractor={extract:async input=>{live=false;return empty(root,input);}};
     await assert.rejects(cache.resolveCurrent('a.pdf',identity(),{current:()=>live,allows:()=>true},revoked),/SOURCE_CHANGED/);
-    await assert.rejects(readFile(join(cache.dir,'snapshot')),{code:'ENOENT'});
+    await assert.rejects(readFile(join(cache.dir,'manifest')),{code:'ENOENT'});
   });
 });
 test('P1.1b incompatible or unknown writer and symlinked key refused',async()=>{
@@ -93,7 +125,7 @@ test('P1.1b incompatible or unknown writer and symlinked key refused',async()=>{
     await assert.rejects(cache.resolveCurrent('a.pdf',identity(),authority,extractor));
   });
 });
-test('P1.1b wrong root, malformed reply and failed extraction never reused',async()=>{
+test('P1.5 wrong root is refused and unchanged deterministic failure is reused until retry window',async()=>{
   await fixture(async(root,cache)=>{
     await assert.rejects(cache.resolveCurrent('a.pdf',identity(),authority,{extract:async input=>{
       const reply=empty(root,input);reply.source!.scopeId=hash('foreign');return reply;
@@ -102,7 +134,7 @@ test('P1.1b wrong root, malformed reply and failed extraction never reused',asyn
     const failed:AttachmentExtractor={extract:async()=>{calls++;return {protocolVersion:5,requestId:'a'.repeat(48),
       operation:'extract',status:'failed',source:null,error:'EXTRACTION_FAILED'};}};
     assert.equal((await cache.resolveCurrent('a.pdf',identity(),authority,failed)).value.reply.status,'failed');
-    assert.equal((await cache.resolveCurrent('a.pdf',identity(),authority,failed)).route,'extract');
-    assert.equal(calls,2);
+    assert.equal((await cache.resolveCurrent('a.pdf',identity(),authority,failed)).route,'cache');
+    assert.equal(calls,1,'restart/reconcile must not reinvoke a deterministic failure for unchanged bytes');
   });
 });

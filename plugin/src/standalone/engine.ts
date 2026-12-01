@@ -2,7 +2,7 @@ import { setImmediate } from 'node:timers';
 import {
   BOUNDS, PROTOCOL, StandaloneError, hash, generationId, makeGeneration, matches, validPath, validDocumentPath, markdownGeneration, validateRequest,
   type IndexGeneration, type SearchRequest, type SearchResponse, type EvidenceHit, type SourceVersion,
-  type LexicalBlock,
+  type LexicalBlock, type MarkdownSourceVersion,
 } from './contracts';
 import { terms } from './markdown';
 import type { AttachmentPort } from './attachment-port';
@@ -20,6 +20,8 @@ import { captureCallContext, deadlineFailure } from '../ai/active-deadline';
 import type { PolicyMetadataProof } from './shared';
 import { verifiedOriginalDigest, type SourceProvider } from './source';
 import type { GenerationStore } from './storage';
+import { SegmentedGenerationStore, mixedBlockCount, segmentedAttachment, segmentedGenerationId,
+  type MixedInput, type MixedDocument, type SegmentedAttachmentSource, type SegmentedGeneration } from './segmented-generation';
 import { liveRevocationSignal, type HardSearchScope, type RevocableHardSearchScope } from './hard-search-scope';
 import { validateGraphMapping, type GraphMapping } from './graph-mapping';
 import type { GraphProjection } from './graph-projection';
@@ -50,14 +52,17 @@ export type ChatScopeLease = {
   search(request:ScopedSearch):Promise<SearchResponse>;
 };
 // Query-driven bounded audit; no recurring timer or hidden background scanner.
-// lstat-based hints detect normal misses immediately. Unchanged hints are never
-// treated as a cryptographic guarantee: full source hashes are rechecked at most
-// once per interval during active searches, and every EvidenceHit is rehashed.
-const SOURCE_AUDIT_INTERVAL_MS = 30_000;
+// Every search checks the complete path catalog and lstat-based version hints.
+// Returned evidence is always rehashed from the live original, so a stale hit is
+// never published. A slower full-content audit remains as the independent missed-
+// event recovery path for pathological same-metadata changes. It remains
+// query-driven at the accepted 30-second freshness interval; there is no timer.
+const SOURCE_FULL_AUDIT_INTERVAL_MS = 30_000;
 const yieldToHost = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0));
 
 export class StandaloneEngine {
-  private generation: IndexGeneration | null = null;
+  private generation: IndexGeneration | SegmentedGeneration | null = null;
+  private segmentedStore:SegmentedGenerationStore|null=null;
   private state: EngineState = { status: 'unavailable', generationId: null, sources: 0, records: 0,
     error: null, maintenanceWarning: null, busy: false };
   private work: Promise<void> | null = null;
@@ -132,6 +137,9 @@ export class StandaloneEngine {
   private requireScope(): void {
     if (!this.scopeCurrent()) throw new StandaloneError('SEARCH_SCOPE_INVALID');
   }
+  private publicationUncertain():boolean{
+    return this.segmentedStore?.isPublicationUncertain()??this.store.isPublicationUncertain();
+  }
   private retireGraph(): void {
     this.graphRevision++;
     this.graphCache = null;
@@ -155,13 +163,13 @@ export class StandaloneEngine {
       status, error, maintenanceWarning: this.maintenanceWarning,
       generationId: this.generation?.generationId ?? null,
       sources: this.generation?.documents.length ?? 0,
-      records: this.generation?.documents.reduce((n, d) => n + d.blocks.filter(b => b.terms.length > 0).length, 0) ?? 0,
+      records: this.generation?.documents.reduce((n, d) => n + (segmentedAttachment(d)?d.blockCount:d.blocks.filter(b => b.terms.length > 0).length), 0) ?? 0,
       busy: this.work !== null,
       ...(this.attachments?{attachmentCoverage:this.attachmentCoverage()}:{}),
     };
   }
   /** Reuse the source owner's immutable predicate, including for recovered data. */
-  private generationAllowed(generation: IndexGeneration): boolean {
+  private generationAllowed(generation: IndexGeneration|SegmentedGeneration): boolean {
     const scope = this.hardSearchScope;
     this.requireScope();
     if(!this.attachments&&!markdownGeneration(generation))return false;
@@ -177,12 +185,13 @@ export class StandaloneEngine {
     this.initialized = true;
     this.recordState('initializing', null);
     try {
-      const result = await this.store.load();
+      if(this.attachments)this.segmentedStore=await SegmentedGenerationStore.open(this.store.dir,this.provider.rootId);
+      const result = this.segmentedStore?await this.segmentedStore.load():await this.store.load();
       this.requireScope();
       if (this.stopped) return;
       // An authenticated rollback may still be inadmissible in the current
       // scope. Never expose it or reuse its parsed documents while rebuilding.
-      const excluded = result.generation !== null && (!markdownGeneration(result.generation)||!this.generationAllowed(result.generation));
+      const excluded = result.generation !== null && !this.generationAllowed(result.generation);
       this.generation = excluded ? null : result.generation;
       this.recoveryNeedsPublication = result.recovered || excluded;
       this.recordState(excluded ? 'initializing' : !result.generation && result.error ? 'failed'
@@ -212,7 +221,7 @@ export class StandaloneEngine {
     if (this.all) return;
     if (path && (this.attachments?validDocumentPath(path):validPath(path))) {
       this.pending.add(path);
-      if (this.pending.size <= BOUNDS.sources) return;
+      if (this.pending.size <= BOUNDS.practicalSources) return;
     }
     this.pending.clear();
     this.all = true; // overflow, folder rename, unknown or missed event
@@ -537,14 +546,14 @@ export class StandaloneEngine {
     const gen = this.generation, mapping = this.graphMapping, revision = this.graphRevision;
     if (!mapping) throw new StandaloneError('GRAPH_DISABLED');
     if (!scopeLive || this.attachments || !gen || !markdownGeneration(gen) || this.stopped || this.paused || this.state.status!=='ready'
-      || this.work || this.all || this.pending.size || this.store.isPublicationUncertain())
+      || this.work || this.all || this.pending.size || this.publicationUncertain())
       throw new StandaloneError('GRAPH_UNAVAILABLE');
     let retired = false;
     const current = (): boolean => {
       if (!this.scopeCurrent()) retired=true;
       if (!retired && (signal.aborted || this.stopped || this.paused || this.graphRevision!==revision
         || this.generation!==gen || this.graphMapping!==mapping || this.state.status!=='ready'
-        || this.work || this.all || this.pending.size || this.store.isPublicationUncertain())) retired=true;
+        || this.work || this.all || this.pending.size || this.publicationUncertain())) retired=true;
       return !retired;
     };
     const check = (): void => {
@@ -579,10 +588,9 @@ export class StandaloneEngine {
           // Graph reuse must never trust a mutated in-memory parsed record.
           if (graph.lexicalGenerationId!==gen.generationId || generationId(gen.rootId,gen.documents)!==gen.generationId)
             throw new StandaloneError('GRAPH_INDEX_UNAUTHENTICATED');
-          // A full guarded content audit is stronger than the ordinary periodic
-          // audit trigger, but never reuse it across different filesystem hints,
-          // generations or a pending lifecycle transition. Basic-only searches
-          // retain the original query-driven 30-second audit behavior.
+          // A full guarded graph content audit is stronger than the ordinary periodic
+          // source-hint check, but never reuse it across different filesystem hints,
+          // generations or a pending lifecycle transition.
           if(this.versionHints===null||hints.length!==this.versionHints.length
             ||hints.some((hint,i)=>hint!==this.versionHints![i]))throw new StandaloneError('GRAPH_SOURCE_STALE');
           check();this.verifiedAt=this.now();
@@ -693,11 +701,50 @@ export class StandaloneEngine {
       this.requireScope();
       if (this.stopped || this.paused || revision !== this.revision) return;
       const live = new Set(paths);
-      const prior = new Map((this.generation?.documents ?? []).map(doc => [doc.sourceId, doc]));
+      const prior = new Map<string,MixedInput>((this.generation?.documents ?? []).map(doc => [doc.sourceId, doc as MixedInput]));
       for (const path of [...prior.keys()]) if (!live.has(path)) prior.delete(path);
       for(const path of unavailable)if(!live.has(path))unavailable.delete(path);
-      let blocks = [...prior.values()].reduce((count, doc) => count + doc.blocks.length, 0);
-      const targets = full ? paths : paths.filter(path => changes.has(path) || !prior.has(path));
+      let blocks = [...prior.values()].reduce((count, doc) => count + mixedBlockCount(doc), 0);
+      // A periodic full-content audit must still authenticate every source at
+      // the accepted 30-second query-driven boundary.  Reading a multi-GiB real
+      // corpus serially made that safety check occupy a large fraction of active
+      // time, so unchanged generations use a small bounded read/hash window.
+      // Only changed/new sources enter the parse/extraction path below.  This is
+      // not sampling: every admitted path is byte-read and compared with its
+      // authenticated generation before verifiedAt advances.
+      let fullChanged:Set<string>|null=null,fullUnchanged=0;
+      if(full&&this.generation){
+        fullChanged=new Set<string>();const auditConcurrency=4;
+        for(let offset=0;offset<paths.length;offset+=auditConcurrency){
+          this.requireScope();
+          const batch=paths.slice(offset,offset+auditConcurrency);
+          const observed=await Promise.all(batch.map(async path=>{
+            this.requireScope();const previous=prior.get(path);
+            try{const bytes=await this.provider.read(path);return {path,previous,digest:hash(bytes),error:null as unknown};}
+            catch(error){return {path,previous,digest:null,error};}
+          }));
+          this.requireScope();
+          if(this.stopped||this.paused||revision!==this.revision)return;
+          for(const item of observed){
+            if(item.error){
+              if(!this.attachments||validPath(item.path))throw item.error;
+              if(item.previous)blocks-=mixedBlockCount(item.previous);
+              prior.delete(item.path);unavailable.add(item.path);continue;
+            }
+            if(!item.previous||item.digest!==item.previous.sha256)fullChanged.add(item.path);else fullUnchanged++;
+          }
+          // provider.read() is already asynchronous; do not introduce an extra
+          // physical lifecycle yield before the existing parse/publication cuts.
+          this.requireScope();if(this.stopped||this.paused||revision!==this.revision)return;
+        }
+      }
+      const targets = full ? (fullChanged?[...fullChanged]:paths) : paths.filter(path => changes.has(path) || !prior.has(path));
+      // Sources parsed in this run need a second byte check before publication.
+      // Reused authenticated versions were already byte-verified above; the
+      // before/after version-hint fence detects ordinary concurrent drift, while
+      // query-time verification and the periodic full audit preserve stale-hit
+      // suppression without rereading the entire corpus for one-source updates.
+      const reverify = new Set<string>();
       for (const path of targets) {
         if (this.stopped || this.paused || revision !== this.revision) return;
         const previous = prior.get(path);
@@ -707,17 +754,17 @@ export class StandaloneEngine {
           this.requireScope();
           if(!active())return;
           if(!this.attachments||validPath(path))throw error;
-          if(previous)blocks-=previous.blocks.length;
+          if(previous)blocks-=mixedBlockCount(previous);
           prior.delete(path);unavailable.add(path);continue;
         }
         this.requireScope();
-        if (previous && previous.sourceType==='markdown' && hash(bytes) === previous.sha256) {
+        if (previous && hash(bytes) === previous.sha256) {
           await this.yieldJob();
           this.requireScope();
           continue; // Full audit reuses unchanged, already authenticated documents.
         }
-        if (previous) blocks -= previous.blocks.length;
-        let doc:SourceVersion;
+        if (previous) blocks -= mixedBlockCount(previous);
+        let doc:MixedInput;
         if(validPath(path))doc=await this.parser.parse(path,bytes,this.provider.rootId);
         else{
           if(!this.attachments||!run)throw new StandaloneError('CAPABILITY_UNAVAILABLE');
@@ -730,19 +777,33 @@ export class StandaloneEngine {
           if(!active())return;
           if(doc.sourceId!==path||doc.sha256!==hash(bytes)||doc.scopeId!==this.provider.rootId)
             throw new StandaloneError('EVIDENCE_INCOMPLETE');
+          if(this.segmentedStore)doc=await this.segmentedStore.stageAttachment(doc);
         }
         unavailable.delete(path);
         this.requireScope();
-        blocks += doc.blocks.length;
-        if (blocks > BOUNDS.blocks) throw new StandaloneError('INDEX_LIMIT');
+        blocks += mixedBlockCount(doc);
+        if (blocks > (this.attachments?BOUNDS.practicalBlocks:BOUNDS.markdownBlocks))
+          throw new StandaloneError('INDEX_LIMIT');
         prior.set(path, doc);
+        reverify.add(path);
         await this.yieldJob(); // bounded per-source cooperative scheduling
         this.requireScope();
       }
+      // Preserve the established physical cancellation/revocation checkpoints
+      // for every unchanged source. Reads are concurrent, but lifecycle yields
+      // remain source-count equivalent to the serial audit they replace.
+      if(fullChanged)for(let i=0;i<fullUnchanged;i++){
+        await this.yieldJob();this.requireScope();
+        if(this.stopped||this.paused||revision!==this.revision)return;
+      }
       if (this.stopped || this.paused || revision !== this.revision) return;
-      // Recheck all participating source versions before publication; missed file
-      // events cannot introduce a known-inconsistent generation.
-      for (const [path, doc] of prior) {
+      // Newly parsed/extracted bytes may have changed while their parser ran, so
+      // authenticate those exact sources once more before publication. Reused
+      // documents were authenticated by the target read (full audit) or by the
+      // previous generation (incremental update); the global hint fence below
+      // covers detectable drift in every participating source.
+      for (const path of reverify) {
+        const doc=prior.get(path);if(!doc)throw new StandaloneError('SOURCE_CHANGED');
         this.requireScope();
         const bytes = await this.provider.read(path);
         this.requireScope();
@@ -761,15 +822,35 @@ export class StandaloneEngine {
       this.requireScope();
       if (beforeHints.some((hint, i) => hint !== afterHints[i]))
         throw new StandaloneError('SOURCE_CHANGED');
+      // Preserve an explicit cooperative publication cut after the final catalog
+      // fence. Cancellation/revocation can therefore retire authority before any
+      // new generation becomes current, even when no source required reparsing.
+      await this.yieldJob();
+      this.requireScope();
       if (this.stopped || this.paused || revision !== this.revision) return;
-      const next = makeGeneration(this.provider.rootId, [...prior.values()]);
-      if (!this.generationAllowed(next)) throw new StandaloneError('SEARCH_SCOPE_RESTRICTED');
+      const next = this.segmentedStore?null:makeGeneration(this.provider.rootId,[...prior.values()] as SourceVersion[]);
+      const allowedDocuments=[...prior.values()];
+      if(this.hardSearchScope&&allowedDocuments.some(doc=>!this.hardSearchScope!.allows(doc.sourceId)))
+        throw new StandaloneError('SEARCH_SCOPE_RESTRICTED');
+      if (next&&!this.generationAllowed(next)) throw new StandaloneError('SEARCH_SCOPE_RESTRICTED');
       // Repair a corrupt CURRENT recovered from PREVIOUS even when the source
       // content is unchanged, without risking deletion of the fallback snapshot.
-      const publish = this.recoveryNeedsPublication || next.generationId !== this.generation?.generationId;
+      const reusableMixed=allowedDocuments.every(doc=>doc.sourceType==='markdown'||segmentedAttachment(doc));
+      const candidateId=next?.generationId??(reusableMixed
+        ?segmentedGenerationId(this.provider.rootId,allowedDocuments as MixedDocument[]):null);
+      const publish = this.recoveryNeedsPublication || candidateId===null || candidateId !== this.generation?.generationId;
       if (publish) {
         try {
-          const outcome = await this.store.commit(next, () => {
+          const outcome = this.segmentedStore
+            ? await this.segmentedStore.commit(allowedDocuments, () => {
+              if (!this.scopeCurrent() || this.stopped || this.paused || revision !== this.revision)
+                throw new StandaloneError('CANCELLED');
+              this.publishing=true;
+            }, published=>{
+              if(!this.scopeCurrent())return;this.generation=published;this.unavailableAttachments=unavailable;
+              this.recoveryNeedsPublication=false;this.recordState('degraded','COMMIT_FINALIZING');
+            })
+            : await this.store.commit(next!, () => {
             // Use the store's authenticated pre-rename cancellation/cleanup path.
             if (!this.scopeCurrent()) throw new StandaloneError('CANCELLED');
             if (this.stopped || this.paused || revision !== this.revision)
@@ -801,7 +882,7 @@ export class StandaloneEngine {
         this.recordState('degraded', 'CANCEL_DEFERRED');
       } else if (revision !== this.revision) {
         this.recordState('degraded', 'RECONCILING');
-      } else if(unavailable.size||next.documents.some(doc=>doc.sourceType!=='markdown'&&['failed','unsupported'].includes(doc.extractionStatus))){
+      } else if(unavailable.size||allowedDocuments.some(doc=>doc.sourceType!=='markdown'&&['failed','unsupported'].includes(doc.extractionStatus))){
         this.recordState('degraded','ATTACHMENT_UNAVAILABLE');
       } else if (this.maintenanceWarning) {
         this.recordState('degraded', this.maintenanceWarning);
@@ -845,7 +926,7 @@ export class StandaloneEngine {
     if(this.attachments||gen&&!markdownGeneration(gen))throw new StandaloneError('CAPABILITY_UNAVAILABLE');
     const current = (): boolean => this.scopeCurrent() && !signal.aborted && !this.stopped && !this.paused
       && this.revision === revision && this.generation === gen && gen !== null
-      && this.state.status === 'ready' && !this.work && !this.store.isPublicationUncertain();
+      && this.state.status === 'ready' && !this.work && !this.publicationUncertain();
     const check = (): void => {
       if (!current()) throw new StandaloneError(signal.aborted ? 'CANCELLED' : 'SOURCE_STALE');
     };
@@ -921,7 +1002,7 @@ export class StandaloneEngine {
     const current=():boolean=>{
       if(!this.scopeCurrent())retired=true;
       if(!retired&&(signal.aborted||this.stopped||this.paused||this.revision!==revision
-        ||gen===null||this.generation!==gen||this.state.status!=='ready'||this.work||this.store.isPublicationUncertain()))retired=true;
+        ||gen===null||this.generation!==gen||this.state.status!=='ready'||this.work||this.publicationUncertain()))retired=true;
       return !retired;
     };
     const check=():void=>{if(!current())throw new StandaloneError(signal.aborted?'CANCELLED':'SCOPE_CHANGED');};
@@ -1009,7 +1090,7 @@ export class StandaloneEngine {
     const rangeRevision = this.revision;
     const gen = this.generation; // Pin ALL response fields to this immutable snapshot.
     const response = (status: SearchResponse['status'], error: string | null,
-      hits: EvidenceHit[], stale: number, snapshot: IndexGeneration | null = gen): SearchResponse => ({
+      hits: EvidenceHit[], stale: number, snapshot: IndexGeneration|SegmentedGeneration|null = gen): SearchResponse => ({
       protocolVersion: PROTOCOL, requestId: req.requestId, requestedMode: req.requestedMode,
       executedMode: status === 'failed' ? 'none' : 'lexical', status, error,
       indexGenerationId: snapshot?.generationId ?? null, hits,
@@ -1021,7 +1102,7 @@ export class StandaloneEngine {
     // unauthenticated CURRENT or unload irrevocably revokes ALL in-flight hits.
     // Recheck after asynchronous reads and immediately before returning evidence.
     const visibilityFailure = (): string | null => !this.scopeCurrent() ? 'SEARCH_SCOPE_INVALID' : this.stopped ? 'LIFECYCLE_INVALID'
-      : this.store.isPublicationUncertain() ? 'INDEX_PUBLICATION_UNCERTAIN'
+      : this.publicationUncertain() ? 'INDEX_PUBLICATION_UNCERTAIN'
       : this.generation === null ? this.state.error ?? 'INDEX_UNAVAILABLE' : null;
     const denied = (reason: string): SearchResponse => response('failed', reason, [], 0, null);
     if (!this.scopeCurrent()) return denied('SEARCH_SCOPE_INVALID');
@@ -1034,7 +1115,9 @@ export class StandaloneEngine {
     try {
       // Events alone are insufficient. Every search validates the bounded path
       // list AND cheap filesystem version hints, including when there are no
-      // lexical candidates. Only a drift/aged audit invokes full content reads.
+      // lexical candidates. Drift is reconciled immediately; a much less frequent
+      // full-content audit independently recovers pathological missed events while
+      // live hit hashing below keeps stale evidence from ever being published.
       const paths = await this.provider.list();
       this.requireScope();
       const hints = await this.provider.versionHints(paths);
@@ -1045,7 +1128,7 @@ export class StandaloneEngine {
         || hints.length !== this.versionHints.length
         || hints.some((hint, i) => hint !== this.versionHints![i]);
       const age = this.now() - this.verifiedAt;
-      const due = age < 0 || age >= SOURCE_AUDIT_INTERVAL_MS;
+      const due = age < 0 || age >= SOURCE_FULL_AUDIT_INTERVAL_MS;
       if ((drift || due) && !this.stopped && !this.paused && !this.work) this.reconcile();
       if (range) {
         const selected = gen.documents.find(doc => doc.sourceId === range.sourceId);
@@ -1077,7 +1160,8 @@ export class StandaloneEngine {
       const cardIndex=this.attachments&&this.resolveAttachmentLink&&!range&&nativeCurrent()
         ?collectAttachmentCards(gen.documents,this.resolveAttachmentLink,path=>nativeAuthority.allows(path)&&folderAllows(path),scope):new Map();
       const cardFilter=predicates.length>0||req.metadata!==undefined;
-      const candidates: { doc: SourceVersion; block: LexicalBlock; score: number }[] = [];
+      const candidates: { doc: SourceVersion|MixedDocument; block: LexicalBlock; score: number }[] = [];
+      const segmentedDocs:SegmentedAttachmentSource[]=[];
       for (const doc of gen.documents) {
         if (!selectedPath(doc.sourceId))continue;
         if (formats&&!formats.has(doc.sourceType))continue;
@@ -1086,6 +1170,7 @@ export class StandaloneEngine {
         }else if(metadataOnly||cardFilter&&!filterAttachmentCards(cardIndex.get(doc.sourceId)??[],predicates,req.metadata).length)continue;
         if (range && doc.sourceId !== range.sourceId) continue;
         if (doc.extractionStatus !== 'ok' && doc.extractionStatus !== 'partial') continue;
+        if(segmentedAttachment(doc)){segmentedDocs.push(doc);continue;}
         const metadataEvidence = req.metadata || metadataOnly
           ? metadataAnchor(doc, req.metadata, predicates) : null;
         if (doc.sourceType==='markdown'&&(req.metadata || metadataOnly) && !metadataEvidence) continue;
@@ -1122,8 +1207,16 @@ export class StandaloneEngine {
               + matched.length / tokens.length;
           }
           candidates.push({ doc, block, score });
-          if (candidates.length > BOUNDS.blocks) throw new StandaloneError('INDEX_LIMIT');
+          if (candidates.length > (this.attachments?BOUNDS.practicalBlocks:BOUNDS.markdownBlocks))
+            throw new StandaloneError('INDEX_LIMIT');
         }
+      }
+      if(segmentedDocs.length){
+        if(!this.segmentedStore)throw new StandaloneError('INDEX_INCOMPATIBLE');
+        const materialized=await this.segmentedStore.candidates(segmentedDocs,{literal,needle,tokens,mandatoryIds,
+          limit:Math.min(BOUNDS.limit*8,BOUNDS.practicalSources+req.limit)});
+        this.requireScope();
+        for(const row of materialized)candidates.push(row);
       }
       candidates.sort((a, b) => b.score - a.score
         || (a.doc.sourceId < b.doc.sourceId ? -1 : a.doc.sourceId > b.doc.sourceId ? 1 : 0)
@@ -1217,7 +1310,10 @@ export class StandaloneEngine {
         if (!currentPaths.includes(range.sourceId) || stale || this.revision !== rangeRevision || this.generation !== gen)
           throw new StandaloneError('SOURCE_STALE');
       }
-      // Reverify each returned native source after all earlier asynchronous candidates.
+      // Re-read each returned native original after all asynchronous candidate
+      // work. The exact cache/projection was authenticated once above using the
+      // already freshly read bytes; repeating that corpus-sized canonicalization
+      // here adds no authority. This is the final current-original publication cut.
       for(const path of nativeVerified){
         const doc=gen.documents.find(value=>value.sourceId===path);
         if(!doc||doc.sourceType==='markdown')continue;
@@ -1225,7 +1321,6 @@ export class StandaloneEngine {
           if(!nativeCurrent())throw new StandaloneError('SOURCE_CHANGED');
           const bytes=await this.provider.read(path);
           if(!nativeCurrent()||hash(bytes)!==doc.sha256)throw new StandaloneError('SOURCE_CHANGED');
-          await this.attachments!.verify(doc,bytes,nativeAuthority);
           if(!nativeCurrent())throw new StandaloneError('SOURCE_CHANGED');
         }catch{
           stale++;for(let i=hits.length-1;i>=0;i--)if(hits[i]!.sourceId===path)hits.splice(i,1);
@@ -1272,7 +1367,7 @@ export class StandaloneEngine {
   async verifyAttachmentHit(input:EvidenceHit):Promise<void>{
     const hit=structuredClone(input),gen=this.generation,revision=this.revision;
     const current=()=>this.scopeCurrent()&&!this.stopped&&this.generation===gen&&this.revision===revision
-      &&!this.store.isPublicationUncertain();
+      &&!this.publicationUncertain();
     const authority:AttachmentAuthority={current,allows:path=>current()&&(!this.hardSearchScope||this.hardSearchScope.allows(path))};
     const reject=():never=>{throw new StandaloneError('NAVIGATION_REJECTED');};
     if(!current()||!gen||!this.attachments||hit.indexGenerationId!==gen.generationId
@@ -1281,7 +1376,8 @@ export class StandaloneEngine {
     if(!doc||doc.sourceType==='markdown'||doc.sha256!==hit.sourceSha256
       ||doc.sourceType!==hit.sourceFormat||doc.extractionStatus!==hit.attachmentStatus
       ||!['ok','partial'].includes(doc.extractionStatus))return reject();
-    const loc=hit.sourceLocators[0]!,block=doc.blocks[loc.blockOrder];
+    const loc=hit.sourceLocators[0]!,block=segmentedAttachment(doc)
+      ?await this.segmentedStore?.readBlock(doc,loc.blockOrder):doc.blocks[loc.blockOrder];
     if(!block||loc.locatorKind==='markdown'||JSON.stringify(block.locator)!==JSON.stringify(loc)
       ||block.originalText!==hit.originalExcerpt)return reject();
     const bytes=await this.provider.read(doc.sourceId);
@@ -1292,7 +1388,7 @@ export class StandaloneEngine {
   async verifyRelatedCard(hit:EvidenceHit,ref:AttachmentCardRef):Promise<EvidenceHit>{
     const gen=this.generation,revision=this.revision;
     const current=()=>this.scopeCurrent()&&!this.stopped&&this.generation===gen&&this.revision===revision
-      &&!this.store.isPublicationUncertain();
+      &&!this.publicationUncertain();
     const allowed=(path:string)=>current()&&(!this.hardSearchScope||this.hardSearchScope.allows(path));
     if(!current()||!gen||!this.resolveAttachmentLink
       ||!hit.linkedCards?.some(card=>JSON.stringify(card)===JSON.stringify(ref)))

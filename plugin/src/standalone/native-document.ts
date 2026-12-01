@@ -39,7 +39,7 @@ function stableIdentity(identity:AttachmentIdentity):AttachmentIdentity{
 function projected(source:IngestSource,identity:AttachmentIdentity):AttachmentSourceVersion{
   const type=formatForProfile(identity.profileId);
   if(!type||source.sourceType!==type||source.profileId!==identity.profileId||source.properties.length||source.wikiLinks.length
-    ||source.blocks.length>BOUNDS.blocksPerSource)return invalid();
+    ||source.blocks.length>BOUNDS.practicalBlocksPerSource)return invalid();
   return {...source,sourceType:type,profileId:identity.profileId,
     properties:[],wikiLinks:[],attachmentIdentity:stableIdentity(identity),
     blocks:source.blocks.map(block=>{
@@ -93,7 +93,7 @@ export function validateAttachmentDocument(input:unknown,rootId:string):asserts 
       return {...body,locator:original};
     })};
     const verified=validateProjectedSource(source,{sourcePath:doc.sourceId,expectedSha256:doc.sha256,
-      scopeId:rootId,profileId:doc.profileId},doc.extractionStatus);
+      scopeId:rootId,profileId:doc.profileId},doc.extractionStatus,BOUNDS.practicalBlocksPerSource);
     if(canonical(projected(verified,attachmentIdentity))!==canonical(doc))invalid();
   }catch{invalid();}
 }

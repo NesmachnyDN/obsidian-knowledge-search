@@ -62,6 +62,30 @@ class PracticalFormats(unittest.TestCase):
             ('slide:257/shape:2/p:1', 'PPTX-SECOND-SLIDE'),
         ])
 
+    def test_inert_external_workbook_relationship_is_partial_and_never_resolved(self):
+        parts = workbook_parts()
+        rels = 'xl/_rels/workbook.xml.rels'
+        parts[rels] = str(parts[rels]).replace(
+            '</Relationships>',
+            '<Relationship Id="rExternal" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+            'Target="https://example.invalid/private" TargetMode="External"/>'
+            '</Relationships>')
+        result = project('book.xlsx', archive(parts))
+        self.assertEqual(result['extractionStatus'], 'partial')
+        self.assertIn('external-package-content-unrepresented', result['diagnostics'])
+        self.assertTrue(result['blocks'])
+        self.assertNotIn('example.invalid', ''.join(block['originalText'] for block in result['blocks']))
+
+    def test_long_text_line_is_losslessly_chunked_with_addressable_locators(self):
+        authored = ('А' * 70000).encode('utf-8')
+        result = project('long.txt', authored)
+        self.assertEqual(result['extractionStatus'], 'ok')
+        self.assertGreater(len(result['blocks']), 1)
+        self.assertTrue(all(block['locator']['nativeItemRef'].startswith('line:1/chunk:')
+                            for block in result['blocks']))
+        self.assertEqual(''.join(block['originalText'] for block in result['blocks']), 'А' * 70000)
+
     def test_native_archi_ownership_and_authored_relationship(self):
         values = fields(project('model.archimate', documents()['model.archimate']))
         self.assertEqual([key for key, val in values.items() if val == 'ARCH-OWNER'],

@@ -2,18 +2,41 @@ from dataclasses import replace
 from hashlib import sha256
 import unittest
 
-from engine.extraction import DOCX,OCR,PILOT_LIMITS,SCALE_EXPERIMENT_V1,extract_verified
+from engine.document_limits import SCOPED_READER_HARD_MAX, source_bytes
+from engine.extraction import (DOCX, OCR, PDF, PILOT_LIMITS, SCALE_EXPERIMENT_V1,
+                               DOCX_OPERATIONAL_LIMITS, PDF_OPERATIONAL_LIMITS, extract_verified, _docx_relationship_is_inert)
+from engine.practical_ooxml import MAX_ENTRIES, MAX_EXPANDED
 from engine.scope import Source
 from benchmarks.multiformat.scale_fixtures import CASES,rows
 from benchmarks.multiformat.scale_probe import score
 from engine.document import NativeAnchor,NativeLocation,ParsedBlock,ParsedDocument
 
 class ScaleProbeTest(unittest.TestCase):
+    def test_p15_profile_envelope_is_finite_and_measured(self):
+        self.assertEqual(source_bytes(PDF), 64 * 1024**2)
+        self.assertEqual(source_bytes(DOCX), 16 * 1024**2)
+        self.assertEqual(source_bytes('oks-pptx-native-v1'), 64 * 1024**2)
+        for profile in ('oks-xlsx-native-v1', 'oks-archimate-xml-v1',
+                        'oks-csv-native-v1', 'oks-txt-native-v1'):
+            self.assertEqual(source_bytes(profile), 4 * 1024**2)
+        self.assertEqual(SCOPED_READER_HARD_MAX, 64 * 1024**2)
+        self.assertEqual(PDF_OPERATIONAL_LIMITS.pages, 2048)
+        self.assertEqual(DOCX_OPERATIONAL_LIMITS.zip_entries, 1024)
+        self.assertEqual(DOCX_OPERATIONAL_LIMITS.zip_expanded, 128 * 1024**2)
+        self.assertEqual((MAX_ENTRIES, MAX_EXPANDED), (1024, 128 * 1024**2))
+    def test_docx_external_hyperlink_is_inert_but_active_external_relationships_remain_rejected(self):
+        prefix = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+        self.assertTrue(_docx_relationship_is_inert('External', prefix + 'hyperlink'))
+        self.assertTrue(_docx_relationship_is_inert('', prefix + 'image'))
+        for relationship_type in ('image', 'attachedTemplate', 'oleObject', 'unknown-active-kind'):
+            with self.subTest(relationship_type=relationship_type):
+                self.assertFalse(_docx_relationship_is_inert('External', prefix + relationship_type))
+
     def test_existing_limit_and_no_implicit_expansion(self):
         raw=b'x'*(PILOT_LIMITS.input_bytes+1)
         source=Source(raw,sha256(raw).hexdigest())
         with self.assertRaises(ValueError):
-            extract_verified(source,'a.docx',DOCX)
+            extract_verified(source,'a.docx',DOCX,limits=PILOT_LIMITS)
         with self.assertRaises(ValueError):
             extract_verified(source,'a.pdf',OCR,limits=SCALE_EXPERIMENT_V1)
         with self.assertRaises(ValueError):

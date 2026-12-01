@@ -127,6 +127,10 @@ test('lexical exact identifiers, Unicode RU/EN, scope, deterministic tie, filter
     assert.equal((await engine.search(search('SSD', { requestedMode:'hybrid' }))).error, 'CAPABILITY_UNAVAILABLE');
     assert.equal((await engine.search(search('SSD', { requestedMode:'dense' }))).hits.length, 0);
     assert.deepEqual(terms('REQ-BOR-21 POST /v2/items'), ['req-bor-21','req','bor','21','post','v2/items','v2','items']);
+    const dense=Array.from({length:4114},(_,i)=>`term${i}`).join(' ');
+    assert.equal(terms(dense).length,4114,'measured P1.5 TXT lexical density remains admitted');
+    const over=Array.from({length:8193},(_,i)=>`overflow${i}`).join(' ');
+    assert.throws(()=>terms(over),/INDEX_LIMIT/,'lexical density remains independently bounded');
   } finally { await cleanup(); }
 });
 test('05E-A1: literal occurrences and ordered phrases preserve original Unicode evidence without token-only false positives', async () => {
@@ -213,6 +217,61 @@ test('B9: mixed-case and Unicode source order remains stable without false recon
     reader.read = realRead;
     await restarted?.close();
     await cleanup();
+  }
+});
+
+test('P1.5 operational envelope persists 3,588 scoped sources and incrementally reconciles one change',
+  { timeout: 60000 }, async () => {
+  const root=await mkdtemp(join(tmpdir(),'oks-p15-envelope-'));
+  const paths:string[]=[];
+  let engine:StandaloneEngine|undefined, restarted:StandaloneEngine|undefined;
+  let parses=0;
+  const parser={parse:async(path:string,bytes:Uint8Array,rootId:string)=>{
+    parses++;return parseMarkdown(path,bytes,rootId);
+  },close:async()=>{}};
+  try {
+    assert.equal(BOUNDS.sources,512,'AI/graph source guard remains separate');
+    assert.equal(BOUNDS.blocks,32768,'dense evidence limit remains separate');
+    assert.equal(BOUNDS.markdownBlocks,262144);
+    const wideLine=Array.from({length:300},(_,j)=>`term${j}`).join(' ');
+    assert.equal(BOUNDS.practicalSources,8192);
+    assert.equal(BOUNDS.practicalBlocksPerSource,65536);
+    assert.equal(BOUNDS.practicalBlocks,4194304);
+    assert.equal(BOUNDS.generationBytes,256*1024*1024);
+    assert.equal(BOUNDS.practicalGenerationBytes,2*1024*1024*1024);
+    for(let i=0;i<3588;i++){
+      const path=`corpus/${String(i).padStart(4,'0')}.md`;
+      paths.push(path);
+      if(i===0)await mkdir(dirname(join(root,path)),{recursive:true});
+      await writeFile(join(root,path),`# Synthetic ${i}\nP15-TOKEN-${i}\n${'body line\n'.repeat(10)}${i===0?wideLine+'\n':''}`);
+    }
+    const reader=await BoundedVaultReader.open(root,()=>paths);
+    const store=await GenerationStore.open(join(root,'.derived-index'),reader.rootId);
+    engine=new StandaloneEngine(reader,store,parser);
+    await engine.start();await engine.whenIdle();
+    const first=engine.status().generationId;
+    assert.equal(engine.status().sources,3588);
+    assert.ok(engine.status().records>32768);
+    assert.equal((await engine.search(search('term299'))).hits[0]?.sourceId,paths[0]);
+    assert.equal(parses,3588);
+    for(let i=0;i<3;i++){
+      const result:SearchResponse=await engine.search(search('P15-ABSENT'));
+      assert.equal(result.status,'ok');assert.equal(result.indexGenerationId,first);
+    }
+    assert.equal(parses,3588,'ordinary queries must not rebuild the generation');
+    await engine.close();engine=undefined;
+    restarted=new StandaloneEngine(reader,await GenerationStore.open(store.dir,reader.rootId),parser);
+    await restarted.start();await restarted.whenIdle();
+    assert.equal(restarted.status().generationId,first);
+    assert.equal(parses,3588,'compatible persisted source records must be reused');
+    const changed=paths[1700]!;
+    await writeFile(join(root,changed),'# Changed\nP15-UPDATED\n');
+    restarted.changed(changed);await restarted.whenIdle();
+    assert.equal(parses,3589,'one changed source must be the only reparsed source');
+    assert.equal((await restarted.search(search('P15-UPDATED'))).hits[0]?.sourceId,changed);
+  } finally {
+    await engine?.close();await restarted?.close();
+    await rm(root,{force:true,recursive:true});
   }
 });
 
@@ -1131,6 +1190,41 @@ test('B6: missed rename/delete update authoritative path set and restore ready o
   } finally { await cleanup(); }
 });
 
+test('P1.5 frequent searches use metadata hints while bounded full-content audit remains independent', async () => {
+  const root=await mkdtemp(join(tmpdir(),'oks-p15-audit-'));let now=1_000;
+  const paths=new Set(['a.md','b.md']);await writeFile(join(root,'a.md'),'AUDIT-A stable\n');await writeFile(join(root,'b.md'),'AUDIT-B stable\n');
+  const reader=await BoundedVaultReader.open(root,()=>[...paths]);
+  const store=await GenerationStore.open(join(root,'.obsidian/plugins/oks-synthetic-evidence/index'),reader.rootId);
+  const engine=newEngine(reader,store,undefined,()=>now);await engine.start();await engine.whenIdle();
+  const actualRead=reader.read.bind(reader),reads=new Map<string,number>();reader.read=async path=>{reads.set(path,(reads.get(path)??0)+1);return actualRead(path);};
+  try {
+    now+=10_000;const frequent=await engine.search(search('AUDIT-A'));await engine.whenIdle();
+    assert.equal(frequent.status,'ok');assert.equal(reads.get('a.md'),1,'returned hit is live-rehashed');
+    assert.equal(reads.get('b.md')??0,0,'sub-30-second query does not start a corpus byte scan');
+    reads.clear();now+=20_001;const periodic=await engine.search(search('AUDIT-A'));await engine.whenIdle();
+    assert.equal(periodic.status,'degraded');assert.equal(periodic.error,'RECONCILING');
+    assert.ok((reads.get('a.md')??0)>=2,'hit plus 30-second full audit authenticate the selected source');
+    assert.equal(reads.get('b.md'),1,'30-second query-driven audit covers an unreturned source');
+  } finally {reader.read=actualRead;await engine.close();await rm(root,{force:true,recursive:true});}
+});
+
+test('P1.5 incremental publication rereads only the changed parsed source', async () => {
+  const { root, reader, engine, cleanup } = await setup({
+    'a.md':'REQ-INCR-A: old\n','b.md':'REQ-INCR-B: stable\n','c.md':'REQ-INCR-C: stable\n',
+  });
+  const actualRead=reader.read.bind(reader), reads=new Map<string,number>();
+  try {
+    reader.read=async path=>{reads.set(path,(reads.get(path)??0)+1);return actualRead(path);};
+    await writeFile(join(root,'a.md'),'REQ-INCR-A: changed\n');
+    engine.changed('a.md');await engine.whenIdle();
+    assert.equal(engine.status().status,'ready');
+    assert.equal(reads.get('a.md'),2,'changed parsed source is read and reverified');
+    assert.equal(reads.get('b.md')??0,0,'unchanged source is not reread for another source update');
+    assert.equal(reads.get('c.md')??0,0,'unchanged source is not reread for another source update');
+    assert.equal((await engine.search(search('REQ-INCR-A'))).hits[0]?.originalExcerpt,'REQ-INCR-A: changed');
+  } finally { reader.read=actualRead;await cleanup(); }
+});
+
 test('B6: restart reconciles event loss, no full content read for ordinary stable negative queries', async () => {
   const { root, paths, engine, reader, store, cleanup } = await setup({ 'a.md':'REQ-ONE-11: initial\n' });
   let restarted: StandaloneEngine | null = null;
@@ -1184,7 +1278,7 @@ for (const action of ['cancel', 'unload'] as const) {
   });
 }
 
-test('B6: query-driven 30s content audit repairs metadata-invisible edits without an unbounded timer', async () => {
+test('B6: bounded full-content audit repairs metadata-invisible edits without an unbounded timer', async () => {
   const { root, reader, store, cleanup } = await setup({ 'a.md':'REQ-OLD-88: original\n' });
   let clock = 1_000_000;
   const engine = newEngine(reader, await GenerationStore.open(store.dir, reader.rootId), undefined, () => clock);

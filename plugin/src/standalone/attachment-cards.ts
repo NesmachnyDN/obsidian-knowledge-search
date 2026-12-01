@@ -1,8 +1,9 @@
 /** A related card is an independently authorized, source-authored navigation
  * reference, never inherited attachment metadata or AI disclosure authority. */
 import { BOUNDS, hash, validDocumentPath, validPath, matches,
-  type MarkdownSourceVersion,type SourceLocator,type SourceVersion,type Predicate,type SearchMetadata,type TypedProperty } from './contracts';
+  type MarkdownSourceVersion,type SourceLocator,type Predicate,type SearchMetadata,type TypedProperty } from './contracts';
 import { metadataAnchor } from './metadata';
+import type { AttachmentFormat } from './document-formats';
 import type { SourceProvider } from './source';
 import { verifySpan } from '../search/navigation';
 
@@ -13,6 +14,7 @@ export type AttachmentCardRef={
 };
 export const MAX_LINKED_CARDS=8;
 type Candidate={card:MarkdownSourceVersion;ref:AttachmentCardRef;target:string};
+type CardCatalogDocument=MarkdownSourceVersion|Readonly<{sourceType:AttachmentFormat;sourceId:string}>;
 const LINK=/^ {0,3}!?\[\[([^\[\]#|\r\n]+)(?:\|[^\[\]#|\r\n]+)?\]\][ \t]*$/u;
 const FENCE=/^ {0,3}(`{3,}|~{3,})(.*)$/;
 function linkTarget(line:string):string|null{
@@ -20,7 +22,7 @@ function linkTarget(line:string):string|null{
   const target=match?.[1];
   return target&&validDocumentPath(target)&&!validPath(target)?target:null;
 }
-export function collectAttachmentCards(docs:readonly SourceVersion[],resolve:AttachmentLinkResolver,
+export function collectAttachmentCards(docs:readonly CardCatalogDocument[],resolve:AttachmentLinkResolver,
   allowed:(path:string)=>boolean,scope:ReadonlySet<string>|null):Map<string,Candidate[]>{
   const attachments=new Set(docs.filter(doc=>doc.sourceType!=='markdown').map(doc=>doc.sourceId));
   const result=new Map<string,Candidate[]>();
@@ -44,7 +46,7 @@ export function collectAttachmentCards(docs:readonly SourceVersion[],resolve:Att
       const target=linkTarget(block.originalText);if(!target)continue;
       const path=resolve(card.sourceId,target,block.locator.lineStart,block.originalText);
       if(!path||!attachments.has(path)||seen.has(path)||!allowed(path)||(scope&&!scope.has(path)))continue;
-      if(++total>BOUNDS.blocks)throw Error('attachment card limit');
+      if(++total>BOUNDS.practicalBlocks)throw Error('attachment card limit');
       seen.add(path);
       const ref:AttachmentCardRef={sourceId:card.sourceId,sourceSha256:card.sha256,
         originalExcerpt:block.originalText,locator:{...block.locator},properties:structuredClone(card.properties)};

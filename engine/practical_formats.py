@@ -7,7 +7,8 @@ import csv
 from engine.document import ParsedDocument
 from engine.document_profiles import PRACTICAL_PROFILES
 from engine.practical_archimate import archimate
-from engine.practical_common import Evidence, FormatError, MAX_INPUT
+from engine.document_limits import source_bytes
+from engine.practical_common import Evidence, FormatError
 from engine.practical_pptx import pptx
 from engine.practical_text import csv_text, plain_text
 from engine.practical_xlsx import xlsx
@@ -29,7 +30,7 @@ def extract(data: bytes, path: str, digest: str, profile: str) -> ParsedDocument
                               extraction_profile=profile)
     evidence = Evidence(path, digest)
     try:
-        if type(data) is not bytes or len(data) > MAX_INPUT:
+        if type(data) is not bytes or len(data) > source_bytes(profile):
             raise FormatError('input bound')
         route(data, evidence)
     except (ValueError, ET.ParseError, BadZipFile, csv.Error,

@@ -97,6 +97,9 @@ async function atomicFile(dir: string, dest: string, data: Buffer,
     throw error;
   }
 }
+function generationByteLimit(schema: GenerationSchema): number {
+  return schema === MIXED_SCHEMA ? BOUNDS.practicalGenerationBytes : BOUNDS.generationBytes;
+}
 function samePointer(a: Pointer | null, b: Pointer | null): boolean {
   return a === null || b === null ? a === b
     : a.schemaVersion === b.schemaVersion && a.rootId === b.rootId
@@ -132,7 +135,7 @@ export class GenerationStore {
   }
   private async generation(pointer: Pointer): Promise<IndexGeneration> {
     const contents = await readBounded(join(this.dir, 'gen-' + pointer.generationId + '.json'),
-      BOUNDS.generationBytes);
+      generationByteLimit(pointer.schemaVersion));
     if (!contents || hash(contents) !== pointer.contentSha256) throw new StandaloneError('INDEX_CORRUPT');
     let parsed: unknown;
     try { parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(contents)); }
@@ -194,9 +197,9 @@ export class GenerationStore {
     if (this.publicationUncertain) throw new StandaloneError('INDEX_PUBLICATION_UNCERTAIN');
     validateGeneration(generation, this.rootId);
     let serialized: Buffer<ArrayBufferLike> = Buffer.from(JSON.stringify(generation), 'utf8');
-    if (serialized.length > BOUNDS.generationBytes) throw new StandaloneError('INDEX_LIMIT');
+    if (serialized.length > generationByteLimit(generation.schemaVersion)) throw new StandaloneError('INDEX_LIMIT');
     const target = join(this.dir, 'gen-' + generation.generationId + '.json');
-    const existing = await readBounded(target, BOUNDS.generationBytes);
+    const existing = await readBounded(target, generationByteLimit(generation.schemaVersion));
     let actual = generation;
     if (!existing) await generationCapacity(this.dir, 1);
     if (existing) {

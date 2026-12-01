@@ -20,6 +20,8 @@ export type CorpusNoteDecision=Readonly<{
   attachmentReason:'excluded'|'ownership-unavailable';reason:CorpusReason;
   matchedRuleIds:readonly string[];complete:boolean;
 }>;
+// Keep the admitted policy metadata budget independent of lexical source size.
+const MAX_POLICY_METADATA_BYTES=512*1024;
 const modes:readonly CorpusMode[]=['full','note_only','attachments_only','none'];
 const mode=(v:unknown):v is CorpusMode=>typeof v==='string'&&modes.includes(v as CorpusMode);
 const exact=(v:unknown,keys:readonly string[]):v is Record<string,unknown>=>isRecord(v)
@@ -125,7 +127,7 @@ function resolve(config:CorpusConfig,expected:Original,proof:unknown):CorpusNote
   if(!exact(proof,['sourceId','sha256','scopeId','state','properties'])||proof.sourceId!==expected.sourceId
     ||proof.sha256!==expected.sha256||proof.scopeId!==expected.rootId)return decision(revision,'source-mismatch');
   if(typeof proof.state!=='string'||!['absent','external','private','invalid'].includes(proof.state)
-    ||!Array.isArray(proof.properties)||!boundedTyped(proof.properties,false,BOUNDS.propertiesPerSource,BOUNDS.fileBytes*8)
+    ||!Array.isArray(proof.properties)||!boundedTyped(proof.properties,false,BOUNDS.propertiesPerSource,MAX_POLICY_METADATA_BYTES)
     ||new Set(proof.properties.map(p=>p.key)).size!==proof.properties.length)return decision(revision,'metadata-unresolved');
   const properties=proof.properties as TypedProperty[];
   // A complete canonical proof may carry a valid or invalid processing marker;

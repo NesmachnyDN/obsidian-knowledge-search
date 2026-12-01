@@ -80,7 +80,7 @@ export function validPath(path: unknown): path is string {
 export function validDocumentPath(path: unknown): path is string {
   return validVaultRelativePath(path) && (validPath(path) || attachmentFormat(path) !== null);
 }
-export function markdownGeneration(value:IndexGeneration):boolean {
+export function markdownGeneration(value:{schemaVersion:GenerationSchema;documents:readonly {sourceType:string}[]}):value is IndexGeneration {
   return value.schemaVersion===SCHEMA && value.documents.every(doc=>doc.sourceType==='markdown');
 }
 function scalar(value: unknown): value is Scalar {
@@ -143,7 +143,7 @@ export function validateRequest(value: unknown): asserts value is SearchRequest 
         || !value.query.trim() || !Array.isArray(value.scope) || value.scope.length !== 1
         || value.scope[0] !== value.range.sourceId))
       || (value.scope !== undefined && (!Array.isArray(value.scope)
-        || value.scope.length > BOUNDS.sources || !value.scope.every(validDocumentPath)))
+            || value.scope.length > BOUNDS.practicalSources || !value.scope.every(validDocumentPath)))
       || (value.formats !== undefined && (value.requestedMode !== 'lexical' || !Array.isArray(value.formats) || !value.formats.length || value.formats.length > 8
         || !value.formats.every(format => typeof format === 'string' && (format === 'markdown' || Object.hasOwn(ATTACHMENT_PROFILES, format)))
         || new Set(value.formats).size !== value.formats.length))
@@ -194,7 +194,7 @@ export function validateGeneration(value: unknown, rootId: string): asserts valu
       || value.rootId !== rootId || value.readiness !== 'ready' || !isDigest(value.generationId)
       || typeof value.publishedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.publishedAt)
       || Number.isNaN(Date.parse(value.publishedAt)) || new Date(value.publishedAt).toISOString() !== value.publishedAt
-      || !Array.isArray(value.documents) || value.documents.length > BOUNDS.sources
+      || !Array.isArray(value.documents) || value.documents.length > BOUNDS.practicalSources
       || !Array.isArray(value.sourceVersionSet) || value.sourceVersionSet.length !== value.documents.length) {
     throw new StandaloneError('INDEX_INCOMPATIBLE');
   }
@@ -212,14 +212,16 @@ export function validateGeneration(value: unknown, rootId: string): asserts valu
         || !Array.isArray(doc.wikiLinks) || doc.wikiLinks.length > BOUNDS.wikiLinksPerSource
         || !doc.wikiLinks.every(x => typeof x === 'string')
         || !Array.isArray(doc.diagnostics) || !doc.diagnostics.every(x => typeof x === 'string')
-        || !Array.isArray(doc.blocks) || doc.blocks.length > BOUNDS.blocksPerSource
+        || !Array.isArray(doc.blocks)
+        || doc.blocks.length > (doc.sourceType==='markdown'?BOUNDS.blocksPerSource:BOUNDS.practicalBlocksPerSource)
         || entry.sourceId !== doc.sourceId || entry.sha256 !== doc.sha256) {
       throw new StandaloneError('INDEX_INCOMPATIBLE');
     }
     paths.add(doc.sourceId);
     const blocks = doc.blocks as unknown[];
     count += blocks.length;
-    if (count > BOUNDS.blocks) throw new StandaloneError('INDEX_INCOMPATIBLE');
+    const blockLimit=value.schemaVersion===MIXED_SCHEMA?BOUNDS.practicalBlocks:BOUNDS.markdownBlocks;
+    if (count > blockLimit) throw new StandaloneError('INDEX_INCOMPATIBLE');
     if (doc.sourceType!=='markdown') {
       if(value.schemaVersion!==MIXED_SCHEMA)throw new StandaloneError('INDEX_INCOMPATIBLE');
       validateAttachmentDocument(doc,rootId);
