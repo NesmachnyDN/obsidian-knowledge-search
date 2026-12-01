@@ -10,6 +10,9 @@ SHEET_NS = ('http://schemas.openxmlformats.org/spreadsheetml/2006/main',
 MAIN_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'
 MAX_SHEETS = 128
 MAX_CELLS = 131072
+# P1.5 real corpus contains a valid workbook part with ~85k XML nodes.
+# Keep this increase XLSX-only and below the package/archive/text bounds.
+XLSX_MAX_XML_NODES = 131072
 CELL = re.compile(r'([A-Z]{1,3})([1-9][0-9]{0,6})')
 NUMBER = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?')
 
@@ -116,7 +119,7 @@ def _worksheet(package: Package, part: str, sheet_ref: str, name: str,
 
 
 def xlsx(data: bytes, evidence: Evidence) -> None:
-    package = Package(data)
+    package = Package(data, max_xml_nodes=XLSX_MAX_XML_NODES)
     if package.external_content:
         evidence.partial('external-package-content-unrepresented')
     workbook = package.main(MAIN_TYPE)

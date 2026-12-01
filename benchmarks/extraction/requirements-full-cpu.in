@@ -7,5 +7,6 @@ accelerate==1.15.0
 huggingface-hub==1.33.0
 reportlab==5.1.0
 pypdf==7.1.1
+pylatexenc==2.10
 docling-core==2.108.0
 opencv-python-headless==4.14.0.94

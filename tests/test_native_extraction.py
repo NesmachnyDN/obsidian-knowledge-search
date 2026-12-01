@@ -11,6 +11,17 @@ from engine.scope import ScopedReader
 
 
 class NativeBoundaryTests(unittest.TestCase):
+    def test_docx_equation_runtime_dependency_is_pinned_and_inventoried(self):
+        root = Path(__file__).resolve().parents[1] / 'benchmarks' / 'extraction'
+        direct = (root / 'requirements-full-cpu.in').read_text()
+        lock = (root / 'requirements-full-cpu-linux-py312.txt').read_text()
+        import json
+        inventory = json.loads((root / 'full-cpu-installed-inventory.json').read_text())
+        self.assertIn('pylatexenc==2.10', direct)
+        self.assertIn('pylatexenc==2.10', lock)
+        self.assertEqual([(r['package'], r['version']) for r in inventory['installed_distributions']
+                          if r['package'].lower() == 'pylatexenc'], [('pylatexenc', '2.10')])
+
     def test_canonical_native_evidence_has_no_fabricated_byte_span(self):
         loc = NativeLocation(1, (10, 20, 30, 40), 'TOPLEFT', (0, 3))
         block = ParsedBlock('synthetic.pdf', 'digest', 0, 'paragraph', 'abc', None, (),

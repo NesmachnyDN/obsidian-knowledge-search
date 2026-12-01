@@ -135,6 +135,15 @@
     "license": "BSD-3-Clause"
   },
   {
+    "package": "opencv-python-headless",
+    "version": "4.14.0.94",
+    "file": "opencv_python_headless-4.14.0.94-cp37-abi3-manylinux_2_28_x86_64.whl",
+    "sha256": "211e581f5a4670acbbe08fff36a35e9946039d2eea28b80394632d036d1be527",
+    "bytes": 61960165,
+    "origin": "pypi.org",
+    "license": "Apache-2.0 and bundled notices"
+  },
+  {
     "package": "packaging",
     "version": "26.3",
     "file": "packaging-26.3-py3-none-any.whl",
@@ -151,6 +160,15 @@
     "bytes": 155560,
     "origin": "pypi.org",
     "license": "BSD-3-Clause"
+  },
+  {
+    "package": "pylatexenc",
+    "version": "2.10",
+    "file": "pylatexenc-2.10.tar.gz",
+    "sha256": "3dd8fd84eb46dc30bee1e23eaab8d8fb5a7f507347b23e5f38ad9675c84f40d3",
+    "bytes": 162597,
+    "origin": "pypi.org",
+    "license": "MIT"
   },
   {
     "package": "regex",
@@ -223,14 +241,5 @@
     "bytes": 12579646,
     "origin": "pypi.org",
     "license": "Apache 2.0 License"
-  },
-  {
-    "package": "opencv-python-headless",
-    "version": "4.14.0.94",
-    "file": "opencv_python_headless-4.14.0.94-cp37-abi3-manylinux_2_28_x86_64.whl",
-    "sha256": "211e581f5a4670acbbe08fff36a35e9946039d2eea28b80394632d036d1be527",
-    "bytes": 61960165,
-    "origin": "pypi.org",
-    "license": "Apache-2.0 and bundled notices"
   }
 ]

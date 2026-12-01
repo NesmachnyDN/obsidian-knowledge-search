@@ -6,7 +6,7 @@ import stat
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-from engine.practical_common import FormatError, xml
+from engine.practical_common import FormatError, MAX_XML_DEPTH, MAX_XML_NODES, xml
 
 MAX_ENTRIES = 1024
 MAX_EXPANDED = 128 * 1024 * 1024
@@ -106,7 +106,10 @@ class Relationship:
 class Package:
     """All admitted members are bounded in-memory bytes; no archive extraction."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, *, max_xml_nodes: int = MAX_XML_NODES) -> None:
+        if not MAX_XML_NODES <= max_xml_nodes <= 262144:
+            raise FormatError('invalid package XML bound')
+        self.max_xml_nodes = max_xml_nodes
         self.parts = _read_parts(data)
         self.types = self._content_types()
         self.external_content = False
@@ -125,10 +128,13 @@ class Package:
                     raise FormatError('relationship owner missing')
                 self.relationships[owner] = self._relationships(owner, raw)
             elif part.casefold().endswith('.xml'):
-                xml(raw)  # Reject malformed/unsupported XML even in unselected parts.
+                self._xml(raw)  # Reject malformed/unsupported XML even in unselected parts.
+
+    def _xml(self, raw: bytes) -> ET.Element:
+        return xml(raw, max_nodes=self.max_xml_nodes, max_depth=MAX_XML_DEPTH)
 
     def _content_types(self) -> dict[str, str]:
-        root = xml(self.parts['[Content_Types].xml'])
+        root = self._xml(self.parts['[Content_Types].xml'])
         if root.tag != tag(CONTENT_NS, 'Types'):
             raise FormatError('invalid content type manifest')
         defaults: dict[str, str] = {}
@@ -163,7 +169,7 @@ class Package:
         return result
 
     def _relationships(self, owner: str, raw: bytes) -> dict[str, Relationship]:
-        root = xml(raw)
+        root = self._xml(raw)
         if root.tag != tag(PACKAGE_REL_NS, 'Relationships'):
             raise FormatError('invalid relationships root')
         result = {}
@@ -205,7 +211,7 @@ class Package:
              content_type: str | None = None) -> ET.Element:
         if content_type is not None and self.types.get(part) != content_type:
             raise FormatError('unexpected part content type')
-        root = xml(self.parts[part])
+        root = self._xml(self.parts[part])
         if root.tag not in {tag(ns, local) for ns in namespaces}:
             raise FormatError('unexpected package part root')
         return root

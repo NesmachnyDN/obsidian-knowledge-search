@@ -6,7 +6,7 @@ import re
 from engine.practical_common import Evidence, FormatError, MAX_COLUMNS, MAX_FIELD, MAX_ROWS
 
 
-def decode_text(data: bytes) -> str:
+def decode_text(data: bytes, *, allow_form_feed: bool = False) -> str:
     if data.startswith(b'\xef\xbb\xbf'):
         text = data[3:].decode('utf-8')
     else:
@@ -18,7 +18,8 @@ def decode_text(data: bytes) -> str:
             text = data.decode('cp1251')
             if not re.search('[А-Яа-яЁё]{2,}', text):
                 raise FormatError('ambiguous legacy encoding')
-    if any(ord(char) < 32 and char not in '\t\r\n' for char in text):
+    allowed = '\t\r\n\f' if allow_form_feed else '\t\r\n'
+    if any(ord(char) < 32 and char not in allowed for char in text):
         raise FormatError('unsupported text control character')
     return text
 
@@ -80,13 +81,22 @@ def _bounded_chunks(text: str):
 def plain_text(data: bytes, evidence: Evidence) -> None:
     # Preserve physical line numbers across blank lines, CRLF and CR. Long
     # physical lines are losslessly chunked so search does not truncate them.
-    lines = re.split(r'\r\n|\n|\r', decode_text(data))
+    text = decode_text(data, allow_form_feed=True)
+    if '\f' in text:
+        evidence.partial('form-feed-page-break')
+    lines = re.split(r'\r\n|\n|\r', text)
     if lines and not lines[-1]:
         lines.pop()
     if len(lines) > MAX_ROWS:
         raise FormatError('text line bound')
     for line_number, line in enumerate(lines, 1):
-        chunks = list(_bounded_chunks(line)) if len(line.encode('utf-8')) > MAX_FIELD else [line]
-        for chunk_number, chunk in enumerate(chunks, 1):
-            ref = f'line:{line_number}' if len(chunks) == 1 else f'line:{line_number}/chunk:{chunk_number}'
-            evidence.add('line', chunk, ref, row=line_number)
+        segments = line.split('\f')
+        for segment_number, segment in enumerate(segments, 1):
+            chunks = list(_bounded_chunks(segment)) if len(segment.encode('utf-8')) > MAX_FIELD else [segment]
+            for chunk_number, chunk in enumerate(chunks, 1):
+                ref = f'line:{line_number}'
+                if len(segments) > 1:
+                    ref += f'/page-segment:{segment_number}'
+                if len(chunks) > 1:
+                    ref += f'/chunk:{chunk_number}'
+                evidence.add('line', chunk, ref, row=line_number)

@@ -882,8 +882,10 @@ export class StandaloneEngine {
         this.recordState('degraded', 'CANCEL_DEFERRED');
       } else if (revision !== this.revision) {
         this.recordState('degraded', 'RECONCILING');
-      } else if(unavailable.size||allowedDocuments.some(doc=>doc.sourceType!=='markdown'&&['failed','unsupported'].includes(doc.extractionStatus))){
+      } else if(unavailable.size){
         this.recordState('degraded','ATTACHMENT_UNAVAILABLE');
+      } else if(allowedDocuments.some(doc=>doc.sourceType!=='markdown'&&['failed','unsupported'].includes(doc.extractionStatus))){
+        this.recordState('degraded','EVIDENCE_INCOMPLETE');
       } else if (this.maintenanceWarning) {
         this.recordState('degraded', this.maintenanceWarning);
       } else {

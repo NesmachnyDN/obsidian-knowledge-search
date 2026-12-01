@@ -23,15 +23,17 @@ class FormatError(ValueError):
 class BoundedTree(ET.TreeBuilder):
     """Reject DTDs at parser level, including non-UTF-8 XML encodings."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_nodes: int = MAX_XML_NODES, max_depth: int = MAX_XML_DEPTH) -> None:
         super().__init__()
         self.depth = 0
         self.nodes = 0
+        self.max_nodes = max_nodes
+        self.max_depth = max_depth
 
     def start(self, tag: str, attrs: dict[str, str]) -> ET.Element:
         self.depth += 1
         self.nodes += 1
-        if self.depth > MAX_XML_DEPTH or self.nodes > MAX_XML_NODES:
+        if self.depth > self.max_depth or self.nodes > self.max_nodes:
             raise FormatError('XML structure bound')
         return super().start(tag, attrs)
 
@@ -43,10 +45,12 @@ class BoundedTree(ET.TreeBuilder):
         raise FormatError('DTD refused')
 
 
-def xml(data: bytes) -> ET.Element:
+def xml(data: bytes, *, max_nodes: int = MAX_XML_NODES, max_depth: int = MAX_XML_DEPTH) -> ET.Element:
     if len(data) > MAX_XML_BYTES:
         raise FormatError('XML byte bound')
-    return ET.fromstring(data, parser=ET.XMLParser(target=BoundedTree()))
+    if not 1 <= max_nodes <= 262144 or not 1 <= max_depth <= MAX_XML_DEPTH:
+        raise FormatError('invalid XML bounds')
+    return ET.fromstring(data, parser=ET.XMLParser(target=BoundedTree(max_nodes=max_nodes, max_depth=max_depth)))
 
 
 def local_name(tag: str) -> str:

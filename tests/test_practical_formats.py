@@ -86,6 +86,35 @@ class PracticalFormats(unittest.TestCase):
                             for block in result['blocks']))
         self.assertEqual(''.join(block['originalText'] for block in result['blocks']), 'А' * 70000)
 
+    def test_plain_text_form_feed_is_an_explicit_partial_page_break(self):
+        result = project('pages.txt', b'PAGE-ONE\fPAGE-TWO\nTHIRD')
+        self.assertEqual(result['extractionStatus'], 'partial')
+        self.assertIn('form-feed-page-break', result['diagnostics'])
+        self.assertEqual(fields(result), {
+            'line:1/page-segment:1': 'PAGE-ONE',
+            'line:1/page-segment:2': 'PAGE-TWO',
+            'line:2': 'THIRD',
+        })
+        self.assertEqual([block['locator']['row'] for block in result['blocks']], [1, 1, 2])
+        self.assertEqual(project('bad.csv', b'a,b\f1,2')['extractionStatus'], 'failed')
+
+    def test_xlsx_uses_scoped_xml_node_headroom_without_widening_package_default(self):
+        from engine.practical_common import FormatError
+        from engine.practical_ooxml import Package
+        parts = workbook_parts()
+        parts['xl/styles.xml'] = '<styleSheet>' + ''.join(
+            f'<xf numFmtId="{index % 164}"/>' for index in range(70000)) + '</styleSheet>'
+        raw = archive(parts)
+        with self.assertRaises(FormatError):
+            Package(raw)
+        result = project('bounded.xlsx', raw)
+        self.assertIn(result['extractionStatus'], ('ok', 'partial'))
+        self.assertTrue(result['blocks'])
+
+        parts['xl/styles.xml'] = '<styleSheet>' + ''.join(
+            f'<xf numFmtId="{index % 164}"/>' for index in range(131073)) + '</styleSheet>'
+        self.assertEqual(project('over-bound.xlsx', archive(parts))['extractionStatus'], 'failed')
+
     def test_native_archi_ownership_and_authored_relationship(self):
         values = fields(project('model.archimate', documents()['model.archimate']))
         self.assertEqual([key for key, val in values.items() if val == 'ARCH-OWNER'],
