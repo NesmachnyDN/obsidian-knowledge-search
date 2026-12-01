@@ -33,9 +33,10 @@ const lockRecord=(value:unknown):value is CacheWriterLock=>
 async function processStartTicks(pid:number):Promise<string|null>{
   try{
     const raw=await readFile('/proc/'+pid+'/stat','utf8'),end=raw.lastIndexOf(')');
-    if(end<0)return null;
+    if(end<0)throw new StandaloneError('INDEX_UNAVAILABLE');
     const value=raw.slice(end+2).trim().split(/\s+/u)[19];
-    return typeof value==='string'&&/^[0-9]+$/u.test(value)?value:null;
+    if(typeof value!=='string'||!/^[0-9]+$/u.test(value))throw new StandaloneError('INDEX_UNAVAILABLE');
+    return value;
   }catch(error){if((error as NodeJS.ErrnoException)?.code==='ENOENT')return null;throw error;}
 }
 const sameFile=(a:Awaited<ReturnType<typeof lstat>>,b:Awaited<ReturnType<typeof lstat>>):boolean=>
