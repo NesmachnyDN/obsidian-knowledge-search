@@ -1,7 +1,7 @@
 /** OKS-05C production ingestion v3. Not health v2 or Standalone search API v1. */
 import { createHash } from 'node:crypto';
 import { isDigest, validProperty } from '../standalone/contracts';
-import { formatForProfile, type AttachmentFormat, type ExtractionProfile } from '../standalone/document-formats';
+import { ATTACHMENT_PROFILES, formatForProfile, type AttachmentFormat, type ExtractionProfile } from '../standalone/document-formats';
 
 export const INGEST_VERSION = 3 as const;
 export const MAX_REQUEST = 8192;
@@ -84,9 +84,14 @@ const str = (v: unknown, limit = 4096): v is string =>
 const strs = (v: unknown, max: number, size = 4096): v is string[] =>
   Array.isArray(v) && v.length <= max && v.every(s => str(s, size));
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-const validNativeBox = (v: unknown): v is number[] =>
+// Native PDF preflight admits pages up to 8192 points; Python mapping checks
+// every location against its actual page dimensions with 0.1-point tolerance.
+// Keep other profiles and independent table-cell geometry at the legacy bound.
+export const nativePageBoxLimit = (profile: IngestProfile): number =>
+  profile===ATTACHMENT_PROFILES.pdf ? 8192.1 : 2000;
+export const validNativeBox = (v: unknown, maximum=2000): v is number[] =>
   Array.isArray(v) && v.length===4
-    && v.every(x=>num(x) && x>=0 && x<=2000)
+    && Array.from(v).every(x=>num(x) && x>=0 && x<=maximum)
     // Docling BOTTOMLEFT uses top>bottom; never assume ascending Y.
     && v[0]<=v[2];
 const maybe = (v: unknown, pred: (x: unknown) => boolean): boolean => v === null || pred(v);
@@ -163,7 +168,7 @@ export function validRequest(v: unknown): asserts v is IngestRequest {
   const suffix=format==='markdown'?'.md':'.'+format;
   if (!v.sourcePath.toLowerCase().endsWith(suffix)) bad();
 }
-function validLocator(v: unknown, sha256: string, order: number, sourceType: string): v is IngestLocator {
+function validLocator(v: unknown, sha256: string, order: number, sourceType: string, profile: IngestProfile): v is IngestLocator {
   if (!fields(v,['locatorKind','sourceVersion','blockOrder','byteStart','byteEnd','charStart','charEnd',
     'lineStart','lineEnd','nativeItemRef','nativeRepresentation','contentLayer',
     'locations','table','row','diagnostics'],['rowRange','colRange','cellBBox','cellCoordinateOrigin'])
@@ -173,7 +178,7 @@ function validLocator(v: unknown, sha256: string, order: number, sourceType: str
     || !Array.isArray(v.locations) || v.locations.length > 32) return false;
   if (!v.locations.every(location =>
     exact(location,['page','bbox','coordinateOrigin','charStart','charEnd'])
-    && uint(location.page) && location.page > 0 && validNativeBox(location.bbox)
+    && uint(location.page) && location.page > 0 && validNativeBox(location.bbox,nativePageBoxLimit(profile))
     && ['TOPLEFT','BOTTOMLEFT'].includes(String(location.coordinateOrigin))
     && maybe(location.charStart,uint) && maybe(location.charEnd,uint)
     && (location.charStart === null && location.charEnd === null ||
@@ -215,11 +220,11 @@ function validateBlock(block: unknown, index: number, source: IngestSource): voi
       || !str(block.originalText,1024*1024) || !strs(block.headings,64,4096)
       || !strs(block.wikiLinks,512,1024) || !maybe(block.clause,x=>str(x,128))
       || !['verbatim','table-cell-serialization'].includes(String(block.textNature))
-      || !validLocator(block.locator,source.sha256,index,source.sourceType)
+      || !validLocator(block.locator,source.sha256,index,source.sourceType,source.profileId)
       || !Array.isArray(block.cells) || block.cells.length > 2048) bad();
   if (!block.cells.every(cell => fields(cell,['column','originalText','locator'])
     && Object.keys(cell).length === 3 && uint(cell.column) && cell.column > 0
-    && str(cell.originalText,65536) && validLocator(cell.locator,source.sha256,index,source.sourceType))) bad();
+    && str(cell.originalText,65536) && validLocator(cell.locator,source.sha256,index,source.sourceType,source.profileId))) bad();
   if (block.textNature === 'table-cell-serialization' && !block.cells.length) bad();
   if (source.sourceType === 'pdf' && block.originalText.length && block.locator.locatorKind === 'native'
       && block.locator.locations.length === 0 &&
@@ -287,7 +292,7 @@ export function validateReply(v: unknown, req: IngestRequest): asserts v is Inge
       const block = source.blocks[slice.blockOrder];
       if (!block || slice.charEnd > Array.from(block.originalText).length) bad();
       pieces.push(Array.from(block.originalText).slice(slice.charStart,slice.charEnd).join(''));
-      if (!validLocator((chunk.sourceLocators as unknown[])[index],source.sha256,slice.blockOrder,source.sourceType)) bad();
+      if (!validLocator((chunk.sourceLocators as unknown[])[index],source.sha256,slice.blockOrder,source.sourceType,source.profileId)) bad();
     });
     if (pieces.join('\n') !== chunk.originalText
       || !chunk.contextualText.includes(chunk.originalText)) bad();
