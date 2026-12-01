@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { canonicalFrame, MAX_RESPONSE, type IngestResponse, type IngestRequest } from '../plugin/src/advanced/protocol';
+import { canonicalFrame, MAX_RESPONSE, validateProjectedSource, type IngestResponse, type IngestRequest } from '../plugin/src/advanced/protocol';
 import { extractionRequest, parseExtractionFrame, type ExtractionRequest, type ExtractionReply } from '../plugin/src/advanced/extraction-protocol';
 import { verifyProvenance } from '../plugin/src/advanced/provenance';
 const fixtures: {request:IngestRequest;response:IngestResponse;rawBase64:string}[] =
@@ -38,4 +38,39 @@ test('P1 runtime identity reply is bound to the exact nonce and carries no sourc
   for(const invalid of [{...reply,requestId:'d'.repeat(48)},{...reply,source:'untrusted'},
     {...reply,buildId:'invalid'},{...reply,status:'failed'},{...reply,status:'failed',buildId:null,runtimeId:null}])
     assert.throws(()=>parseIdentityFrame(canonicalFrame(invalid,1024),req));
+});
+
+
+test('native PDF page geometry agrees across wire, provenance and persisted source validation',()=>{
+  const fixture=fixtures[1]!;
+  const {tokenizerSnapshot:_t,tessdataPath:_d,artifactsPath:_a,...base}=fixture.request;
+  const req:ExtractionRequest={...base,protocolVersion:5,operation:'extract',
+    profileId:base.profileId as ExtractionRequest['profileId']};
+  const reply:ExtractionReply={protocolVersion:5,requestId:req.requestId,operation:'extract',
+    status:fixture.response.status,source:structuredClone(fixture.response.source),error:null};
+  const raw=Buffer.from(fixture.rawBase64,'base64');
+  const location=reply.source!.blocks[0]!.locator.locations[0]!;
+  location.bbox=[2100,8192.1,2200,8000];
+  const parsed=parseExtractionFrame(canonicalFrame(reply,MAX_RESPONSE),req);
+  verifyProvenance({...parsed,chunks:[]},raw);
+  validateProjectedSource(parsed.source,req,parsed.status);
+  for(const bbox of [[2100,8192.10001,2200,8000],[-1,3000,2200,2000],
+    [2201,3000,2200,2000],[2100,3000,2200]]){
+    location.bbox=bbox;
+    assert.throws(()=>parseExtractionFrame(canonicalFrame(reply,MAX_RESPONSE),req));
+    assert.throws(()=>verifyProvenance({...reply,chunks:[]},raw));
+  }
+  for(const invalid of [NaN,Infinity,-Infinity,undefined]){
+    location.bbox=[2100,invalid as number,2200,8000];
+    assert.throws(()=>verifyProvenance({...reply,chunks:[]},raw));
+  }
+  location.bbox=[2100,3000,2200,8000];
+  delete location.bbox[1];
+  assert.throws(()=>verifyProvenance({...reply,chunks:[]},raw));
+  location.bbox=[2100,8192,2200,8000];
+  for(const profile of ['tesseract-cli-5.3.4-eng-rus','docling-heron-tableformer-fast-2.151.1'] as const){
+    const source={...reply.source!,profileId:profile};
+    assert.throws(()=>validateProjectedSource(source,{...req,profileId:profile},reply.status));
+    assert.throws(()=>verifyProvenance({...reply,source,chunks:[]},raw));
+  }
 });
