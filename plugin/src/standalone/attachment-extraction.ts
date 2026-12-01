@@ -46,6 +46,8 @@ async function acquireCacheLock(dir:string):Promise<string>{
   const lock=join(dir,'write-lock'),startTicks=await processStartTicks(process.pid);
   if(startTicks===null)throw new StandaloneError('INDEX_UNAVAILABLE');
   const payload=canonical({pid:process.pid,schema:LOCK_SCHEMA,startTicks});
+  // symlink(2) publishes its complete target atomically with EEXIST. The target
+  // is owner metadata only and is inspected with lstat/readlink, never followed.
   const publish=async():Promise<boolean>=>{
     try{await symlink(payload,lock);await syncDirectory(dir);return true;}
     catch(error){if((error as NodeJS.ErrnoException)?.code==='EEXIST')return false;throw error;}
