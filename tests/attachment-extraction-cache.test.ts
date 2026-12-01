@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm, symlink, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { hash, validDocumentPath } from '../plugin/src/standalone/contracts';
 import { AttachmentExtractionCache, attachmentRoute, type AttachmentIdentity,
   type AttachmentExtractor } from '../plugin/src/standalone/attachment-extraction';
@@ -112,6 +114,29 @@ test('P1.1b revoked authority and mutation cannot persist or activate a result',
     const revoked:AttachmentExtractor={extract:async input=>{live=false;return empty(root,input);}};
     await assert.rejects(cache.resolveCurrent('a.pdf',identity(),{current:()=>live,allows:()=>true},revoked),/SOURCE_CHANGED/);
     await assert.rejects(readFile(join(cache.dir,'manifest')),{code:'ENOENT'});
+  });
+});
+test('P1.5 kernel cache lock fences an independent writer and releases on process death',async()=>{
+  await fixture(async(root,cache)=>{
+    let calls=0;const extractor:AttachmentExtractor={extract:async input=>{calls++;return empty(root,input);}};
+    await cache.resolveCurrent('a.pdf',identity(),authority,extractor);
+    const lock=join(cache.dir,'write-lock');let child:ChildProcess|undefined;
+    try{
+      child=spawn(process.execPath,['-e',`
+        const fs=require('node:fs'),cp=require('node:child_process');
+        const fd=fs.openSync(process.argv[1],'r+');
+        const r=cp.spawnSync('/usr/bin/flock',['--exclusive','--nonblock','3'],{stdio:['ignore','ignore','ignore',fd]});
+        if(r.status!==0)process.exit(2);process.stdout.write('locked\\n');setInterval(()=>{},1000);
+      `,lock],{stdio:['ignore','pipe','ignore'],env:{PATH:'/usr/bin:/bin'}});
+      const ready=Promise.race([once(child.stdout!,'data'),once(child,'exit').then(()=>{throw Error('lock child exited');})]);
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      try{await Promise.race([ready,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('lock child timeout')),3000);})]);}
+      finally{clearTimeout(timer);}
+      await assert.rejects(new AttachmentExtractionCache(root,'synthetic').resolveCurrent('a.pdf',identity(),authority,extractor),/INDEX_UNAVAILABLE/);
+      const exited=once(child,'exit');child.kill('SIGKILL');await exited;child=undefined;
+      const recovered=await new AttachmentExtractionCache(root,'synthetic').resolveCurrent('a.pdf',identity(),authority,extractor);
+      assert.equal(recovered.route,'cache');assert.equal(calls,1);
+    }finally{if(child&&child.exitCode===null&&child.signalCode===null){const exited=once(child,'exit');child.kill('SIGKILL');await exited;}}
   });
 });
 test('P1.1b incompatible or unknown writer and symlinked key refused',async()=>{

@@ -1,5 +1,4 @@
 /** Host-private source-only cache. No second index or implicit route admission. */
-import { unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { canonical, canonicalFrame } from '../advanced/protocol';
 import { parseExtractionFrame, EXTRACTION_MAX_RESPONSE, type ExtractionConfig, type ExtractionProfile,
@@ -8,7 +7,7 @@ import { verifyProvenance } from '../advanced/provenance';
 import { readAttachmentSource, type TrustedVaultRoot } from '../advanced/source';
 import { AdvancedIngestRunner } from '../advanced/runner';
 import { withPrivateDerivedDirectory } from '../advanced/private-directory';
-import { persist, syncDirectory } from '../advanced/storage';
+import { PrivateKernelLock } from '../advanced/private-kernel-lock';
 import { privateIndexPath } from './source';
 import { sourceOnlyRoute, isExtractionProfile, type AttachmentRoute } from './document-formats';
 import { hash, isDigest, isRecord, StandaloneError, validVaultRelativePath } from './contracts';
@@ -24,7 +23,6 @@ export type CachedExtraction=Readonly<{sourceId:string;sha256:string;identity:At
 export type AttachmentExtractor=Readonly<{extract(input:Readonly<{sourceId:string;sha256:string;profileId:ExtractionProfile}>):Promise<ExtractionReply>}>;
 const absent=(e:unknown)=>((e as NodeJS.ErrnoException)?.code==='ENOENT');
 const corrupt=():never=>{throw new StandaloneError('INDEX_CORRUPT');};
-
 export function attachmentRoute(path:string):AttachmentRoute|null{
   return validVaultRelativePath(path) ? sourceOnlyRoute(path) : null;
 }
@@ -85,7 +83,7 @@ export class AttachmentExtractionCache{
       const original=await readAttachmentSource(this.root,path);current(authority,path);
       const result=await withPrivateDerivedDirectory(this.dir,this.root.path,async dir=>{
         current(authority,path);
-        const lock=join(dir,'write-lock');await persist(lock,Buffer.from('owned'));await syncDirectory(dir);
+        const lock=await PrivateKernelLock.acquire(dir,'write-lock');
         try{
           await this.storage.initialize(dir);current(authority,path);
           const raw=await this.storage.load(dir,path);current(authority,path);
@@ -112,10 +110,7 @@ export class AttachmentExtractionCache{
           await this.storage.save(dir,path,value,async()=>{await fresh();current(authority,path);});
           await fresh();
           return {route:'extract' as const,value};
-        }finally{
-          await unlink(lock).catch(e=>{if(!absent(e))throw e;});
-          await syncDirectory(dir);
-        }
+        }finally{await lock.close();}
       },true);
       current(authority,path);
       const final=await readAttachmentSource(this.root,path);current(authority,path);
