@@ -1,6 +1,6 @@
 {
   "id": "oks-synthetic-evidence",
-  "name": "Obsidian Knowledge Search",
+  "name": "Knowledge Search",
   "version": "0.1.0",
   "minAppVersion": "1.15.1",
   "description": "Offline local Markdown and practical document lexical search, typed Properties filters and exact source navigation.",
