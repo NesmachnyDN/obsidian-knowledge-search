@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm, symlink, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { canonical } from '../plugin/src/advanced/protocol';
 import { hash, validDocumentPath } from '../plugin/src/standalone/contracts';
 import { AttachmentExtractionCache, attachmentRoute, type AttachmentIdentity,
   type AttachmentExtractor } from '../plugin/src/standalone/attachment-extraction';
@@ -112,6 +113,25 @@ test('P1.1b revoked authority and mutation cannot persist or activate a result',
     const revoked:AttachmentExtractor={extract:async input=>{live=false;return empty(root,input);}};
     await assert.rejects(cache.resolveCurrent('a.pdf',identity(),{current:()=>live,allows:()=>true},revoked),/SOURCE_CHANGED/);
     await assert.rejects(readFile(join(cache.dir,'manifest')),{code:'ENOENT'});
+  });
+});
+test('P1.5 stale owned cache lock is reclaimed after writer crash while a live owner remains fenced',async()=>{
+  await fixture(async(root,cache)=>{
+    let calls=0;const extractor:AttachmentExtractor={extract:async input=>{calls++;return empty(root,input);}};
+    await cache.resolveCurrent('a.pdf',identity(),authority,extractor);
+    const stat=await readFile('/proc/'+process.pid+'/stat','utf8'),end=stat.lastIndexOf(')');
+    assert.ok(end>=0);const startTicks=stat.slice(end+2).trim().split(/\s+/u)[19];
+    assert.match(startTicks,/^[0-9]+$/u);
+    const lock=join(cache.dir,'write-lock');
+    await writeFile(lock,canonical({pid:process.pid,schema:'oks-p1-attachment-cache-lock-v1',startTicks}),{mode:0o600});
+    const live=new AttachmentExtractionCache(root,'synthetic');
+    await assert.rejects(live.resolveCurrent('a.pdf',identity(),authority,extractor),/INDEX_UNAVAILABLE/);
+    await rm(lock);
+    await writeFile(lock,canonical({pid:2_147_483_647,schema:'oks-p1-attachment-cache-lock-v1',startTicks:'1'}),{mode:0o600});
+    const recovered=new AttachmentExtractionCache(root,'synthetic');
+    assert.equal((await recovered.resolveCurrent('a.pdf',identity(),authority,extractor)).route,'cache');
+    assert.equal(calls,1);
+    await assert.rejects(readFile(lock),{code:'ENOENT'});
   });
 });
 test('P1.1b incompatible or unknown writer and symlinked key refused',async()=>{
