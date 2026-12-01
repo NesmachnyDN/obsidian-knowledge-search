@@ -123,11 +123,11 @@ test('P1.5 stale owned cache lock is reclaimed after writer crash while a live o
     assert.ok(end>=0);const startTicks=stat.slice(end+2).trim().split(/\s+/u)[19];
     assert.equal(typeof startTicks,'string');assert.match(startTicks!,/^[0-9]+$/u);
     const lock=join(cache.dir,'write-lock');
-    await writeFile(lock,canonical({pid:process.pid,schema:'oks-p1-attachment-cache-lock-v1',startTicks}),{mode:0o600});
+    await symlink(canonical({pid:process.pid,schema:'oks-p1-attachment-cache-lock-v1',startTicks}),lock);
     const live=new AttachmentExtractionCache(root,'synthetic');
     await assert.rejects(live.resolveCurrent('a.pdf',identity(),authority,extractor),/INDEX_UNAVAILABLE/);
     await rm(lock);
-    await writeFile(lock,canonical({pid:2_147_483_647,schema:'oks-p1-attachment-cache-lock-v1',startTicks:'1'}),{mode:0o600});
+    await symlink(canonical({pid:2_147_483_647,schema:'oks-p1-attachment-cache-lock-v1',startTicks:'1'}),lock);
     const recovered=new AttachmentExtractionCache(root,'synthetic');
     assert.equal((await recovered.resolveCurrent('a.pdf',identity(),authority,extractor)).route,'cache');
     assert.equal(calls,1);
