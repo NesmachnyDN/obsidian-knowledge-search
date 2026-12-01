@@ -705,7 +705,40 @@ export class StandaloneEngine {
       for (const path of [...prior.keys()]) if (!live.has(path)) prior.delete(path);
       for(const path of unavailable)if(!live.has(path))unavailable.delete(path);
       let blocks = [...prior.values()].reduce((count, doc) => count + mixedBlockCount(doc), 0);
-      const targets = full ? paths : paths.filter(path => changes.has(path) || !prior.has(path));
+      // A periodic full-content audit must still authenticate every source at
+      // the accepted 30-second query-driven boundary.  Reading a multi-GiB real
+      // corpus serially made that safety check occupy a large fraction of active
+      // time, so unchanged generations use a small bounded read/hash window.
+      // Only changed/new sources enter the parse/extraction path below.  This is
+      // not sampling: every admitted path is byte-read and compared with its
+      // authenticated generation before verifiedAt advances.
+      let fullChanged:Set<string>|null=null,fullUnchanged=0;
+      if(full&&this.generation){
+        fullChanged=new Set<string>();const auditConcurrency=4;
+        for(let offset=0;offset<paths.length;offset+=auditConcurrency){
+          this.requireScope();
+          const batch=paths.slice(offset,offset+auditConcurrency);
+          const observed=await Promise.all(batch.map(async path=>{
+            this.requireScope();const previous=prior.get(path);
+            try{const bytes=await this.provider.read(path);return {path,previous,digest:hash(bytes),error:null as unknown};}
+            catch(error){return {path,previous,digest:null,error};}
+          }));
+          this.requireScope();
+          if(this.stopped||this.paused||revision!==this.revision)return;
+          for(const item of observed){
+            if(item.error){
+              if(!this.attachments||validPath(item.path))throw item.error;
+              if(item.previous)blocks-=mixedBlockCount(item.previous);
+              prior.delete(item.path);unavailable.add(item.path);continue;
+            }
+            if(!item.previous||item.digest!==item.previous.sha256)fullChanged.add(item.path);else fullUnchanged++;
+          }
+          // provider.read() is already asynchronous; do not introduce an extra
+          // physical lifecycle yield before the existing parse/publication cuts.
+          this.requireScope();if(this.stopped||this.paused||revision!==this.revision)return;
+        }
+      }
+      const targets = full ? (fullChanged?[...fullChanged]:paths) : paths.filter(path => changes.has(path) || !prior.has(path));
       // Sources parsed in this run need a second byte check before publication.
       // Reused authenticated versions were already byte-verified above; the
       // before/after version-hint fence detects ordinary concurrent drift, while
@@ -755,6 +788,13 @@ export class StandaloneEngine {
         reverify.add(path);
         await this.yieldJob(); // bounded per-source cooperative scheduling
         this.requireScope();
+      }
+      // Preserve the established physical cancellation/revocation checkpoints
+      // for every unchanged source. Reads are concurrent, but lifecycle yields
+      // remain source-count equivalent to the serial audit they replace.
+      if(fullChanged)for(let i=0;i<fullUnchanged;i++){
+        await this.yieldJob();this.requireScope();
+        if(this.stopped||this.paused||revision!==this.revision)return;
       }
       if (this.stopped || this.paused || revision !== this.revision) return;
       // Newly parsed/extracted bytes may have changed while their parser ran, so
