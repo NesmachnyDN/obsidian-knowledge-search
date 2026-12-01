@@ -2,6 +2,88 @@
 
 OKS-04B provides `app.plugins.plugins["oks-synthetic-evidence"].api`, an in-process object with `apiVersion: 1` and async `request(input: unknown)`. The installed plugin ID is still the historical development ID. No HTTP server, socket, external process, model, Python installation or network request is involved. This interface is available after plugin load; readiness can still be `initializing` until workspace layout and reconciliation finish. It is a local developer interface, not remote access or a security boundary against other already-trusted plugins/eval callers.
 
+## Bounded assistant CLI (P1.4)
+
+This Linux desktop adapter uses the installed Obsidian CLI and the same
+Standalone API/controller/lexical generation as the Search UI. It requires a
+running Obsidian host with the intended Vault open, the CLI and OKS enabled,
+and a local Node.js executable (Node 22 test baseline). Attachments require the
+existing admitted local document profile; Markdown does not. No additional
+listener, file reader, index, search implementation, AI provider or network
+operation is introduced. Use the repository checkout containing this script;
+it is an external client, not a fourth plugin package asset.
+
+The explicit `--vault` argument is the configured Vault name or ID, not a
+filesystem path. It is passed as the first Obsidian CLI parameter, as specified
+in the [Obsidian CLI help](https://obsidian.md/help/cli). If necessary set
+`OBSIDIAN_CLI` to the trusted installed CLI executable. There is no implicit
+selection of the active Vault. The examples below use generated synthetic
+materials; substitute only an authorized local Vault and actual authored
+Properties. Never send source-bearing output to public logs or an external AI
+provider without separate permission.
+
+```sh
+node scripts/oks-assistant-cli.mjs status --vault synthetic
+node scripts/oks-assistant-cli.mjs search --vault synthetic --query 'CIRCUIT-440'
+node scripts/oks-assistant-cli.mjs search --vault synthetic --query 'АРХИВ-442' \
+  --where project:string:eq:synthetic --where status:string:eq:current
+node scripts/oks-assistant-cli.mjs search --vault synthetic --query 'ARCH-CLI-921' \
+  --where priority:number:eq:7 --folder current --format markdown
+node scripts/oks-assistant-cli.mjs search --vault synthetic --query 'CIRCUIT-440' \
+  --limit 5 --max-excerpt-bytes 2048 --max-bytes 8192
+```
+
+Search uses literal (default) or `--match terms`, with 1–50 hits (default 10).
+Repeat `--where key:type:operator:value` to AND typed predicates, using literal
+string/date values and JSON for other types. An empty query requires at least
+one predicate. Repeat `--scope` for exact Vault-relative sources, `--folder` for
+subtree restrictions and `--format` for an allowlisted format: markdown, pdf,
+docx, xlsx, pptx, archimate, csv or txt. File and folder selectors intersect;
+multiple values of the same selector are alternatives. Folder matching uses
+path segments. These are native lexical selectors, evaluated before Top-K.
+Linked-card predicates remain independent source checks: a linked card must
+also be in the requested file/folder scope and hard scope; selecting an
+attachment's format does not exclude its authorized Markdown card context.
+An unsupported format is an invalid selector, not a request for fallback.
+
+The existing API v1 envelope supports a bounded projection of native-v2 search:
+`{apiVersion:1,operation:"assistant-search",request:SearchRequest,output:{maxBytes,maxExcerptBytes}}`.
+The response's `value.assistantVersion` is 1. Its `request` is the canonical
+request (including a deterministic request ID), `response` is the canonical
+native search response, and `effectiveScope` identifies the authorized-index
+intersection and the pinned generation, not an enumerated file inventory.
+`index` is a separate current status snapshot; attachment coverage is included
+only when its generation matches the response. `response.hits` contains
+unchanged original evidence including sourceId (Vault-relative), sourceSha256,
+native locators, typed Properties and independently authorized linked-card
+references. A Markdown locator identifies a Markdown source; sourceFormat
+identifies attachment formats. Do not equate linked-card metadata with
+attachment metadata. Use the source version and native locator to verify the
+original; a later search revalidates freshness rather than relying on cached
+assistant output. The interface does not expose a general file reader.
+
+The output defaults to 131072 UTF-8 bytes (range 4096–131072) and 4096 UTF-8
+bytes per original or linked-card excerpt (range 128–65536). Limits apply to
+the entire JSON envelope before transport and preserve complete evidence:
+an oversized hit is omitted, never clipped or renumbered. Inspect
+`output.returnedHits`, `returnedSources`, `omittedHits`, `excerptOmissions`,
+`byteOmissions`, and `limitReached`. The latter means the native Top-K
+may have additional matches; total matches are not counted
+(`totalMatchesKnown:false`). `response.status` remains the native
+`ok/degraded/failed` result, separate from projection omissions. A response
+without coverage must not be interpreted as complete format coverage. A
+bound that cannot contain the metadata produces `OUTPUT_LIMIT`.
+There is no silent fallback to another mode or wider scope.
+
+Stdout contains one JSON envelope; child diagnostic output is never forwarded.
+Exit codes: 0 = ready status or successful native search with no projection
+omissions; 2 = invalid local arguments; 3 = host CLI unavailable/timed out;
+4 = invalid/oversized transport response; 5 = API error, unavailable status or
+native failed search; 6 = degraded/busy status, degraded search, or projection
+omissions. Inspect the JSON even on nonzero exits. Child execution is bounded
+to 30 seconds; request serialization is capped at 16 KiB. No complete
+full-format, OCR, cross-platform or operational MVP claim follows.
+
 ## Supported Obsidian CLI bridge
 
 With the disposable test Vault open and Obsidian's supported CLI enabled, invoke `eval`:

@@ -41,7 +41,7 @@
   assert(p.sourceReader.hardSearchScope.allows('hidden.pdf')===false,'HARD_SCOPE');
   const mixed=await query(p,'CIRCUIT-440');
   assert(JSON.stringify([...new Set(mixed.hits.map(hit=>hit.sourceId))].sort())===
-    JSON.stringify(['b11.pdf','b12.docx','m11.md']),'MIXED');
+    JSON.stringify(['b11.pdf','b12.docx','book.xlsx','deck.pptx','m11.md','model.archimate','notes.txt','table.csv']),'MIXED');
   assert(new Set(mixed.hits.map(hit=>hit.indexGenerationId)).size===1,'GENERATION');
   const fs=require('node:fs');
   const oracle=JSON.parse(fs.readFileSync(process.env.repo+'/benchmarks/multiformat/oracle-p1-documents.json','utf8'));

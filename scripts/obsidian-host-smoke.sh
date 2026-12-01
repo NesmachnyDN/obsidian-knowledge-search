@@ -166,8 +166,13 @@ if [[ "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then
     cp "$repo/benchmarks/multiformat/fixtures-p1-documents/$name" "$tmp/vault/$name"
   done
   cp "$tmp/vault/b11.pdf" "$tmp/vault/hidden.pdf"
-  python3 -B "$repo/benchmarks/multiformat/practical_format_fixtures.py" "$tmp/vault"
-  printf '%s\n' '---' 'project: synthetic' '---' '[[b11.pdf]]' '![[b12.docx]]' > "$tmp/vault/card.md"
+  python3 -B "$repo/benchmarks/multiformat/practical_format_fixtures.py" "$tmp/vault" --assistant
+  printf '%s\n' '---' 'project: synthetic' 'status: current' 'priority: 7' '---' '[[b11.pdf]]' '![[b12.docx]]' > "$tmp/vault/card.md"
+  mkdir -p "$tmp/vault/current" "$tmp/vault/historical" "$tmp/vault/other"
+  printf '%s\n' '---' 'project: synthetic' 'status: current' 'priority: 7' '---' 'ARCH-CLI-921 Актуальный контур' > "$tmp/vault/current/decision.md"
+  printf '%s\n' '---' 'project: synthetic' 'status: historical' 'priority: 7' '---' 'ARCH-CLI-921 Historical' > "$tmp/vault/historical/decision.md"
+  printf '%s\n' '---' 'project: other' 'status: current' 'priority: "7"' '---' 'ARCH-CLI-921 Other' > "$tmp/vault/other/decision.md"
+  printf '%s\n' 'ARCH-CLI-UNSUPPORTED' > "$tmp/vault/unsupported.xyz"
 fi
 # Separate opt-in tests use *only* synthetic sources and existing local artifacts.
 if [[ "${OKS_ADVANCED_INGESTION_TEST:-0}" == 1 || "${OKS_ADVANCED_RETRIEVAL_TEST:-0}" == 1 ]]; then
@@ -288,7 +293,7 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
   sleep 3
   initial="$(timeout 8s "$cli" eval "code=JSON.stringify({plugin:!!app.plugins.plugins[\"oks-synthetic-evidence\"],status:app.plugins.plugins[\"oks-synthetic-evidence\"]?.standalone?.status(),error:app.plugins.plugins[\"oks-synthetic-evidence\"]?.standaloneError})")"
   expected_sources=2
-  if [[ "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then expected_sources=5; fi
+  if [[ "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then expected_sources=8; fi
   [[ "$initial" == *"\"status\":\"ready\""* && "$initial" == *"\"sources\":$expected_sources"* ]] ||
     { printf "HOST_SMOKE_FAILURE: native plugin not indexed; result=%s\n" "$initial" >&2; exit 1; }
   if [[ "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then
@@ -303,6 +308,7 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
     [[ "$p1" == *"OBSIDIAN_P1_NATIVE_PASS: reload"* ]] ||
       { echo "HOST_SMOKE_FAILURE: P1 native reload ($p1)" >&2; exit 1; }
     printf "%s\n" "$p1"
+    timeout 210s node "$repo/scripts/obsidian-assistant-cli-smoke.mjs"
     exit 0
   fi
   if [[ "${OKS_NATIVE_SCOPE_TEST:-0}" == 1 ]]; then

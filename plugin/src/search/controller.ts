@@ -20,6 +20,7 @@ import { parseGraphQuery } from '../standalone/graph-expansion';
 import { freezeScope, parseScopeSelector, type ScopeSelector, type ScopedSearch, type ScopeSnapshot } from '../standalone/chat-scope';
 import type { NavigationAuthority } from './navigation';
 import { diagnostics, safeCode, statusSnapshot, type SearchStatus } from './status';
+import { assistantResponse, parseAssistantOutput, type AssistantSearchResponse } from './assistant-response';
 
 export type ApiError = { apiVersion: 1; ok: false; error: string };
 export type ApiResult<T> = { apiVersion: 1; ok: true; value: T } | ApiError;
@@ -38,6 +39,8 @@ export function parseSearch(value: unknown): SearchRequest {
     if (bytes > 16384) throw new StandaloneError('INVALID_REQUEST');
   };
   for (const path of value.scope ?? []) count(path);
+  for (const folder of value.folders ?? []) count(folder);
+  for (const format of value.formats ?? []) count(format);
   if (value.range) {
     count(value.range.sourceId); count(value.range.sourceSha256);
     for (const offset of [value.range.byteStart,value.range.byteEnd,value.range.charStart,value.range.charEnd]) count(offset);
@@ -2378,14 +2381,22 @@ export class SearchController {
 export class StandaloneApi {
   readonly apiVersion = 1;
   constructor(private readonly controller: SearchController) {}
-  async request(input: unknown): Promise<ApiResult<SearchStatus | SearchResponse | LocalGraphResult | string>> {
+  async request(input: unknown): Promise<ApiResult<SearchStatus | SearchResponse | LocalGraphResult | AssistantSearchResponse | string>> {
     try {
       if (!isRecord(input)) return failure('INVALID_REQUEST');
       if (input.apiVersion !== 1) return failure('API_VERSION_UNSUPPORTED');
-      if (typeof input.operation !== 'string' || !['status','search','graph-search','diagnostics'].includes(input.operation)) return failure('INVALID_REQUEST');
-      const allowed = input.operation === 'search' || input.operation === 'graph-search' ? ['apiVersion','operation','request'] : ['apiVersion','operation'];
+      if (typeof input.operation !== 'string' || !['status','search','assistant-search','graph-search','diagnostics'].includes(input.operation)) return failure('INVALID_REQUEST');
+      const allowed = input.operation === 'assistant-search' ? ['apiVersion','operation','request','output'] : input.operation === 'search' || input.operation === 'graph-search' ? ['apiVersion','operation','request'] : ['apiVersion','operation'];
       if (Object.keys(input).some(k => !allowed.includes(k))) return failure('INVALID_REQUEST');
       if (input.operation === 'search') return await this.controller.search(input.request);
+      if (input.operation === 'assistant-search') {
+        const request=parseSearch(input.request), output=parseAssistantOutput(input.output);
+        if (request.requestedMode!=='lexical') return failure('CAPABILITY_UNAVAILABLE');
+        const result=await this.controller.search(request);
+        if(!result.ok) return result;
+        try { return {apiVersion:1,ok:true,value:assistantResponse(request,result.value,this.controller.status(),output)}; }
+        catch(error) { return failure(error instanceof StandaloneError ? error.code : 'INTERNAL_FAILURE'); }
+      }
       if (input.operation === 'graph-search') return await this.controller.graphSearch(input.request);
       const status = this.controller.status();
       return { apiVersion: 1, ok: true, value: input.operation === 'status' ? status : diagnostics(status) };
