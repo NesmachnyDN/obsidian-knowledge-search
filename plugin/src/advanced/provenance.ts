@@ -1,5 +1,5 @@
 /** Independently validate backend-reported provenance against verified raw source bytes. */
-import { canonical, IngestError, sha, type IngestLocator, type IngestResponse } from './protocol';
+import { canonical, IngestError, sha, nativePageBoxLimit, validNativeBox, type IngestLocator, type IngestResponse } from './protocol';
 
 function invalid():never { throw new IngestError('ADVANCED_PROTOCOL_INVALID'); }
 type Boundary={char:number;line:number};
@@ -54,10 +54,8 @@ export function verifyProvenance(reply: Pick<IngestResponse,'source'|'status'|'c
         for(const location of loc.locations) {
           if(!Number.isInteger(location.page) || location.page<1
             || source.pageCount!==null && location.page>source.pageCount) invalid();
-          const [left,top,right,bottom]=location.bbox;
-          if(left===undefined||top===undefined||right===undefined||bottom===undefined
-            ||[left,top,right,bottom].some(x=>!Number.isFinite(x)||x<0||x>2000)
-            ||left>right || (location.coordinateOrigin!=='TOPLEFT'
+          if(!validNativeBox(location.bbox,nativePageBoxLimit(source.profileId))
+            ||(location.coordinateOrigin!=='TOPLEFT'
               && location.coordinateOrigin!=='BOTTOMLEFT')) invalid();
           if(location.charStart!==null && location.charEnd!==null
             && location.charEnd>Array.from(original).length
@@ -67,10 +65,7 @@ export function verifyProvenance(reply: Pick<IngestResponse,'source'|'status'|'c
           const bbox=loc.cellBBox??null, origin=loc.cellCoordinateOrigin??null;
           if ((bbox===null)!==(origin===null)) invalid();
           if(bbox!==null){
-            const [left,top,right,bottom]=bbox;
-            if(left===undefined||top===undefined||right===undefined||bottom===undefined
-              ||[left,top,right,bottom].some(x=>!Number.isFinite(x)||x<0||x>2000)
-              ||left>right||!loc.rowRange||!loc.colRange
+            if(!validNativeBox(bbox)||!loc.rowRange||!loc.colRange
               ||(origin!=='TOPLEFT' && origin!=='BOTTOMLEFT')
               ||loc.rowRange[1]!<=loc.rowRange[0]!
               ||loc.colRange[1]!<=loc.colRange[0]!) invalid();
