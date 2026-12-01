@@ -48,9 +48,11 @@ def _shape_tree(root: ET.Element, ref: str, evidence: Evidence, heading: str, la
     if tree is None:
         raise FormatError('missing slide shape tree')
     ids: set[str] = set()
+    shape_count = 0
 
-    def visit(parent: ET.Element) -> None:
-        for shape in parent:
+    def visit(parent: ET.Element, prefix: tuple[int, ...] = ()) -> None:
+        nonlocal shape_count
+        for ordinal, shape in enumerate(parent, 1):
             kind = shape.tag.rsplit('}', 1)[-1]
             if kind in ('nvGrpSpPr', 'grpSpPr'):
                 continue
@@ -60,12 +62,18 @@ def _shape_tree(root: ET.Element, ref: str, evidence: Evidence, heading: str, la
             nv = next((child for child in shape if child.tag.startswith('{' + ns + '}nv')), None)
             info = nv.find(tag(ns, 'cNvPr')) if nv is not None else None
             identity = info.get('id', '') if info is not None else ''
-            if not re.fullmatch(r'[1-9][0-9]{0,9}', identity) or identity in ids or len(ids) >= MAX_SHAPES:
-                raise FormatError('invalid slide shape identity')
-            ids.add(identity)
-            shape_ref = f'{ref}/shape:{identity}'
+            shape_count += 1
+            if shape_count > MAX_SHAPES:
+                raise FormatError('slide shape count bound')
+            position = prefix + (ordinal,)
+            if re.fullmatch(r'[1-9][0-9]{0,9}', identity) and identity not in ids:
+                ids.add(identity)
+                shape_ref = f'{ref}/shape:{identity}'
+            else:
+                evidence.partial('noncanonical-slide-shape-identity')
+                shape_ref = f'{ref}/shape-order:{".".join(map(str, position))}'
             if kind == 'grpSp':
-                visit(shape)
+                visit(shape, position)
             elif kind in ('sp', 'cxnSp'):
                 body = shape.find(tag(ns, 'txBody'))
                 if body is not None:

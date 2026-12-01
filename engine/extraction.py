@@ -8,6 +8,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import PurePosixPath
 import stat
+from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from engine.document import ParsedDocument
@@ -19,6 +20,7 @@ from engine.scope import ScopedReader, Source
 MAX_BYTES = 65536
 MAX_PAGES = 8
 MAX_PAGE_POINTS = 2000
+PDF_NATIVE_MAX_PAGE_POINTS = 8192
 MAX_ZIP_ENTRIES = 256
 MAX_ZIP_EXPANDED = 8 * 1024 * 1024
 DOCX = 'docling-docx-2.151.1'
@@ -62,9 +64,17 @@ def _docx_relationship_is_inert(target_mode, relationship_type):
     return str(relationship_type).rsplit('/', 1)[-1].casefold() == 'hyperlink'
 
 
+def _docx_external_is_sanitizable(target_mode, relationship_type):
+    """External display/template references may be omitted from an in-memory parser copy only."""
+    if str(target_mode).casefold() != 'external':
+        return False
+    return str(relationship_type).rsplit('/', 1)[-1].casefold() in {'image', 'attachedtemplate'}
+
+
 def _docx_preflight(data, limits=PILOT_LIMITS):
     from defusedxml.ElementTree import fromstring
 
+    sanitizable_external = False
     with ZipFile(BytesIO(data)) as archive:
         entries = archive.infolist()
         names = set()
@@ -100,29 +110,66 @@ def _docx_preflight(data, limits=PILOT_LIMITS):
                         continue
                     # Hyperlinks are inert authored metadata for the local DOCX extractor.
                     # They are not dereferenced and therefore do not grant any network
-                    # capability. External templates, images, OLE and unknown relationship
-                    # kinds remain rejected before document conversion.
-                    if not _docx_relationship_is_inert(relationship.get('TargetMode', ''), relationship.get('Type', '')):
-                        raise ValueError('external active document relationship')
+                    # capability. Reviewed external image/template references may be
+                    # omitted only from an in-memory parser copy; OLE and unknown active
+                    # relationship kinds remain rejected before document conversion.
+                    mode, kind = relationship.get('TargetMode', ''), relationship.get('Type', '')
+                    if _docx_relationship_is_inert(mode, kind):
+                        continue
+                    if _docx_external_is_sanitizable(mode, kind):
+                        sanitizable_external = True
+                        continue
+                    raise ValueError('external active document relationship')
             if name.endswith('vbaProject.bin'):
                 raise ValueError('active document content')
         if 'word/document.xml' not in names or '[Content_Types].xml' not in names:
             raise ValueError('invalid DOCX')
-        return bool(any(n.startswith(('word/header', 'word/footer')) and n.endswith('.xml')
-                        for n in names))
+        return (bool(any(n.startswith(('word/header', 'word/footer')) and n.endswith('.xml')
+                         for n in names)), sanitizable_external)
 
 
-def _pdf_preflight(data, limits=PILOT_LIMITS):
+def _docx_without_sanitizable_external(data):
+    """Remove only reviewed external image/template relationships from a parser copy."""
+    from defusedxml.ElementTree import fromstring
+
+    output = BytesIO()
+    with ZipFile(BytesIO(data)) as source, ZipFile(output, 'w') as target:
+        for item in source.infolist():
+            raw = source.read(item)
+            if item.filename.endswith('.rels'):
+                root = fromstring(raw)
+                changed = False
+                for relationship in list(root):
+                    if _docx_external_is_sanitizable(relationship.get('TargetMode', ''),
+                                                      relationship.get('Type', '')):
+                        root.remove(relationship)
+                        changed = True
+                if changed:
+                    raw = ET.tostring(root, encoding='utf-8', xml_declaration=True)
+            target.writestr(item, raw)
+    return output.getvalue()
+
+
+def _pdf_preflight(data, limits=PILOT_LIMITS, *, max_page_points=MAX_PAGE_POINTS,
+                   allow_xref_repair=False, diagnostics=None):
     from pypdf import PdfReader
+    from pypdf.errors import PdfReadError
 
     if not data.startswith(b'%PDF-'):
         raise ValueError('invalid PDF signature')
-    reader = PdfReader(BytesIO(data), strict=True)
+    try:
+        reader = PdfReader(BytesIO(data), strict=True)
+    except PdfReadError:
+        if not allow_xref_repair:
+            raise
+        reader = PdfReader(BytesIO(data), strict=False)
+        if diagnostics is not None:
+            diagnostics.append('pdf-xref-repaired')
     if reader.is_encrypted or not 1 <= len(reader.pages) <= limits.pages:
         raise ValueError('encrypted or out-of-bound PDF')
     for page in reader.pages:
-        if not (0 < float(page.mediabox.width) <= MAX_PAGE_POINTS
-                and 0 < float(page.mediabox.height) <= MAX_PAGE_POINTS):
+        if not (0 < float(page.mediabox.width) <= max_page_points
+                and 0 < float(page.mediabox.height) <= max_page_points):
             raise ValueError('PDF page geometry bound')
     return len(reader.pages)
 
@@ -135,22 +182,27 @@ def _docling(data, path, digest, profile, artifacts=None, tessdata=None, *, limi
     from docling_core.types.doc import ContentLayer
 
     diagnostics = []
+    parse_data = data
     if profile == DOCX:
-        has_furniture = _docx_preflight(data, limits)
+        has_furniture, sanitize_external = _docx_preflight(data, limits)
+        if sanitize_external:
+            parse_data = _docx_without_sanitizable_external(data)
+            diagnostics.append('external-docx-reference-unrepresented')
         converter = DocumentConverter(allowed_formats=[InputFormat.DOCX])
     elif profile in (STRUCTURED_PDF, STRUCTURED_SCAN):
         from engine.structured_pdf import structured_converter
         page_count = _pdf_preflight(data, limits)
         converter = structured_converter(artifacts, tessdata, profile == STRUCTURED_SCAN)
     else:
-        page_count = _pdf_preflight(data, limits)
+        page_count = _pdf_preflight(data, limits, max_page_points=PDF_NATIVE_MAX_PAGE_POINTS,
+                                    allow_xref_repair=True, diagnostics=diagnostics)
         diagnostics.append('native-pdf-layout-tables-reading-order-not-inferred')
         options = NativePdfPipelineOptions(parser_threads=1, generate_page_images=False,
                                            generate_picture_images=False, document_timeout=limits.timeout)
         converter = DocumentConverter(
             allowed_formats=[InputFormat.PDF],
             format_options={InputFormat.PDF: NativePdfFormatOption(pipeline_options=options)})
-    result = converter.convert(DocumentStream(name=PurePosixPath(path).name, stream=BytesIO(data)),
+    result = converter.convert(DocumentStream(name=PurePosixPath(path).name, stream=BytesIO(parse_data)),
                                raises_on_error=False, max_num_pages=limits.pages,
                                max_file_size=limits.input_bytes)
     status = result.status.value

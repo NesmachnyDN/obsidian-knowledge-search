@@ -24,7 +24,7 @@ class ScaleProbeTest(unittest.TestCase):
         self.assertEqual(DOCX_OPERATIONAL_LIMITS.zip_entries, 1024)
         self.assertEqual(DOCX_OPERATIONAL_LIMITS.zip_expanded, 128 * 1024**2)
         self.assertEqual((MAX_ENTRIES, MAX_EXPANDED), (1024, 128 * 1024**2))
-    def test_docx_external_hyperlink_is_inert_but_active_external_relationships_remain_rejected(self):
+    def test_docx_external_relationships_are_not_misclassified_as_inert(self):
         prefix = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
         self.assertTrue(_docx_relationship_is_inert('External', prefix + 'hyperlink'))
         self.assertTrue(_docx_relationship_is_inert('', prefix + 'image'))
