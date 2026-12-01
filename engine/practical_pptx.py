@@ -1,4 +1,5 @@
 """Native slide paragraphs, table cells and accessible notes, without rendering."""
+from collections import Counter
 import re
 from xml.etree import ElementTree as ET
 
@@ -47,7 +48,11 @@ def _shape_tree(root: ET.Element, ref: str, evidence: Evidence, heading: str, la
     tree = root.find(f'{tag(ns, "cSld")}/{tag(ns, "spTree")}')
     if tree is None:
         raise FormatError('missing slide shape tree')
-    ids: set[str] = set()
+    # XML admission already bounds the tree. Count every authored shape ID,
+    # including unsupported shapes and the root group, before using any ID as
+    # an unambiguous locator. Later occurrences cannot invalidate earlier hits.
+    id_counts = Counter(info.get('id', '') for info in tree.iter(tag(ns, 'cNvPr'))
+                        if re.fullmatch(r'[1-9][0-9]{0,9}', info.get('id', '')))
     shape_count = 0
 
     def visit(parent: ET.Element, prefix: tuple[int, ...] = ()) -> None:
@@ -66,8 +71,7 @@ def _shape_tree(root: ET.Element, ref: str, evidence: Evidence, heading: str, la
             if shape_count > MAX_SHAPES:
                 raise FormatError('slide shape count bound')
             position = prefix + (ordinal,)
-            if re.fullmatch(r'[1-9][0-9]{0,9}', identity) and identity not in ids:
-                ids.add(identity)
+            if id_counts[identity] == 1:
                 shape_ref = f'{ref}/shape:{identity}'
             else:
                 evidence.partial('noncanonical-slide-shape-identity')

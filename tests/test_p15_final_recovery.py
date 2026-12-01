@@ -92,6 +92,25 @@ class FinalRecoveryTest(TestCase):
         self.assertTrue(any(ref.startswith('slide:901/shape-order:') for ref in refs))
         self.assertTrue(any('PPTX-CANON' in block.text for block in evidence.blocks))
 
+    def test_pptx_duplicate_ids_use_structural_locators_for_all_instances(self):
+        parts = presentation_parts()
+        key = 'ppt/slides/custom.xml'
+        root = ET.fromstring(parts[key])
+        shapes = [node for node in root.iter() if node.tag.endswith('}cNvPr')]
+        next(node for node in shapes if node.get('id') == '5').set('id', '2')
+        parts[key] = ET.tostring(root, encoding='unicode')
+        raw = archive(parts)
+        evidence = Evidence('deck.pptx', sha256(raw).hexdigest())
+        pptx(raw, evidence)
+        self.assertIn('noncanonical-slide-shape-identity', evidence.diagnostics)
+        refs = {block.text: block.native.item_ref for block in evidence.blocks if block.native}
+        self.assertEqual(refs['ПРЕЗЕНТАЦИЯ-102 PPTX-CANON'], 'slide:901/shape-order:3/p:1')
+        self.assertEqual(refs['SECOND-PARAGRAPH'], 'slide:901/shape-order:3/p:2')
+        self.assertEqual(refs['PPTX-GROUP'], 'slide:901/shape-order:4.3/p:1')
+        self.assertEqual(refs['PPTX-CELL'], 'slide:901/shape:6/row:1:col:1/p:1')
+        self.assertEqual(refs['PPTX-SECOND-SLIDE'], 'slide:257/shape:2/p:1')
+        self.assertFalse(any(ref.startswith('slide:901/shape:2/') for ref in refs.values()))
+
     def test_pptx_macro_content_remains_fail_closed(self):
         parts=presentation_parts()
         parts['[Content_Types].xml']=str(parts['[Content_Types].xml']).replace(
