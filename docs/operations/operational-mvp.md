@@ -113,6 +113,16 @@ The operational local lexical/document profile does not require embeddings, rera
 
 Keep the rejected candidate package/evidence separate for diagnosis. Rollback must not change unrelated plugins, Vault content, metadata model or synchronization settings.
 
+## Native-document recovery boundaries
+
+For the Linux native-text operational profile, bounded tolerant parsing must remain explicit rather than silently widening trust:
+
+- DOCX external hyperlinks remain inert metadata. External image and attached-template relationships may be removed only from an in-memory parser copy after archive/relationship preflight; the original source is never modified or dereferenced and the result is `partial` with `external-docx-reference-unrepresented`. External OLE objects and unknown active relationship kinds remain fail-closed.
+- Native-text PDF accepts finite page geometry up to 8192 points per dimension. The stricter structured/OCR profiles retain their own bounds. A typed strict-parser `PdfReadError` may retry once with the pinned non-strict reader, still under the same page/source/resource bounds, and records `pdf-xref-repaired`; encrypted documents and geometry beyond the admitted bound remain failed.
+- PPTX keeps macro-enabled/active package content fail-closed. Missing, zero or duplicate authored shape identifiers do not authorize invented source IDs; text may use a deterministic structural `shape-order` locator and is marked `partial` with `noncanonical-slide-shape-identity`.
+
+These recovery paths do not fetch external targets, execute embedded content, alter original files, relax archive/XML limits, or claim complete representation.
+
 ## Operational limitations
 
 The accepted practical profile claims only formats and extraction coverage proven by its exact acceptance evidence. OCR, embedded objects, formulas evaluated at runtime, image semantics and unaccepted platform profiles are not implied. Partial extraction and typed unsupported/unavailable states remain visible. Exact support and measured resource/latency figures belong to the acceptance report for the exact release candidate, not to this stable procedure.
