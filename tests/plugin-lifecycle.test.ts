@@ -36,7 +36,7 @@ class HostPlugin {
 class FileSystemAdapter { constructor(private root: string) {} getBasePath(): string { return this.root; } }
 class Empty {}
 class TestElement {
-  children:TestElement[]=[];textContent='';value='';type='';placeholder='';checked=false;disabled=false;
+  children:TestElement[]=[];textContent='';value='';type='';placeholder='';checked=false;disabled=false;hidden=false;open=false;className='';
   attributes=new Map<string,string>();onclick?:()=>void;oninput?:()=>void;onchange?:()=>void;
   ownerDocument={createElement:(tag:string)=>new TestElement(tag)};
   constructor(readonly tagName:string='section'){}
@@ -2277,23 +2277,28 @@ for(const nativeScopeChange of [false,true])test('06H.2 native registered chat s
     const button=(text:string)=>{const el=find(text);assert.ok(el,'button '+text);assert.equal(typeof el.onclick,'function');return el;};
     const control=(label:string)=>{const el=root.all().find(el=>el.attributes.get('aria-label')===label);assert.ok(el,label);return el;};
     const question=control('Question');question.value='REQ-LIFE-1';question.oninput?.();
-    button('Retrieve evidence').onclick!();assert.equal(sends,0);
-    assert.ok(find('SCOPE_INVALID'));
-    const scope=control('Scope');scope.value='vault-wide';scope.oninput?.();button('Apply scope').onclick!();
-    const retrieve=button('Retrieve evidence'), bind=async()=>{
+    button('Find sources').onclick!();assert.equal(sends,0);
+    assert.ok(find('Choose and apply a valid search scope.'));
+    const scope=control('Scope');
+    const scopePanel=root.all().find(el=>el.tagName==='details');assert.ok(scopePanel?.open);
+    const fields=root.all().find(el=>el.className==='oks-chat-fields');assert.ok(fields?.hidden);
+    scope.value='properties';scope.oninput?.();assert.equal(fields.hidden,false);
+    scope.value='vault-wide';scope.oninput?.();assert.equal(fields.hidden,true);
+    button('Apply scope').onclick!();assert.equal(scopePanel.open,false);
+    const retrieve=button('Find sources'), bind=async()=>{
       retrieve.onclick!();
       const password=await wait(()=>root.all().find(el=>el.type==='password'));
-      assert.equal(sends,0);password.value='fixture-token';button('Bind token and classify').onclick!();
+      assert.equal(sends,0);password.value='fixture-token';button('Review data for AI answer').onclick!();
       assert.equal(password.value,'');
-      const prepare=await wait(()=>find('Prepare exact preview'));
+      const prepare=await wait(()=>find('Review request'));
       for(const select of root.all().filter(el=>el.attributes.get('aria-label')==='Classification'))select.value='synthetic';
-      prepare.onclick!();return wait(()=>find('Authorize and send once'));
+      prepare.onclick!();return wait(()=>find('Send once'));
     };
     const stale=await bind();assert.equal(sends,0);
     question.oninput?.();stale.onclick!();assert.equal(sends,0);
     const confirm=await bind();assert.equal(sends,0);
     confirm.onclick!();confirm.onclick!();
-    await wait(()=>find('Completed. History verified locally.'));
+    await wait(()=>find('Answer ready.'));
     assert.equal(sends,1);assert.ok(find('Quotation'));assert.ok(find('REQ-LIFE-1'));
     confirm.onclick!();assert.equal(sends,1);
     // B-03: an ordinary lexical lifecycle publication is not a source change.
@@ -2302,7 +2307,7 @@ for(const nativeScopeChange of [false,true])test('06H.2 native registered chat s
     const history=controller.readRetainedChatHistory(session), revision=controller.sourceAuthorityRevision();
     assert.equal(history.length,1);
     const assertRetained=()=>{
-      assert.ok(find(JSON.stringify({mode:'vault-wide'})));
+      assert.ok(root.all().some(el=>el.tagName==='summary'&&el.textContent==='Entire vault'));
       assert.ok(find('Quotation'));assert.ok(find('REQ-LIFE-1'));
       assert.equal(chat.session,session);assert.deepEqual(controller.readRetainedChatHistory(session),history);
       assert.equal(controller.sourceAuthorityRevision(),revision);assert.equal(sends,1);
@@ -2325,14 +2330,14 @@ for(const nativeScopeChange of [false,true])test('06H.2 native registered chat s
     // Explicit shared revocation historically clears retained history, but
     // it does not change source identity or erase the user's selected scope.
     controller.invalidate();
-    assert.ok(find(JSON.stringify({mode:'vault-wide'})));
+    assert.ok(root.all().some(el=>el.tagName==='summary'&&el.textContent==='Entire vault'));
     assert.equal(chat.session,session);assert.deepEqual(controller.readRetainedChatHistory(session),[]);
     assert.equal(find('Quotation'),undefined);assert.equal(controller.sourceAuthorityRevision(),revision);
     controller.invalidateSource([]);
     assert.ok(find('No scope selected'));assert.equal(find('Quotation'),undefined);
     assert.throws(()=>controller.readRetainedChatHistory(session));
     scope.value='vault-wide';scope.oninput?.();button('Apply scope').onclick!();
-    assert.ok(find(JSON.stringify({mode:'vault-wide'})));
+    assert.ok(root.all().some(el=>el.tagName==='summary'&&el.textContent==='Entire vault'));
     await f.plugin.patchSettings(settings=>{settings.ai.generation={state:'disabled'};});
     assert.ok(find('No scope selected'));
     await view.onClose();assert.equal(root.children.length,0);
@@ -2479,10 +2484,10 @@ test('B-03 native ChatView observes identity without opening lifecycle admission
     const root=view.contentEl,controller=f.plugin.searchController;
     const find=(text:string)=>root.all().find(el=>el.textContent===text);
     const question=root.all().find(el=>el.attributes.get('aria-label')==='Question');
-    const retrieve=find('Retrieve evidence');assert.ok(question&&retrieve?.onclick);
+    const retrieve=find('Find sources');assert.ok(question&&retrieve?.onclick);
     question.value='REQ-LIFE-1';question.oninput?.();
-    const revision=controller.sourceAuthorityRevision(),scope=JSON.stringify({mode:'vault-wide'});
-    assert.ok(find(scope));
+    const revision=controller.sourceAuthorityRevision(),scope='Entire vault';
+    assert.ok(root.all().some(el=>el.tagName==='summary'&&el.textContent===scope));
     const admission=t.mock.method(controller,'startRetainedChatTurn');
     const observed:boolean[]=[];
     off=controller.subscribe(()=>{
@@ -2501,7 +2506,7 @@ test('B-03 native ChatView observes identity without opening lifecycle admission
     assert.ok(observed.length>0&&observed.every(Boolean));
     assert.equal(admission.mock.callCount(),0,'observer must not admit a retained turn');
     if(route==='reset'||route==='basic'){
-      assert.ok(find(scope));assert.equal(controller.sourceAuthorityRevision(),revision);
+      assert.ok(root.all().some(el=>el.tagName==='summary'&&el.textContent===scope));assert.equal(controller.sourceAuthorityRevision(),revision);
       assert.equal(controller.sourceAuthorityCurrent(revision),true);
     }else{
       assert.ok(find('No scope selected'));assert.equal(controller.sourceAuthorityCurrent(revision),route==='generation');
