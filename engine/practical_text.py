@@ -84,13 +84,19 @@ def plain_text(data: bytes, evidence: Evidence) -> None:
     text = decode_text(data, allow_form_feed=True)
     if '\f' in text:
         evidence.partial('form-feed-page-break')
-    lines = re.split(r'\r\n|\n|\r|\f', text)
+    lines = re.split(r'\r\n|\n|\r', text)
     if lines and not lines[-1]:
         lines.pop()
     if len(lines) > MAX_ROWS:
         raise FormatError('text line bound')
     for line_number, line in enumerate(lines, 1):
-        chunks = list(_bounded_chunks(line)) if len(line.encode('utf-8')) > MAX_FIELD else [line]
-        for chunk_number, chunk in enumerate(chunks, 1):
-            ref = f'line:{line_number}' if len(chunks) == 1 else f'line:{line_number}/chunk:{chunk_number}'
-            evidence.add('line', chunk, ref, row=line_number)
+        segments = line.split('\f')
+        for segment_number, segment in enumerate(segments, 1):
+            chunks = list(_bounded_chunks(segment)) if len(segment.encode('utf-8')) > MAX_FIELD else [segment]
+            for chunk_number, chunk in enumerate(chunks, 1):
+                ref = f'line:{line_number}'
+                if len(segments) > 1:
+                    ref += f'/page-segment:{segment_number}'
+                if len(chunks) > 1:
+                    ref += f'/chunk:{chunk_number}'
+                evidence.add('line', chunk, ref, row=line_number)
