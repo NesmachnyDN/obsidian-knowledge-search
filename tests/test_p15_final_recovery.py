@@ -76,6 +76,19 @@ class FinalRecoveryTest(TestCase):
             with self.assertRaisesRegex(ValueError,'PDF page geometry bound'):
                 _pdf_preflight(b'%PDF-synthetic',PDF_OPERATIONAL_LIMITS,
                     max_page_points=PDF_NATIVE_MAX_PAGE_POINTS)
+        calls.clear(); diagnostics.clear()
+        def repaired_oversized(_stream,strict=True):
+            calls.append(strict)
+            if strict: raise PdfReadError('synthetic xref')
+            return SimpleNamespace(is_encrypted=False,pages=[page(8193)])
+        pypdf.PdfReader=mock.Mock(side_effect=repaired_oversized)
+        with mock.patch.dict('sys.modules',{'pypdf':pypdf,'pypdf.errors':errors}):
+            with self.assertRaisesRegex(ValueError,'PDF page geometry bound'):
+                _pdf_preflight(b'%PDF-synthetic',PDF_OPERATIONAL_LIMITS,
+                    max_page_points=PDF_NATIVE_MAX_PAGE_POINTS,allow_xref_repair=True,
+                    diagnostics=diagnostics)
+        self.assertEqual(calls,[True,False])
+        self.assertEqual(diagnostics,['pdf-xref-repaired'])
         pypdf.PdfReader=mock.Mock(return_value=SimpleNamespace(is_encrypted=True,pages=[page(100)]))
         with mock.patch.dict('sys.modules',{'pypdf':pypdf,'pypdf.errors':errors}):
             with self.assertRaisesRegex(ValueError,'encrypted or out-of-bound PDF'):
