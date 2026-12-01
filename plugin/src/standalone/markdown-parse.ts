@@ -58,7 +58,26 @@ export function valueOf(raw: string): { value: Scalar | Scalar[]; valueType: Typ
   // Quoted YAML text is always a string, including ISO dates and 'null'.
   return { value, valueType: raw.startsWith('"') || raw.startsWith("'") ? 'string' : typeOf(value) };
 }
-export function frontmatter(lines: string[]): { properties: TypedProperty[]; valid: boolean } {
+/** Basic-only scalar resolution for the admitted flat YAML subset. Keep policy
+ * and graph interpretation on the original conservative valueOf grammar. */
+function basicValueOf(raw: string): ReturnType<typeof valueOf> {
+  const v=raw.trim();
+  if(v.startsWith("'")&&!/^'(?:[^']|'')*'$/u.test(v))throw new StandaloneError('PROPERTY_INCOMPATIBLE');
+  if(v.startsWith('"')||v.startsWith("'")||v.startsWith('['))return valueOf(v);
+  if(/^(?:true|True|TRUE|false|False|FALSE)$/u.test(v))return {value:v.toLowerCase()==='true',valueType:'boolean'};
+  if(/^(?:null|Null|NULL|~)$/u.test(v))return {value:null,valueType:'null'};
+  // YAML 1.2 core numeric spellings; ambiguous legacy leading-zero integers
+  // and nonfinite/unsafe numeric values are explicitly unsupported.
+  if(/^[+-]?0\d+$/u.test(v)||/^[+-]?\.(?:inf|Inf|INF|nan|NaN|NAN)$/u.test(v))
+    throw new StandaloneError('PROPERTY_INCOMPATIBLE');
+  if(/^(?:0x[0-9a-fA-F]+|0o[0-7]+|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/u.test(v)){
+    const number=Number(v);
+    if(!Number.isFinite(number)||Number.isInteger(number)&&!Number.isSafeInteger(number))throw new StandaloneError('PROPERTY_INCOMPATIBLE');
+    return {value:number===0?0:number,valueType:'number'};
+  }
+  return valueOf(v);
+}
+export function frontmatter(lines: string[], interpret: typeof valueOf=valueOf): { properties: TypedProperty[]; valid: boolean } {
   const result: TypedProperty[] = [];
   const keys = new Set<string>();
   try {
@@ -74,7 +93,7 @@ export function frontmatter(lines: string[]): { properties: TypedProperty[]; val
         const list: Scalar[] = [];
         while (i + 1 < lines.length && /^ {2,}- /.test(lines[i+1]!)) {
           const item = lines[++i]!.replace(/^ {2,}- /, '');
-          const parsed = valueOf(item);
+          const parsed = interpret(item);
           if (parsed.valueType === 'list' || parsed.valueType === 'date' && item.startsWith('"'))
             throw new StandaloneError('PROPERTY_INCOMPATIBLE');
           list.push(parsed.value as Scalar);
@@ -82,7 +101,7 @@ export function frontmatter(lines: string[]): { properties: TypedProperty[]; val
         }
         result.push({ key, valueType: 'list', value: list });
       } else {
-        result.push({ key, ...valueOf(raw) });
+        result.push({ key, ...interpret(raw) });
       }
     }
     return { properties: result, valid: true };
@@ -93,9 +112,9 @@ export function frontmatter(lines: string[]): { properties: TypedProperty[]; val
 // Only Basic search gets the additional admitted physical YAML forms. Policy
 // proofs and graph completeness continue to interpret original strict lines.
 export function basicFrontmatter(lines:string[]):ReturnType<typeof frontmatter>{
-  const strict=frontmatter(lines);if(strict.valid)return strict;
+  const strict=frontmatter(lines,basicValueOf);if(strict.valid)return strict;
   const normalized=normalizeBasicFrontmatter(lines);
-  return normalized===null?strict:frontmatter(normalized);
+  return normalized===null?strict:frontmatter(normalized,basicValueOf);
 }
 type Line = { text: string; start: number; end: number; charStart: number; charEnd: number; number: number };
 export function physicalLines(raw: Uint8Array): Line[] {

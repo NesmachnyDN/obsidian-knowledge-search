@@ -2600,3 +2600,32 @@ test('P1.5 Obsidian flat YAML forms restore local Properties without expanding p
     assert.equal(basicFrontmatter(lines).valid,false,JSON.stringify(lines));
   }
 });
+
+
+test('P1.5 Basic YAML scalar types remain accurate in indentationless lists and typed filters',async()=>{
+  const {basicFrontmatter,frontmatter,parsePolicyMetadata}=await import('../plugin/src/standalone/markdown-parse');
+  const {completeMetadata}=await import('../plugin/src/standalone/graph-source');
+  const lines=['flags:','- True','- FALSE','- 0x10','- 0o17','- +2','- 1e2','- .5','- Null',"- 'True'","- '0x10'",'enabled: FALSE','priority: 0x10','llm_processing: external'];
+  const raw=['---',...lines,'---','body marker'].join('\n');
+  const doc=parseMarkdown('card.md',Buffer.from(raw),hash('root'));
+  assert.deepEqual(doc.properties.map(p=>[p.key,p.valueType,p.value]),[
+    ['flags','list',[true,false,16,15,2,100,.5,null,'True','0x10']],['enabled','boolean',false],['priority','number',16],['llm_processing','string','external']]);
+  assert.equal(parsePolicyMetadata('card.md',Buffer.from(raw),hash('root'),hash(raw)).state,'unresolved');
+  assert.equal(completeMetadata(doc),false);
+  assert.equal(frontmatter(['enabled: FALSE']).properties[0]?.value,'FALSE');
+  assert.deepEqual(basicFrontmatter(['enabled: FALSE']).properties,[{key:'enabled',valueType:'boolean',value:false}]);
+  for(const invalid of ['.inf','.NaN','1e999','9007199254740993','0123',"'unclosed"]){
+    assert.equal(basicFrontmatter(['a:','- '+invalid]).valid,false,invalid);
+    assert.equal(basicFrontmatter(['a: '+invalid]).valid,false,invalid);
+  }
+  const {engine,cleanup}=await setup({'card.md':raw});
+  try{
+    const check=async(predicate:Predicate)=>(await engine.search(search('body marker',{predicates:[predicate]}))).hits.length;
+    assert.equal(await check({key:'priority',valueType:'number',operator:'eq',value:16}),1);
+    assert.equal(await check({key:'priority',valueType:'string',operator:'eq',value:'0x10'}),0);
+    assert.equal(await check({key:'enabled',valueType:'boolean',operator:'eq',value:false}),1);
+    assert.equal(await check({key:'enabled',valueType:'string',operator:'eq',value:'FALSE'}),0);
+    assert.equal(await check({key:'flags',valueType:'list',operator:'contains',value:16}),1);
+    assert.equal(await check({key:'flags',valueType:'list',operator:'contains',value:'0o17'}),0);
+  }finally{await cleanup();}
+});

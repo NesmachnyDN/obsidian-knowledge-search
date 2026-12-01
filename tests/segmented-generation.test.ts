@@ -219,7 +219,7 @@ test('P1.5 segmented ambiguous CURRENT rejects further writes',async()=>{
 });
 
 
-test('P1.5 Markdown profile migration repairs persisted Properties once and reuses attachment shards',async()=>{
+test('P1.5 Markdown profile migration repairs persisted Properties once and reuses attachment shards',{timeout:10000},async()=>{
   await fixture(async parent=>{
     const vault=join(parent,'vault');await mkdir(vault,{mode:0o700});
     const raw=Buffer.from('---\nproject: synthetic\nstatus: active\ntags:\n- alpha\n---\nbody marker\n');
@@ -234,6 +234,21 @@ test('P1.5 Markdown profile migration repairs persisted Properties once and reus
     let parses=0,extracts=0;let engine:StandaloneEngine|undefined;
     const open=async()=>{engine=new StandaloneEngine(reader,await GenerationStore.open(index,reader.rootId),{parse:async(path,bytes,id)=>{parses++;return parseMarkdown(path,bytes,id);},close:async()=>{}},undefined,undefined,{parse:async()=>{extracts++;throw Error('unexpected extraction');},verify:async()=>{},close:async()=>{}});await engine.start();await engine.whenIdle();return engine;};
     try{
+      // Stop an in-flight migration before publication, then reopen the old
+      // authenticated generation. No attachment extraction or shard replacement.
+      let entered!:()=>void,release!:()=>void;
+      const parsing=new Promise<void>(resolve=>{entered=resolve;});
+      const blocked=new Promise<void>(resolve=>{release=resolve;});
+      engine=new StandaloneEngine(reader,await GenerationStore.open(index,reader.rootId),{
+        parse:async(path,bytes,id)=>{entered();await blocked;return parseMarkdown(path,bytes,id);},
+        close:async()=>release(),
+      },undefined,undefined,{parse:async()=>{extracts++;throw Error('unexpected extraction');},verify:async()=>{},close:async()=>{}});
+      await engine.start();await parsing;
+      await engine.close();engine=undefined;
+      const interrupted=await segmented.load();
+      assert.equal(interrupted.generation?.generationId,initial.generation.generationId);
+      assert.deepEqual(interrupted.generation?.documents.find(d=>d.sourceId==='a.txt'),attachment);
+      assert.equal(extracts,0);
       const first=await open();assert.equal(first.status().status,'ready');assert.notEqual(first.status().generationId,initial.generation.generationId);
       assert.equal(parses,1);assert.equal(extracts,0);
       const result=await first.search({protocolVersion:PROTOCOL,requestId:'profile-migration',query:'body marker',requestedMode:'lexical',matchMode:'literal',limit:10,predicates:[{key:'status',valueType:'string',operator:'eq',value:'active'}]});
