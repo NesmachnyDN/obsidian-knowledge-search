@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm, symlink, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { canonical } from '../plugin/src/advanced/protocol';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { hash, validDocumentPath } from '../plugin/src/standalone/contracts';
 import { AttachmentExtractionCache, attachmentRoute, type AttachmentIdentity,
   type AttachmentExtractor } from '../plugin/src/standalone/attachment-extraction';
@@ -115,23 +116,27 @@ test('P1.1b revoked authority and mutation cannot persist or activate a result',
     await assert.rejects(readFile(join(cache.dir,'manifest')),{code:'ENOENT'});
   });
 });
-test('P1.5 stale owned cache lock is reclaimed after writer crash while a live owner remains fenced',async()=>{
+test('P1.5 kernel cache lock fences an independent writer and releases on process death',async()=>{
   await fixture(async(root,cache)=>{
     let calls=0;const extractor:AttachmentExtractor={extract:async input=>{calls++;return empty(root,input);}};
     await cache.resolveCurrent('a.pdf',identity(),authority,extractor);
-    const stat=await readFile('/proc/'+process.pid+'/stat','utf8'),end=stat.lastIndexOf(')');
-    assert.ok(end>=0);const startTicks=stat.slice(end+2).trim().split(/\s+/u)[19];
-    assert.equal(typeof startTicks,'string');assert.match(startTicks!,/^[0-9]+$/u);
-    const lock=join(cache.dir,'write-lock');
-    await symlink(canonical({pid:process.pid,schema:'oks-p1-attachment-cache-lock-v1',startTicks}),lock);
-    const live=new AttachmentExtractionCache(root,'synthetic');
-    await assert.rejects(live.resolveCurrent('a.pdf',identity(),authority,extractor),/INDEX_UNAVAILABLE/);
-    await rm(lock);
-    await symlink(canonical({pid:2_147_483_647,schema:'oks-p1-attachment-cache-lock-v1',startTicks:'1'}),lock);
-    const recovered=new AttachmentExtractionCache(root,'synthetic');
-    assert.equal((await recovered.resolveCurrent('a.pdf',identity(),authority,extractor)).route,'cache');
-    assert.equal(calls,1);
-    await assert.rejects(readFile(lock),{code:'ENOENT'});
+    const lock=join(cache.dir,'write-lock');let child:ChildProcess|undefined;
+    try{
+      child=spawn(process.execPath,['-e',`
+        const fs=require('node:fs'),cp=require('node:child_process');
+        const fd=fs.openSync(process.argv[1],'r+');
+        const r=cp.spawnSync('/usr/bin/flock',['--exclusive','--nonblock','3'],{stdio:['ignore','ignore','ignore',fd]});
+        if(r.status!==0)process.exit(2);process.stdout.write('locked\\n');setInterval(()=>{},1000);
+      `,lock],{stdio:['ignore','pipe','ignore'],env:{PATH:'/usr/bin:/bin'}});
+      const ready=Promise.race([once(child.stdout!,'data'),once(child,'exit').then(()=>{throw Error('lock child exited');})]);
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      try{await Promise.race([ready,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('lock child timeout')),3000);})]);}
+      finally{clearTimeout(timer);}
+      await assert.rejects(new AttachmentExtractionCache(root,'synthetic').resolveCurrent('a.pdf',identity(),authority,extractor),/INDEX_UNAVAILABLE/);
+      const exited=once(child,'exit');child.kill('SIGKILL');await exited;child=undefined;
+      const recovered=await new AttachmentExtractionCache(root,'synthetic').resolveCurrent('a.pdf',identity(),authority,extractor);
+      assert.equal(recovered.route,'cache');assert.equal(calls,1);
+    }finally{if(child&&child.exitCode===null&&child.signalCode===null){const exited=once(child,'exit');child.kill('SIGKILL');await exited;}}
   });
 });
 test('P1.1b incompatible or unknown writer and symlinked key refused',async()=>{
