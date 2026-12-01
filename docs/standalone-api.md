@@ -76,6 +76,10 @@ bound that cannot contain the metadata produces `OUTPUT_LIMIT`.
 There is no silent fallback to another mode or wider scope.
 
 Stdout contains one JSON envelope; child diagnostic output is never forwarded.
+The host response must be the compact `JSON.stringify` representation produced
+by the fixed eval expression; duplicate object members and other noncanonical
+responses are rejected. Bounded recognized host eval echoes may precede the
+single framed response; their contents are never forwarded.
 Exit codes: 0 = ready status or successful native search with no projection
 omissions; 2 = invalid local arguments; 3 = host CLI unavailable/timed out;
 4 = invalid/oversized transport response; 5 = API error, unavailable status or

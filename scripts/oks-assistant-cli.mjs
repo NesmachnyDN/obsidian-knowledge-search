@@ -8,6 +8,9 @@ import { pathToFileURL } from 'node:url';
 const run = promisify(execFile);
 const MAX_BYTES = 131072;
 const MAX_INPUT_BYTES = 16384;
+const MAX_HOST_DIAGNOSTIC_BYTES = 16384;
+const MAX_TRANSPORT_BYTES = MAX_BYTES + 64 + MAX_HOST_DIAGNOSTIC_BYTES;
+const HOST_COMMAND_PREFIX = 'Received CLI command ';
 const TIMEOUT_MS = 30000;
 const FORMATS = ['markdown','pdf','docx','xlsx','pptx','archimate','csv','txt'];
 const REPEATED = {scope:'scope',folder:'folders',format:'formats',where:'predicates'};
@@ -87,11 +90,32 @@ export function cliArguments(vault,request) {
   return [`vault=${vault}`,'eval',`code=${code}`];
 }
 export function decode(stdout,request) {
-  if(size(stdout)>MAX_BYTES+64)fail('TRANSPORT_OUTPUT_LIMIT');
-  const text=stdout.trim();
+  if(size(stdout)>MAX_TRANSPORT_BYTES)fail('TRANSPORT_OUTPUT_LIMIT');
+  let text=stdout.trim();
+  // Concurrent Obsidian CLI invocations can echo other eval commands to stdout.
+  // Accept only bounded, recognized host command echoes before one final result.
+  // Echoed arguments are never evaluated, returned, or logged by this adapter.
+  if(text.startsWith(HOST_COMMAND_PREFIX)){
+    const lines=text.split(/\r?\n/u);const result=lines.pop();
+    if(!result?.startsWith('=> ')||!lines.length)fail('INVALID_RESPONSE');
+    if(size(lines.join('\n'))>MAX_HOST_DIAGNOSTIC_BYTES)fail('TRANSPORT_OUTPUT_LIMIT');
+    for(const line of lines){
+      if(!line.startsWith(HOST_COMMAND_PREFIX))fail('INVALID_RESPONSE');
+      let args;try{args=JSON.parse(line.slice(HOST_COMMAND_PREFIX.length));}catch{fail('INVALID_RESPONSE');}
+      if(!Array.isArray(args)||args.length!==2||args[0]!=='eval'||typeof args[1]!=='string'||!args[1].startsWith('code='))fail('INVALID_RESPONSE');
+    }
+    text=result;
+  }else if(size(stdout)>MAX_BYTES+64)fail('TRANSPORT_OUTPUT_LIMIT');
+  if(size(text)>MAX_BYTES+64)fail('TRANSPORT_OUTPUT_LIMIT');
   let envelope;
-  try { envelope=JSON.parse(text.startsWith('=> ')?text.slice(3):text); }
-  catch { fail('INVALID_RESPONSE'); }
+  // The trusted eval expression emits compact JSON.stringify output. Requiring
+  // an exact round trip rejects duplicate members (including escaped aliases),
+  // noncanonical numbers and malformed/ambiguous frames without a second parser.
+  const payload=text.startsWith('=> ')?text.slice(3):text;
+  try {
+    envelope=JSON.parse(payload);
+    if(JSON.stringify(envelope)!==payload)fail('INVALID_RESPONSE');
+  } catch { fail('INVALID_RESPONSE'); }
   if(!envelope||envelope.apiVersion!==1||typeof envelope.ok!=='boolean')fail('INVALID_RESPONSE');
   if(!envelope.ok)return {apiVersion:1,ok:false,error:typeof envelope.error==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/u.test(envelope.error)?envelope.error:'INTERNAL_FAILURE'};
   if(!envelope.value||typeof envelope.value!=='object')fail('INVALID_RESPONSE');
@@ -115,7 +139,7 @@ export async function invoke(values) {
   const executable=process.env.OBSIDIAN_CLI??'obsidian';
   let stdout;
   try { ({stdout}=await run(executable,cliArguments(values.vault,request),{
-    timeout:TIMEOUT_MS,maxBuffer:MAX_BYTES+64,encoding:'utf8',killSignal:'SIGKILL'})); }
+    timeout:TIMEOUT_MS,maxBuffer:MAX_TRANSPORT_BYTES,encoding:'utf8',killSignal:'SIGKILL'})); }
   catch(error) {
     fail(error.code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER'?'TRANSPORT_OUTPUT_LIMIT':
       error.killed?'CLI_TIMEOUT':'CLI_UNAVAILABLE');
