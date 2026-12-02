@@ -45,6 +45,7 @@ class TestElement {
   }
   replaceChildren(...children:TestElement[]):void{this.children=children;}
   addClass():void{}
+  focus():void{}
   setAttribute(key:string,value:string):void{this.attributes.set(key,value);}
   contains(el:TestElement):boolean{return this===el||this.children.some(child=>child.contains(el));}
   all():TestElement[]{return [this,...this.children.flatMap(child=>child.all())];}
@@ -2288,11 +2289,14 @@ for(const nativeScopeChange of [false,true])test('06H.2 native registered chat s
     const retrieve=button('Find sources'), bind=async()=>{
       retrieve.onclick!();
       const password=await wait(()=>root.all().find(el=>el.type==='password'));
+      const coverage=root.all().find(el=>el.className==='oks-chat-coverage'&&el.textContent);assert.ok(coverage);assert.ok(coverage.textContent.includes('Eligible sources:'));
+      const coverageText=coverage.textContent;
       assert.equal(sends,0);password.value='fixture-token';button('Review data for AI answer').onclick!();
       assert.equal(password.value,'');
       const prepare=await wait(()=>find('Review request'));
+      assert.equal(coverage.textContent,coverageText);
       for(const select of root.all().filter(el=>el.attributes.get('aria-label')==='Classification'))select.value='synthetic';
-      prepare.onclick!();return wait(()=>find('Send once'));
+      prepare.onclick!();const send=await wait(()=>find('Send once'));assert.equal(coverage.textContent,coverageText);return send;
     };
     const stale=await bind();assert.equal(sends,0);
     question.oninput?.();stale.onclick!();assert.equal(sends,0);
@@ -2300,6 +2304,7 @@ for(const nativeScopeChange of [false,true])test('06H.2 native registered chat s
     confirm.onclick!();confirm.onclick!();
     await wait(()=>find('Answer ready.'));
     assert.equal(sends,1);assert.ok(find('Quotation'));assert.ok(find('REQ-LIFE-1'));
+    assert.ok(root.all().some(el=>el.className==='oks-chat-coverage'&&el.textContent.includes('Eligible sources:')));
     confirm.onclick!();assert.equal(sends,1);
     // B-03: an ordinary lexical lifecycle publication is not a source change.
     const chat=view as unknown as {session:Parameters<typeof f.plugin.searchController.readRetainedChatHistory>[0]};
@@ -2318,6 +2323,7 @@ for(const nativeScopeChange of [false,true])test('06H.2 native registered chat s
       f.setNative(['fixture.md'],path=>path==='fixture.md');
       assert.equal(lease.scope.current(),false);
       assert.ok(find('No scope selected'));assert.equal(find('Quotation'),undefined);
+      assert.ok(!root.all().some(el=>el.className==='oks-chat-coverage'&&el.textContent));
       assert.throws(()=>controller.readRetainedChatHistory(session));
       confirm.onclick!();assert.equal(sends,1);
       const replacement=await nativeReady(f);

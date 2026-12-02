@@ -106,6 +106,14 @@ if [[ "${OKS_POLICY_2E3A_TEST:-0}" == 1 ]]; then
   export OKS_POLICY_2E3A_TEST
   umask 077
 fi
+chat_visual_dir="${OKS_NATIVE_CHAT_VISUAL_DIR:-}"
+if [[ -n "$chat_visual_dir" ]]; then
+  [[ "$chat_visual_dir" = /* && ! -e "$chat_visual_dir" && ! -L "$chat_visual_dir" &&
+     "${OKS_NATIVE_CHAT_TEST:-0}" == 1 && "${OKS_HOST_NO_ROUTE:-0}" == 1 &&
+     -n "${OKS_STANDALONE_PACKAGE_DIR:-}" ]] ||
+    { echo "HOST_SMOKE_FAILURE: chat visuals require fresh absolute output directory and isolated packaged chat" >&2; exit 2; }
+  mkdir -m 700 "$chat_visual_dir"
+fi
 tmp="$(mktemp -d /tmp/oks-native-host-XXXXXXXX)"
 # Chromium helpers may finish writing a disposable cache just after the
 # isolated parent exits. Retry only removal of this exact mktemp fixture;
