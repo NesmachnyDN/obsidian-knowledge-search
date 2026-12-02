@@ -1,6 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { diagnostics, statusSnapshot } from '../plugin/src/search/status';
+import {
+  diagnostics,
+  evidenceOperationSnapshot,
+  statusSnapshot,
+  uiSnapshot,
+  type UiState,
+} from '../plugin/src/search/status';
 import type { AttachmentCoverage, EngineState } from '../plugin/src/standalone/engine';
 
 const formats = ['pdf', 'docx', 'xlsx', 'pptx', 'archimate', 'csv', 'txt'] as const;
@@ -58,4 +64,74 @@ test('coverage projection keeps only admitted keys and safe nonnegative integer 
       .attachmentCoverage,
     undefined,
   );
+});
+
+test('UI projection returns a defensive current copy and the fixed unavailable shape', () => {
+  const state: UiState = {
+    phase: 'results',
+    message: 'Current result',
+    response: {
+      protocolVersion: 2,
+      requestId: 'synthetic',
+      requestedMode: 'lexical',
+      executedMode: 'lexical',
+      status: 'ok',
+      indexGenerationId: null,
+      hits: [],
+      capabilityReadiness: { lexical: 'ready', dense: 'unavailable' },
+      error: null,
+      staleSourceCount: 0,
+    },
+    rerank: { phase: 'results', error: null, hits: [] },
+  };
+  const current = uiSnapshot(state, true);
+  assert.deepEqual(current, state);
+  assert.notEqual(current, state);
+  assert.notEqual(current.response, state.response);
+  current.message = 'changed by caller';
+  assert.equal(state.message, 'Current result');
+  assert.deepEqual(uiSnapshot(state, false), {
+    phase: 'idle',
+    message: 'Results cleared; search to verify current sources.',
+    response: null,
+  });
+});
+
+test('evidence metadata projection preserves terminal, pending, busy, and failure precedence', () => {
+  const project = (input: Partial<Parameters<typeof evidenceOperationSnapshot>[0]>) =>
+    evidenceOperationSnapshot({
+      disposed: false,
+      pending: false,
+      retired: false,
+      busy: false,
+      state: undefined,
+      ...input,
+    });
+  assert.deepEqual(project({ disposed: true, pending: true, retired: true, busy: true }), {
+    phase: 'idle',
+    error: null,
+  });
+  assert.deepEqual(project({ retired: true, state: { phase: 'results', error: null } }), {
+    phase: 'failed',
+    error: 'NOT_READY',
+  });
+  assert.deepEqual(
+    project({ pending: true, busy: true, state: { phase: 'error', error: 'CANCELLED' } }),
+    {
+      phase: 'permission-required',
+      error: null,
+    },
+  );
+  assert.deepEqual(project({ busy: true, state: { phase: 'error', error: 'CANCELLED' } }), {
+    phase: 'busy',
+    error: null,
+  });
+  assert.deepEqual(project({ state: { phase: 'error', error: null } }), {
+    phase: 'failed',
+    error: 'NOT_READY',
+  });
+  assert.deepEqual(project({ state: { phase: 'results', error: null } }), {
+    phase: 'complete',
+    error: null,
+  });
 });

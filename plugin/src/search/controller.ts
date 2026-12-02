@@ -1,14 +1,21 @@
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { EvidenceGenerator, type GeneratedEvidenceClaim } from '../ai/generation-evidence';
-import { EvidenceReranker, type RerankedHit } from '../ai/rerank-evidence';
+import { EvidenceReranker } from '../ai/rerank-evidence';
 import { pilotConfig } from '../ai/loopback-rerank';
 import { bindActiveDeadline, remainingOperationMs, deadlineFailure, cancelActiveDeadline } from '../ai/active-deadline';
 import { RerankRuntimeProfiles, type RerankAdmission } from '../ai/rerank-profile';
 import { configDigest, type Classification, type DisclosureGrant } from '../ai/disclosure';
 import { GenerationCredentialAuthority, type GenerationCredentialStamp } from '../ai/generation-credential';
 import { GenerationPolicyGate, generationPolicyPayload, generationPolicySourceDigest, uniquePolicySources, type GenerationPolicyBinding, type GenerationPolicyInput, type GenerationHistoryScope, type GenerationPolicyPort, type RerankPolicyPort, type ProcessingPolicyInput } from '../ai/generation-policy';
-import { ProviderFailure, type ProviderConfig, type ProviderPreference, type ProviderFailureCode, type AiOperationStatus, type CallContext, type CredentialResolver } from '../ai/contracts';
+import {
+  ProviderFailure,
+  type ProviderConfig,
+  type ProviderPreference,
+  type AiOperationStatus,
+  type CallContext,
+  type CredentialResolver,
+} from '../ai/contracts';
 import { hash, isDigest } from '../standalone/contracts';
 import type { AdvancedHealth } from '../advanced/health';
 import type { IngestionStatus } from '../advanced/manager';
@@ -19,7 +26,15 @@ import type { GraphExcerpt, LocalGraphLease, LocalGraphResult } from '../standal
 import { parseGraphQuery } from '../standalone/graph-expansion';
 import { freezeScope, parseScopeSelector, type ScopeSelector, type ScopedSearch, type ScopeSnapshot } from '../standalone/chat-scope';
 import type { NavigationAuthority } from './navigation';
-import { diagnostics, safeCode, statusSnapshot, type SearchStatus } from './status';
+import {
+  diagnostics,
+  evidenceOperationSnapshot,
+  safeCode,
+  statusSnapshot,
+  uiSnapshot,
+  type SearchStatus,
+  type UiState,
+} from './status';
 import { assistantResponse, parseAssistantOutput, type AssistantSearchResponse } from './assistant-response';
 import { ObserverDispatcher, type ObserverChannel } from './observer-dispatcher';
 
@@ -147,12 +162,10 @@ type ActiveGraphOperation = {
   revision: number; sourceRevision: number; retired: boolean; inFlight: boolean;
   result?: LocalGraphResult; finish: (value: ApiResult<LocalGraphResult>) => void;
 };
-export type RerankState = { phase: 'running' | 'results' | 'error'; error: ProviderFailureCode | null; hits: readonly RerankedHit[] };
 export type RerankPort = {
   config(): ProviderPreference; scopeId(): string | undefined; verify(hit: EvidenceHit): Promise<void>;
 };
-export type GenerationState = { phase: 'running' | 'results' | 'error'; error: ProviderFailureCode | null; hits: readonly GeneratedEvidenceClaim[] };
-export type UiState = { rerank?: RerankState; generation?: GenerationState; phase: 'idle' | 'searching' | 'results' | 'error'; message: string; response: SearchResponse | null };
+export type { GenerationState, RerankState, UiState } from './status';
 export class SearchController {
   private engine?: Engine;
   private enabled = true;
@@ -407,24 +420,35 @@ export class SearchController {
       this.advancedStatus?.(), this.ingestionStatus?.());
   }
   snapshot(): UiState {
-    const unavailable=():UiState=>({phase:'idle',message:'Results cleared; search to verify current sources.',response:null});
-    if(!this.observeSourceScope())return unavailable();
+    if (!this.observeSourceScope()) return uiSnapshot(this.state, false);
     this.rerankProfiles.checkLifetime();
-    this.currentPreview('reranking'); this.currentPreview('generation');
-    return this.observeSourceScope()?structuredClone(this.state):unavailable();
+    this.currentPreview('reranking');
+    this.currentPreview('generation');
+    const sourceCurrent = this.observeSourceScope();
+    return uiSnapshot(this.state, sourceCurrent);
   }
   /** No query, passages, source IDs, grants or tokens cross this metadata boundary. */
   evidenceOperationStatus(role: EvidenceRole): AiOperationStatus {
     // Terminal publication is a closed logical snapshot, not cleanup proof.
-    if (this.disposed) return {phase:'idle',error:null};
+    if (this.disposed)
+      return evidenceOperationSnapshot({
+        disposed: true,
+        pending: false,
+        retired: false,
+        busy: false,
+        state: undefined,
+      });
     if (role === 'reranking') this.rerankProfiles.checkLifetime();
     const pending = this.currentPreview(role);
     const state = role === 'reranking' ? this.state.rerank : this.state.generation;
-    if (this.roleRetirement(role)) return {phase:'failed',error:state?.error ?? 'NOT_READY'};
-    if (pending) return {phase:'permission-required',error:null};
-    if (state?.phase === 'running'||(this.generationPolicyPreparation?.role===role||this.generationPolicyGate.busy&&role==='generation')) return {phase:'busy',error:null};
-    if (state?.phase === 'error') return {phase:'failed',error:state.error ?? 'NOT_READY'};
-    return {phase:state?.phase === 'results' ? 'complete' : 'idle',error:null};
+    const retired = !!this.roleRetirement(role);
+    const busy =
+      !retired &&
+      !pending &&
+      (state?.phase === 'running' ||
+        this.generationPolicyPreparation?.role === role ||
+        (this.generationPolicyGate.busy && role === 'generation'));
+    return evidenceOperationSnapshot({ disposed: false, pending: !!pending, retired, busy, state });
   }
   subscribe(listener: () => void): () => void {
     return this.addObserver('lifecycle', listener);
