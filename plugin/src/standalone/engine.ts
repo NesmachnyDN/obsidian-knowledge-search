@@ -5,7 +5,6 @@ import {
   StandaloneError,
   hash,
   generationId,
-  makeGeneration,
   validPath,
   validDocumentPath,
   markdownGeneration,
@@ -14,7 +13,6 @@ import {
   type SearchRequest,
   type SearchResponse,
   type EvidenceHit,
-  type SourceVersion,
 } from './contracts';
 import type { AttachmentPort } from './attachment-port';
 import type { AttachmentAuthority } from './attachment-extraction';
@@ -42,9 +40,6 @@ import type { GenerationStore } from './storage';
 import {
   SegmentedGenerationStore,
   segmentedAttachment,
-  segmentedGenerationId,
-  type MixedInput,
-  type MixedDocument,
   type SegmentedGeneration,
 } from './segmented-generation';
 import {
@@ -81,8 +76,9 @@ import {
   ReconciliationInventory,
   auditExistingSources,
   currentProjection,
-  reusableProjection,
 } from './reconciliation-inventory';
+import { extractReconciliationTargets } from './reconciliation-extraction';
+import { planReconciliationPublication } from './reconciliation-publication';
 import { collectVerifiedEvidence, finalizeEvidenceHits } from './search-evidence';
 import { captureDenseCorpus as captureDenseCorpusLease } from './dense-corpus';
 
@@ -1140,55 +1136,20 @@ export class StandaloneEngine {
       // before/after version-hint fence detects ordinary concurrent drift, while
       // query-time verification and the periodic full audit preserve stale-hit
       // suppression without rereading the entire corpus for one-source updates.
-      for (const path of targets) {
-        if (this.reconciliationRetired(revision)) return;
-        const previous = draft.previous(path);
-        this.requireScope();
-        let bytes: Uint8Array;
-        try {
-          bytes = await this.provider.read(path);
-        } catch (error) {
-          this.requireScope();
-          if (!active()) return;
-          if (!this.attachments || validPath(path)) throw error;
-          draft.dropUnreadable(path, previous);
-          continue;
-        }
-        this.requireScope();
-        if (previous && reusableProjection(previous, hash(bytes))) {
-          await this.yieldJob();
-          this.requireScope();
-          continue; // Full audit reuses unchanged, already authenticated documents.
-        }
-        draft.removePreviousBlocks(previous);
-        let doc: MixedInput;
-        if (validPath(path)) doc = await this.parser.parse(path, bytes, this.provider.rootId);
-        else {
-          if (!this.attachments || !run) throw new StandaloneError('CAPABILITY_UNAVAILABLE');
-          if (!active()) return;
-          try {
-            doc = await this.attachments.parse(path, bytes, authority, run.signal);
-          } catch {
-            this.requireScope();
-            if (!active()) return;
-            draft.markUnavailable(path);
-            continue;
-          }
-          if (!active()) return;
-          if (
-            doc.sourceId !== path ||
-            doc.sha256 !== hash(bytes) ||
-            doc.scopeId !== this.provider.rootId
-          )
-            throw new StandaloneError('EVIDENCE_INCOMPLETE');
-          if (this.segmentedStore) doc = await this.segmentedStore.stageAttachment(doc);
-        }
-        unavailable.delete(path);
-        this.requireScope();
-        draft.stage(path, doc, !!this.attachments);
-        await this.yieldJob(); // bounded per-source cooperative scheduling
-        this.requireScope();
-      }
+      if (
+        !(await extractReconciliationTargets(targets, draft, unavailable, run, authority, active, {
+          provider: this.provider,
+          parser: this.parser,
+          attachments: this.attachments,
+          segmentedStore: () => this.segmentedStore,
+          requireScope: () => this.requireScope(),
+          retired: () => this.reconciliationRetired(revision),
+          yieldJob: () => this.yieldJob(),
+        }))
+      )
+        return;
+      this.requireScope();
+      if (this.reconciliationRetired(revision)) return;
       // Preserve the established physical cancellation/revocation checkpoints
       // for every unchanged source. Reads are concurrent, but lifecycle yields
       // remain source-count equivalent to the serial audit they replace.
@@ -1231,27 +1192,13 @@ export class StandaloneEngine {
       await this.yieldJob();
       this.requireScope();
       if (this.reconciliationRetired(revision)) return;
-      const next = this.segmentedStore
-        ? null
-        : makeGeneration(this.provider.rootId, draft.documents() as SourceVersion[]);
-      const allowedDocuments = draft.documents();
-      if (
-        this.hardSearchScope &&
-        allowedDocuments.some((doc) => !this.hardSearchScope!.allows(doc.sourceId))
-      )
-        throw new StandaloneError('SEARCH_SCOPE_RESTRICTED');
-      if (next && !this.generationAllowed(next))
-        throw new StandaloneError('SEARCH_SCOPE_RESTRICTED');
-      // Repair a corrupt CURRENT recovered from PREVIOUS even when the source
-      // content is unchanged, without risking deletion of the fallback snapshot.
-      const reusableMixed = allowedDocuments.every(
-        (doc) => doc.sourceType === 'markdown' || segmentedAttachment(doc),
+      const { next, allowedDocuments, candidateId } = planReconciliationPublication(
+        this.provider.rootId,
+        draft,
+        !!this.segmentedStore,
+        this.hardSearchScope,
+        (generation) => this.generationAllowed(generation),
       );
-      const candidateId =
-        next?.generationId ??
-        (reusableMixed
-          ? segmentedGenerationId(this.provider.rootId, allowedDocuments as MixedDocument[])
-          : null);
       const publish =
         this.recoveryNeedsPublication ||
         candidateId === null ||
