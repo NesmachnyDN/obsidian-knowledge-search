@@ -12,7 +12,6 @@ import { ordered } from './metrics';
 import type { Captured, Trial } from './types';
 
 const PROFILES = ['fixture-original-order', 'fixture-reversed-order'] as const;
-type Profile = (typeof PROFILES)[number];
 /** Only synthetic loopback protocol testing. No configurable URL, model, credential or real-model path. */
 export async function fixtureTrials(captured: Captured[], host: Host): Promise<Trial[]> {
   const token = randomBytes(24).toString('hex');

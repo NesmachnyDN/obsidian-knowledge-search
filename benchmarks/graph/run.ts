@@ -24,7 +24,6 @@ import {
   type GraphEdge,
 } from '../../plugin/src/standalone/graph-projection';
 import type { GraphExpansion } from '../../plugin/src/standalone/graph-expansion';
-import type { LocalGraphResult } from '../../plugin/src/standalone/graph-retrieval';
 import type { ScopeSelector } from '../../plugin/src/standalone/chat-scope';
 
 type EdgeLabel = {

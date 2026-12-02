@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
-from importlib.metadata import version, PackageNotFoundError
+from importlib.metadata import version
 import json
 import math
 import os

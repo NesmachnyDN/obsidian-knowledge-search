@@ -48,7 +48,6 @@ export type AttachmentExtractor = Readonly<{
     input: Readonly<{ sourceId: string; sha256: string; profileId: ExtractionProfile }>,
   ): Promise<ExtractionReply>;
 }>;
-const absent = (e: unknown) => (e as NodeJS.ErrnoException)?.code === 'ENOENT';
 const corrupt = (): never => {
   throw new StandaloneError('INDEX_CORRUPT');
 };

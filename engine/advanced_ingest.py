@@ -90,7 +90,7 @@ def ingest(value: dict) -> dict:
         from engine.extraction import extract_verified
         from engine.markdown import parse_markdown
         from engine.scope import ScopedReader
-        from engine.token_budget import ExactTokenizer, TokenBudgetError
+        from engine.token_budget import ExactTokenizer
 
         root = Path(req["rootPath"])
         reader = ScopedReader(root)

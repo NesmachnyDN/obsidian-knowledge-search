@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine.chunking import ChunkPolicy, coverage_report, plan_chunks
 from engine.markdown import parse_markdown
-from engine.token_budget import ExactTokenizer, TokenBudgetError
+from engine.token_budget import ExactTokenizer
 
 SNAPSHOT = os.getenv("OKS_02C_TOKENIZER_SNAPSHOT")
 EXTRAS = os.getenv("OKS_02C_CHUNK_EXTRAS")

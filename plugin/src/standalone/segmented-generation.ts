@@ -10,7 +10,7 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, unlink } from 'node:fs/promises';
-import { basename, isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { canonical } from '../advanced/protocol';
 import { segmentedMarkdownBlockCount } from './segmented-markdown';
 import {
@@ -24,7 +24,6 @@ import {
   validPath,
   type ExtractionStatus,
   type MarkdownSourceVersion,
-  type SourceVersion,
 } from './contracts';
 import {
   validateAttachmentDocument,
@@ -157,7 +156,6 @@ export type SegmentedQuery = {
 };
 
 type Pointer = GenerationPointer<typeof MIXED_SCHEMA>;
-type ManifestBody = Omit<SegmentedGeneration, 'publishedAt' | 'generationId'>;
 export type SegmentedLoadResult = {
   generation: SegmentedGeneration | null;
   recovered: boolean;

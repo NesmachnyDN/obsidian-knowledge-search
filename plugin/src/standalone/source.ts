@@ -1,6 +1,6 @@
 import { constants, type BigIntStats } from 'node:fs';
 import { homedir } from 'node:os';
-import { lstat, open, opendir, readlink, realpath, stat } from 'node:fs/promises';
+import { lstat, open, opendir, readlink, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { BOUNDS, StandaloneError, hash, isDigest, validPath, validDocumentPath } from './contracts';
 import { attachmentSourceByteLimit } from './document-formats';

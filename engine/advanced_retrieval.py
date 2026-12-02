@@ -114,7 +114,6 @@ def embed(v: dict) -> dict:
             return response(nonce, "failed", error="MODEL_TIMEOUT")
         from engine.embedding import (
             ADVANCED_MAX_TOKENS,
-            EmbeddingUnavailable,
             OfflineDenseReference,
         )
         from engine.token_budget import ExactTokenizer
