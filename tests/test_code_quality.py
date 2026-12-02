@@ -39,7 +39,12 @@ class QualityRatchetTest(unittest.TestCase):
         self.assertTrue(checks.compare_sources({}, {path: "x=1\n"}, {}, {path: "x = 1\n"}))
 
     def test_diagnostic_ratchet_is_per_finding_and_multiplicity(self):
-        key = ("plugin/src/example.ts", "eslint(complexity)", "method X complexity N", "")
+        key = (
+            "plugin/src/example.ts",
+            "eslint(complexity)",
+            "method X complexity N",
+            "",
+        )
         self.assertEqual(checks.new_diagnostics({key: [23]}, {key: [21]}), [])
         self.assertTrue(checks.new_diagnostics({key: [23]}, {key: [24]}))
         self.assertTrue(checks.new_diagnostics({key: [23]}, {key: [23, 16]}))
@@ -79,9 +84,41 @@ class QualityRatchetTest(unittest.TestCase):
         path = "engine/example.py"
         self.assertTrue(checks.compare_sources({}, {path: source}, {}, {path: source}))
 
+    def test_javascript_suppression_uses_lexical_comment_inventory(self):
+        source = (
+            'const label = "// oxlint-disable-line";\n'
+            "const template = `/* prettier-ignore */`;\n"
+            "const value = 1;// oxlint-disable-line no-unused-vars\n"
+            "/*\n * @ts-expect-error\n */\n"
+            "const typed = 1;\n"
+        )
+        for suffix in sorted(checks.JS_SUFFIXES):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(
+                    checks.suppression_lines("plugin/src/probe" + suffix, source),
+                    {2, 4},
+                )
+
+    def test_suppression_detects_changed_lexical_context(self):
+        path = "plugin/src/probe.ts"
+        before = "const label = `\n@ts-ignore\n`;\n"
+        after = "/*\n@ts-ignore\n*/\n"
+        self.assertEqual(checks.new_suppression_lines(path, before, after), {1})
+        self.assertEqual(checks.new_suppression_lines(path, after, "\n" + after), set())
+
+    def test_python_additional_directives_and_parser_failure(self):
+        source = "value = 1  # " + "type: ignore\n" + "# " + "isort: skip_file\n"
+        self.assertEqual(checks.suppression_lines("engine/probe.py", source), {0, 1})
+        with self.assertRaises(RuntimeError):
+            checks.suppression_lines("plugin/src/broken.ts", "const = ; // " + "@ts-ignore\n")
+
     def test_clone_pair_count_distinguishes_new_members(self):
         def match(a, b):
-            return {"kind": "exact", "firstFile": {"name": a}, "secondFile": {"name": b}}
+            return {
+                "kind": "exact",
+                "firstFile": {"name": a},
+                "secondFile": {"name": b},
+            }
 
         old = checks.clone_pairs({"duplicates": [match("a.ts", "b.ts")]})
         new = checks.clone_pairs({"duplicates": [match("b.ts", "a.ts"), match("a.ts", "c.ts")]})

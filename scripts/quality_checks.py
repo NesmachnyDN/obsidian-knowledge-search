@@ -18,11 +18,11 @@ JS_SUFFIXES = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
 SUFFIXES = JS_SUFFIXES | PY_SUFFIXES
 MAX_SOURCE_BYTES = 16_000_000
 SUPPRESSION = re.compile(
-    r"(?i)^\s*(?:noqa\b|ruff:\s*noqa\b|fmt:\s*(?:off|skip)\b|"
+    r"(?i)(?:noqa\b|ruff:\s*noqa\b|fmt:\s*(?:off|skip)\b|"
     r"(?:eslint|oxlint)-(?:disable|ignore)\b|prettier-ignore\b|"
-    r"jscpd:ignore\b|cpd-disable\b|@ts-(?:ignore|nocheck)\b)"
+    r"jscpd:ignore\b|cpd-disable\b|@ts-(?:ignore|nocheck|expect-error)\b|"
+    r"(?:type|pyright):\s*ignore\b|isort:\s*(?:skip(?:_file)?|off)\b)"
 )
-COMMENT = re.compile(r"(?:^|\s)(?://|/\*|\*)\s*(.*)")
 METRIC_PATTERN = {
     "eslint(complexity)": re.compile(r"complexity of (\d+)"),
     "eslint(max-lines-per-function)": re.compile(r"too many lines \((\d+)\)"),
@@ -30,8 +30,22 @@ METRIC_PATTERN = {
 }
 
 
-def run(args: list[str], cwd: Path, allowed: tuple[int, ...] = (0,)) -> str:
-    result = subprocess.run(args, cwd=cwd, text=True, capture_output=True, timeout=120, check=False)
+def run(
+    args: list[str],
+    cwd: Path,
+    allowed: tuple[int, ...] = (0,),
+    *,
+    input_text: str | None = None,
+) -> str:
+    result = subprocess.run(
+        args,
+        cwd=cwd,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
     if result.returncode not in allowed:
         raise RuntimeError(
             f"{Path(args[0]).name} failed ({result.returncode}): {result.stderr[-2000:]}"
@@ -53,14 +67,14 @@ def source_files(root: Path) -> dict[str, str]:
     return files
 
 
+def line_opcodes(before: str, after: str) -> list[tuple[str, int, int, int, int]]:
+    return SequenceMatcher(
+        None, before.splitlines(keepends=True), after.splitlines(keepends=True), autojunk=False
+    ).get_opcodes()
+
+
 def edits(before: str, after: str) -> list[tuple[int, int, int, int]]:
-    return [
-        (a, b, c, d)
-        for tag, a, b, c, d in SequenceMatcher(
-            None, before.splitlines(keepends=True), after.splitlines(keepends=True), autojunk=False
-        ).get_opcodes()
-        if tag != "equal"
-    ]
+    return [(a, b, c, d) for tag, a, b, c, d in line_opcodes(before, after) if tag != "equal"]
 
 
 def format_debt(raw: str, formatted: str) -> int:
@@ -153,18 +167,44 @@ def clone_pairs(report: dict) -> Counter:
 
 
 def suppression_lines(path: str, source: str) -> set[int]:
-    """Recognize directive comments, not ordinary mentions of lint rules."""
+    """Use lexical comments, not strings or regex guesses about comment delimiters."""
+    if not SUPPRESSION.search(source):
+        return set()
     if Path(path).suffix in PY_SUFFIXES:
         return {
             token.start[0] - 1
             for token in tokenize.generate_tokens(io.StringIO(source).readline)
-            if token.type == tokenize.COMMENT and SUPPRESSION.match(token.string[1:])
+            if token.type == tokenize.COMMENT and SUPPRESSION.match(token.string[1:].lstrip())
         }
+    scanner = Path(__file__).with_name("quality-comments.mjs")
+    comments = json.loads(
+        run(
+            ["node", str(scanner)],
+            scanner.parent,
+            input_text=json.dumps({"path": path, "source": source}),
+        )
+    )
     return {
-        number
-        for number, line in enumerate(source.splitlines())
-        if (comment := COMMENT.search(line)) and SUPPRESSION.match(comment.group(1))
+        start + offset
+        for start, value in comments
+        for offset, line in enumerate(value.splitlines())
+        if SUPPRESSION.match(line.lstrip().lstrip("*").lstrip())
     }
+
+
+def new_suppression_lines(path: str, before: str, after: str) -> set[int]:
+    current = suppression_lines(path, after)
+    if not current:
+        return set()
+    prior = suppression_lines(path, before)
+    unchanged = {
+        new_start + line - old_start
+        for tag, old_start, old_end, new_start, _ in line_opcodes(before, after)
+        if tag == "equal"
+        for line in prior
+        if old_start <= line < old_end
+    }
+    return current - unchanged
 
 
 def compare_sources(
@@ -193,8 +233,7 @@ def compare_sources(
         for symbol, excess in symbol_sizes(path, formatted).items():
             if excess > old_sizes.get(symbol, 0):
                 failures.append(f"{path}: oversized {symbol[0]} {symbol[1]} grew")
-        changed = {n for _, _, start, end in edits(before, source) for n in range(start, end)}
-        for number in sorted(changed & suppression_lines(path, source)):
+        for number in sorted(new_suppression_lines(path, before, source)):
             failures.append(f"{path}:{number + 1}: new inline quality suppression")
     return failures
 
@@ -216,7 +255,12 @@ def audit_report(raw: dict[str, str], formatted: dict[str, str], lint: dict, clo
         if size_excess(path, text)
     ]
     diagnostics = [
-        {"path": path, "rule": rule, "message": message.splitlines()[0], "severity_values": values}
+        {
+            "path": path,
+            "rule": rule,
+            "message": message.splitlines()[0],
+            "severity_values": values,
+        }
         for (path, rule, message, _), values in sorted(lint.items())
     ]
     pairs = [
