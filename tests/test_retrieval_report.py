@@ -1,4 +1,5 @@
 """CI-checkable immutable 03B measured evidence, without model weights or downloads."""
+
 from __future__ import annotations
 
 from hashlib import sha256
@@ -28,8 +29,10 @@ class MeasuredRetrievalEvidenceTests(unittest.TestCase):
         self.assertTrue(stored["real_tokenizer_runtime_parity"])
         self.assertEqual(stored["dense_record_count"], stored["block_count"])
         manifest, _ = validate()
-        self.assertEqual(stored["source_manifest_sha256"],
-                         sha256((CORPUS / "manifest.json").read_bytes()).hexdigest())
+        self.assertEqual(
+            stored["source_manifest_sha256"],
+            sha256((CORPUS / "manifest.json").read_bytes()).hexdigest(),
+        )
         self.assertEqual(stored["judgment_sha256"], manifest["judgments"])
         identity = stored["model_identity"]
         self.assertEqual(identity["revision"], "5617a9f61b028005a4858fdac845db406aefb181")
@@ -60,8 +63,9 @@ class MeasuredRetrievalEvidenceTests(unittest.TestCase):
             self.assertEqual(c["memory_swap_max_bytes"], 0)
             self.assertLessEqual(c["memory_peak_bytes"], c["memory_max_bytes"])
             self.assertEqual(c["pids_max"], 128)
-            self.assertTrue(all(c["memory_events"][event] == 0
-                                for event in ("high", "max", "oom", "oom_kill")))
+            self.assertTrue(
+                all(c["memory_events"][event] == 0 for event in ("high", "max", "oom", "oom_kill"))
+            )
 
     def test_policy_comparison_same_model_source_and_budget(self):
         direct = json.loads((ROOT / "results.json").read_text())
@@ -71,16 +75,17 @@ class MeasuredRetrievalEvidenceTests(unittest.TestCase):
         self.assertEqual(policy["model_identity"], direct["model_identity"])
         self.assertEqual(policy["fixed_full_token_budget"], 96)
         self.assertEqual(policy["fixed_original_overlap_tokens"], 0)
-        self.assertEqual(policy["comparison_policies"], [
-            "fixed-window", "paragraph", "structure"])
+        self.assertEqual(policy["comparison_policies"], ["fixed-window", "paragraph", "structure"])
         for row in policy["policy_record_counts"].values():
             self.assertEqual(row["source_coverage_failures"], 0)
             self.assertEqual(row["token_budget_violations"], 0)
             self.assertGreater(row["model_backed_vectors"], 0)
         # Observation for this exact frozen pilot, not a generalized quality claim.
         held = policy["quality"]["held_out"]
-        self.assertGreater(held["paragraph"]["hybrid"]["span"]["10"]["ndcg"],
-                           held["structure"]["hybrid"]["span"]["10"]["ndcg"])
+        self.assertGreater(
+            held["paragraph"]["hybrid"]["span"]["10"]["ndcg"],
+            held["structure"]["hybrid"]["span"]["10"]["ndcg"],
+        )
 
 
 if __name__ == "__main__":

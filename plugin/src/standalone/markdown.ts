@@ -8,7 +8,9 @@ export function parseMarkdown(path: string, data: Uint8Array, rootId: string): S
   const doc = parseWithDigest(path, data, rootId, hash(data));
   for (const block of doc.blocks) {
     const loc = block.locator;
-    block.blockId = hash(JSON.stringify([path, doc.sha256, block.order, loc.byteStart, loc.byteEnd]));
+    block.blockId = hash(
+      JSON.stringify([path, doc.sha256, block.order, loc.byteStart, loc.byteEnd]),
+    );
   }
   return doc;
 }

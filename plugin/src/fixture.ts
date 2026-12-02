@@ -14,8 +14,15 @@ export type FixtureAccess = {
 };
 
 async function checkedPath(root: string, path: string): Promise<string> {
-  if (process.platform !== 'linux' || !isAbsolute(root) || root.endsWith(sep) || normalize(root) !== root
-      || path !== FIXTURE_PATH || !constants.O_NOFOLLOW) throw new Error('FIXTURE_SCOPE');
+  if (
+    process.platform !== 'linux' ||
+    !isAbsolute(root) ||
+    root.endsWith(sep) ||
+    normalize(root) !== root ||
+    path !== FIXTURE_PATH ||
+    !constants.O_NOFOLLOW
+  )
+    throw new Error('FIXTURE_SCOPE');
   const target = join(root, path);
   if (relative(root, target) !== FIXTURE_PATH) throw new Error('FIXTURE_SCOPE');
   let current = parse(target).root;
@@ -24,7 +31,10 @@ async function checkedPath(root: string, path: string): Promise<string> {
   for (let index = 0; index < parts.length; index++) {
     current = join(current, parts[index]!);
     const item = await lstat(current, { bigint: true });
-    if (item.isSymbolicLink() || (index === parts.length - 1 ? !item.isFile() : !item.isDirectory())) {
+    if (
+      item.isSymbolicLink() ||
+      (index === parts.length - 1 ? !item.isFile() : !item.isDirectory())
+    ) {
       throw new Error('FIXTURE_SCOPE');
     }
     identities.push(`${item.dev}:${item.ino}`);
@@ -33,25 +43,34 @@ async function checkedPath(root: string, path: string): Promise<string> {
       identities.push(`${item.size}:${item.mtimeNs}:${item.ctimeNs}`);
     }
   }
-  if (await realpath(target) !== target) throw new Error('FIXTURE_SCOPE');
+  if ((await realpath(target)) !== target) throw new Error('FIXTURE_SCOPE');
   return identities.join('/');
 }
 
 // Anchor each directory lookup to an already opened descriptor. Linux /proc is
 // required; no fallback to a path-based unbounded read on unsupported hosts.
 async function openAnchored(target: string): Promise<FileHandle> {
-  let directory = await open('/', constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  let directory = await open(
+    '/',
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
   try {
     const parts = target.slice(1).split('/');
     for (const part of parts.slice(0, -1)) {
-      const next = await open(`/proc/self/fd/${directory.fd}/${part}`,
-        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      const next = await open(
+        `/proc/self/fd/${directory.fd}/${part}`,
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      );
       await directory.close();
       directory = next;
     }
-    return await open(`/proc/self/fd/${directory.fd}/${parts.at(-1)!}`,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } finally { await directory.close(); }
+    return await open(
+      `/proc/self/fd/${directory.fd}/${parts.at(-1)!}`,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } finally {
+    await directory.close();
+  }
 }
 
 export async function readFixture(access: FixtureAccess, path = FIXTURE_PATH): Promise<string> {
@@ -64,7 +83,8 @@ export async function readFixture(access: FixtureAccess, path = FIXTURE_PATH): P
     try {
       const info = await handle.stat({ bigint: true });
       const expected = `${info.dev}:${info.ino}/${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
-      if (!before.endsWith(`/` + expected) || !info.isFile() || info.size > BigInt(LIMITS.source)) throw new Error();
+      if (!before.endsWith(`/` + expected) || !info.isFile() || info.size > BigInt(LIMITS.source))
+        throw new Error();
       const bytes = Buffer.alloc(LIMITS.source + 1);
       let length = 0;
       while (length < bytes.length) {
@@ -72,11 +92,18 @@ export async function readFixture(access: FixtureAccess, path = FIXTURE_PATH): P
         if (!result.bytesRead) break;
         length += result.bytesRead;
       }
-      if (length > LIMITS.source || sha256(bytes.subarray(0, length)) !== FIXTURE_DIGEST) throw new Error();
-      text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length));
-    } finally { await handle.close(); }
-    if (await checkedPath(access.root, path) !== before) throw new Error();
+      if (length > LIMITS.source || sha256(bytes.subarray(0, length)) !== FIXTURE_DIGEST)
+        throw new Error();
+      text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+        bytes.subarray(0, length),
+      );
+    } finally {
+      await handle.close();
+    }
+    if ((await checkedPath(access.root, path)) !== before) throw new Error();
     access.verifyNote();
     return text;
-  } catch { throw new Error('FIXTURE_REJECTED'); }
+  } catch {
+    throw new Error('FIXTURE_REJECTED');
+  }
 }

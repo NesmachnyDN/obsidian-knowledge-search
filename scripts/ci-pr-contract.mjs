@@ -12,8 +12,14 @@ export function inspectPr(event) {
   const body = typeof pr.body === 'string' ? pr.body.trim() : '';
   const requirements = [
     ['a base commit SHA', /\b[a-f0-9]{40}\b/i],
-    ['validation evidence', /\b(validation|validated|tests?|tested|CI|провер(ка|ено)|тест(ы|ов)?)\b/i],
-    ['privacy/security impact', /\b(privacy|security|secrets?|confidential|vault|приватн|безопасност|конфиденциальност)/i],
+    [
+      'validation evidence',
+      /\b(validation|validated|tests?|tested|CI|провер(ка|ено)|тест(ы|ов)?)\b/i,
+    ],
+    [
+      'privacy/security impact',
+      /\b(privacy|security|secrets?|confidential|vault|приватн|безопасност|конфиденциальност)/i,
+    ],
     ['independent review status', /\b(review|reviewer|reviewed|ревью|реценз)/i],
   ];
   if (!body || body.includes('Describe bounded implementation, decisions and non-goals.')) {

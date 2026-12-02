@@ -3,6 +3,7 @@
 Guarded worker only. No fake vectors, models on demand, Vault data, network,
 or original query text in published diagnostics.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -62,9 +63,12 @@ def run(snapshot: Path) -> dict:
                     started = time.perf_counter()
                     response = index.search(query["query"], mode, limit=10)
                     elapsed.append((time.perf_counter() - started) * 1000)
-                    if (response.status != "ok" or response.executed_mode != mode
-                            or response.requested_mode != mode
-                            or response.generation_id != index.generation_id):
+                    if (
+                        response.status != "ok"
+                        or response.executed_mode != mode
+                        or response.requested_mode != mode
+                        or response.generation_id != index.generation_id
+                    ):
                         errors += 1
                         raise ValueError("wrong-mode, missing-leg or incompatible generation")
                     ranked = [(h.path, h.line_start) for h in response.hits]
@@ -72,9 +76,11 @@ def run(snapshot: Path) -> dict:
                         raise ValueError("duplicate evidence")
                     for hit in response.hits:
                         source = reader.read(hit.path)
-                        if (source.digest != hit.source_sha256
-                                or source.data[hit.byte_start:hit.byte_end].decode("utf-8")
-                                != hit.excerpt):
+                        if (
+                            source.digest != hit.source_sha256
+                            or source.data[hit.byte_start : hit.byte_end].decode("utf-8")
+                            != hit.excerpt
+                        ):
                             provenance_errors += 1
                             raise ValueError("unsupported/generated provenance")
                         if mode == "hybrid" and hit.rrf_score is None:
@@ -84,11 +90,15 @@ def run(snapshot: Path) -> dict:
                             leg_consistency_errors += 1
                             raise ValueError("missing dense leg")
                     labels = {(row["path"], row["line"]): row["grade"] for row in query["labels"]}
-                    rows.append({
-                        "id": query["id"], "exact": query["exact"],
-                        "unanswerable": query["unanswerable"],
-                        "ranked": ranked, "metrics": score(ranked, labels),
-                    })
+                    rows.append(
+                        {
+                            "id": query["id"],
+                            "exact": query["exact"],
+                            "unanswerable": query["unanswerable"],
+                            "ranked": ranked,
+                            "metrics": score(ranked, labels),
+                        }
+                    )
                 splits[split][mode] = {
                     "summary": summarize(rows),
                     "per_query": rows,
@@ -97,14 +107,14 @@ def run(snapshot: Path) -> dict:
                     "queries": len(elapsed),
                     "median_ms": statistics.median(elapsed),
                     "max_ms": max(elapsed),
-                    "p95_ms": sorted(elapsed)[min(
-                        len(elapsed) - 1, (95 * len(elapsed) + 99) // 100 - 1)],
+                    "p95_ms": sorted(elapsed)[
+                        min(len(elapsed) - 1, (95 * len(elapsed) + 99) // 100 - 1)
+                    ],
                 }
         cap = _resource_evidence()
         if cap["memory_peak_bytes"] > cap["memory_max_bytes"]:
             raise ValueError("memory limit exceeded")
-        if any(cap["memory_events"].get(event, 0)
-               for event in ("high", "max", "oom", "oom_kill")):
+        if any(cap["memory_events"].get(event, 0) for event in ("high", "max", "oom", "oom_kill")):
             raise ValueError("cgroup memory pressure event")
         return {
             "schema_version": 1,
@@ -144,5 +154,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--snapshot", type=Path, required=True)
     args = parser.parse_args()
-    print(json.dumps(run(args.snapshot), ensure_ascii=False, sort_keys=True,
-                     separators=(",", ":")))
+    print(json.dumps(run(args.snapshot), ensure_ascii=False, sort_keys=True, separators=(",", ":")))

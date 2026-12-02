@@ -19,13 +19,17 @@ export const ATTACHMENT_SOURCE_BYTES = Object.freeze({
 } as const);
 
 export type AttachmentFormat = keyof typeof ATTACHMENT_PROFILES;
-export type ExtractionProfile = typeof ATTACHMENT_PROFILES[AttachmentFormat];
-export type AttachmentRoute = Readonly<{sourceType: AttachmentFormat; profileId: ExtractionProfile}>;
+export type ExtractionProfile = (typeof ATTACHMENT_PROFILES)[AttachmentFormat];
+export type AttachmentRoute = Readonly<{
+  sourceType: AttachmentFormat;
+  profileId: ExtractionProfile;
+}>;
 
 export function attachmentFormat(path: string): AttachmentFormat | null {
   const suffix = path.slice(path.lastIndexOf('.') + 1).toLowerCase();
   return path.includes('.') && Object.hasOwn(ATTACHMENT_PROFILES, suffix)
-    ? suffix as AttachmentFormat : null;
+    ? (suffix as AttachmentFormat)
+    : null;
 }
 export function attachmentSourceByteLimit(path: string): number | null {
   const format = attachmentFormat(path);
@@ -37,11 +41,14 @@ export function profileSourceByteLimit(profile: unknown): number | null {
 }
 export function sourceOnlyRoute(path: string): AttachmentRoute | null {
   const sourceType = attachmentFormat(path);
-  return sourceType ? {sourceType, profileId: ATTACHMENT_PROFILES[sourceType]} : null;
+  return sourceType ? { sourceType, profileId: ATTACHMENT_PROFILES[sourceType] } : null;
 }
 export function formatForProfile(profile: unknown): AttachmentFormat | null {
-  return (Object.keys(ATTACHMENT_PROFILES) as AttachmentFormat[])
-    .find(format => ATTACHMENT_PROFILES[format] === profile) ?? null;
+  return (
+    (Object.keys(ATTACHMENT_PROFILES) as AttachmentFormat[]).find(
+      (format) => ATTACHMENT_PROFILES[format] === profile,
+    ) ?? null
+  );
 }
 export function isExtractionProfile(profile: unknown): profile is ExtractionProfile {
   return formatForProfile(profile) !== null;

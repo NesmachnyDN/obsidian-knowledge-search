@@ -3,6 +3,7 @@
 This is deliberately independent from engine/persistent.py (health-only v2).
 No parser/model imports or source reads occur before actual kernel limit checks.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -17,9 +18,9 @@ if __name__ == "__main__":
 
 from engine import advanced_protocol as wire
 
-MEMORY_LIMIT = 4 * 1024 ** 3
-MEMORY_RESERVE = (5 * 1024 ** 3) // 2
-DISK_RESERVE = 1024 ** 3
+MEMORY_LIMIT = 4 * 1024**3
+MEMORY_RESERVE = (5 * 1024**3) // 2
+DISK_RESERVE = 1024**3
 MAX_CPU = 2.0
 MAX_PIDS = 64
 
@@ -35,14 +36,21 @@ def resource_preflight() -> None:
     if not name.startswith("oks-ingest-") or not name.endswith(".service"):
         raise RuntimeError("unverified ingestion process tree")
     directory = Path("/sys/fs/cgroup") / path.lstrip("/")
-    for key, maximum in (("memory.max", MEMORY_LIMIT),
-                         ("memory.swap.max", 0), ("pids.max", MAX_PIDS)):
+    for key, maximum in (
+        ("memory.max", MEMORY_LIMIT),
+        ("memory.swap.max", 0),
+        ("pids.max", MAX_PIDS),
+    ):
         raw = (directory / key).read_text().strip()
         if not raw.isdigit() or int(raw) > maximum or key != "memory.swap.max" and int(raw) == 0:
             raise RuntimeError("unverified cgroup resource limit")
     cpu = (directory / "cpu.max").read_text().strip().split()
-    if len(cpu) != 2 or not cpu[0].isdigit() or not cpu[1].isdigit() or not (
-            0 < int(cpu[0]) <= MAX_CPU * int(cpu[1]) and int(cpu[1]) > 0):
+    if (
+        len(cpu) != 2
+        or not cpu[0].isdigit()
+        or not cpu[1].isdigit()
+        or not (0 < int(cpu[0]) <= MAX_CPU * int(cpu[1]) and int(cpu[1]) > 0)
+    ):
         raise RuntimeError("unverified CPU quota")
     # Verify effective network denial, not a claimed command-line flag.
     try:
@@ -100,13 +108,23 @@ def ingest(value: dict) -> dict:
             with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
                 if profile == "oks-advanced-markdown-v1":
                     doc = parse_markdown(req["sourcePath"], source.data)
-                    doc = ParsedDocument(doc.path, doc.digest, doc.status, doc.blocks,
-                                         doc.diagnostics, doc.properties,
-                                         extraction_profile=profile)
+                    doc = ParsedDocument(
+                        doc.path,
+                        doc.digest,
+                        doc.status,
+                        doc.blocks,
+                        doc.diagnostics,
+                        doc.properties,
+                        extraction_profile=profile,
+                    )
                 else:
-                    doc = extract_verified(source, req["sourcePath"], profile,
-                                  tessdata=Path(req["tessdataPath"]) if req["tessdataPath"] else None,
-                                  artifacts=Path(req["artifactsPath"]) if req["artifactsPath"] else None)
+                    doc = extract_verified(
+                        source,
+                        req["sourcePath"],
+                        profile,
+                        tessdata=Path(req["tessdataPath"]) if req["tessdataPath"] else None,
+                        artifacts=Path(req["artifactsPath"]) if req["artifactsPath"] else None,
+                    )
                 check_deadline(deadline)
                 # Tokenizer-only local model snapshot; no inference/weights loading.
                 # A missing/incompatible tokenizer is not a best-effort fallback.
@@ -115,8 +133,11 @@ def ingest(value: dict) -> dict:
                 if doc.status in ("ok", "partial") and doc.blocks:
                     chunks = plan_chunks(doc, ChunkPolicy("structure", 384), tokenizer)
                     report = coverage_report(doc, chunks, tokenizer)
-                    if (report["lost_spans"] or report["token_budget_violations"]
-                            or report["source_coverage"] != 1.0):
+                    if (
+                        report["lost_spans"]
+                        or report["token_budget_violations"]
+                        or report["source_coverage"] != 1.0
+                    ):
                         raise ValueError("chunk coverage or token-budget violation")
                 else:
                     chunks = ()
@@ -128,26 +149,39 @@ def ingest(value: dict) -> dict:
                 raise ValueError("extractor source hash mismatch")
             check_deadline(deadline)
             result_source = wire.project_bound_document(
-                doc, source.data, req["scopeId"], profile, req["sourcePath"], req["expectedSha256"])
+                doc, source.data, req["scopeId"], profile, req["sourcePath"], req["expectedSha256"]
+            )
             result_chunks = wire.project_chunks(chunks, result_source)
             result_status = result_source["extractionStatus"]
-            return wire.response(nonce, result_status, result_source, result_chunks,
-                                 result_source["diagnostics"])
+            return wire.response(
+                nonce, result_status, result_source, result_chunks, result_source["diagnostics"]
+            )
         finally:
             reader.close()
     except TimeoutError:
-        return wire.response(nonce, "failed", None, diagnostics=["deadline-exceeded"], error="ADVANCED_TIMEOUT")
+        return wire.response(
+            nonce, "failed", None, diagnostics=["deadline-exceeded"], error="ADVANCED_TIMEOUT"
+        )
     except (OSError, ValueError) as error:
         reason = str(error)
-        code = ("SOURCE_STALE" if "version mismatch" in reason or
-                "source changed" in reason else "SOURCE_REJECTED")
-        return wire.response(nonce, "failed", None, diagnostics=["source-or-policy-rejected"], error=code)
+        code = (
+            "SOURCE_STALE"
+            if "version mismatch" in reason or "source changed" in reason
+            else "SOURCE_REJECTED"
+        )
+        return wire.response(
+            nonce, "failed", None, diagnostics=["source-or-policy-rejected"], error=code
+        )
     except Exception as error:
         # Never leak parser internals, original source, file names or traceback.
         kind = type(error).__name__
-        code = ("ADVANCED_RESOURCE_REFUSED" if isinstance(error, RuntimeError)
-                else "TOKENIZER_UNAVAILABLE" if kind == "TokenBudgetError"
-                else "EXTRACTION_FAILED")
+        code = (
+            "ADVANCED_RESOURCE_REFUSED"
+            if isinstance(error, RuntimeError)
+            else "TOKENIZER_UNAVAILABLE"
+            if kind == "TokenBudgetError"
+            else "EXTRACTION_FAILED"
+        )
         return wire.response(nonce, "failed", None, diagnostics=["ingestion-failed"], error=code)
 
 

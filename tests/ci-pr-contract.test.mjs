@@ -29,6 +29,8 @@ test('dependabot PR and unrelated branch are skipped', () => {
   assert.equal(inspectPr(event({ base: 'main' })).skipped, true);
 });
 test('default PR template is not treated as completed evidence', () => {
-  const result = inspectPr(event({ text: 'Describe bounded implementation, decisions and non-goals.' }));
+  const result = inspectPr(
+    event({ text: 'Describe bounded implementation, decisions and non-goals.' }),
+  );
   assert.ok(result.errors.some((error) => error.includes('template')));
 });

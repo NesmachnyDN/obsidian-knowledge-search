@@ -4,6 +4,7 @@ Never imported by Obsidian Standalone or synthetic probe. A ready dense leg
 requires the actual verified BGE-M3 OfflineDenseReference; no fake-vector
 candidate may be passed as a successful production model.
 """
+
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -17,7 +18,9 @@ from typing import Literal
 
 from engine.document import ParsedBlock, ParsedDocument
 from engine.embedding import (
-    EmbeddingUnavailable, OfflineDenseReference, validate_dense_vector,
+    EmbeddingUnavailable,
+    OfflineDenseReference,
+    validate_dense_vector,
 )
 from engine.lexical import LexicalIndex, MAX_QUERY_BYTES, MAX_RESULTS, searchable_blocks
 from engine.scope import ScopedReader
@@ -86,15 +89,20 @@ class Response:
 
 def _valid_list_member(value: object) -> bool:
     # JSON booleans and numbers are distinct types, despite True == 1 in Python.
-    return (value is None or type(value) in (str, int, bool)
-            or (type(value) is float and math.isfinite(value)))
+    return (
+        value is None
+        or type(value) in (str, int, bool)
+        or (type(value) is float and math.isfinite(value))
+    )
 
 
 def _typed_list_equal(left: object, right: object) -> bool:
-    return (type(left) is tuple and type(right) is tuple
-            and len(left) == len(right)
-            and all(type(a) is type(b) and a == b
-                    for a, b in zip(left, right)))
+    return (
+        type(left) is tuple
+        and type(right) is tuple
+        and len(left) == len(right)
+        and all(type(a) is type(b) and a == b for a, b in zip(left, right))
+    )
 
 
 def parse_typed_properties(doc: ParsedDocument) -> tuple[PropertyValue, ...]:
@@ -128,8 +136,7 @@ def parse_typed_properties(doc: ParsedDocument) -> tuple[PropertyValue, ...]:
             except (ValueError, TypeError) as exc:
                 raise RetrievalError("PROPERTY_INCOMPATIBLE") from exc
             if isinstance(value, list):
-                if len(value) > 64 or any(
-                        not _valid_list_member(item) for item in value):
+                if len(value) > 64 or any(not _valid_list_member(item) for item in value):
                     raise RetrievalError("PROPERTY_INCOMPATIBLE")
                 result.append(PropertyValue(key, "list", tuple(value)))
             elif type(value) is str:
@@ -147,16 +154,20 @@ def validate_predicates(predicates: tuple[Predicate, ...]) -> None:
     if not isinstance(predicates, tuple) or len(predicates) > 32:
         raise RetrievalError("FILTER_INVALID")
     for predicate in predicates:
-        if (not isinstance(predicate, Predicate) or type(predicate.key) is not str
-                or not predicate.key or len(predicate.key.encode()) > 128
-                or predicate.value_type not in ("string", "number", "boolean", "date", "list", "null")
-                or predicate.operator not in ("eq", "contains")):
+        if (
+            not isinstance(predicate, Predicate)
+            or type(predicate.key) is not str
+            or not predicate.key
+            or len(predicate.key.encode()) > 128
+            or predicate.value_type not in ("string", "number", "boolean", "date", "list", "null")
+            or predicate.operator not in ("eq", "contains")
+        ):
             raise RetrievalError("FILTER_INVALID")
         if predicate.operator == "contains" and predicate.value_type != "list":
             raise RetrievalError("FILTER_INVALID")
         if predicate.value_type == "number" and (
-                type(predicate.value) not in (int, float)
-                or not math.isfinite(predicate.value)):
+            type(predicate.value) not in (int, float) or not math.isfinite(predicate.value)
+        ):
             raise RetrievalError("FILTER_INVALID")
         if predicate.value_type in ("string", "date") and type(predicate.value) is not str:
             raise RetrievalError("FILTER_INVALID")
@@ -168,8 +179,10 @@ def validate_predicates(predicates: tuple[Predicate, ...]) -> None:
                 raise RetrievalError("FILTER_INVALID") from exc
         if predicate.value_type == "list":
             if predicate.operator == "eq" and (
-                    type(predicate.value) is not tuple or len(predicate.value) > 64
-                    or any(not _valid_list_member(v) for v in predicate.value)):
+                type(predicate.value) is not tuple
+                or len(predicate.value) > 64
+                or any(not _valid_list_member(v) for v in predicate.value)
+            ):
                 raise RetrievalError("FILTER_INVALID")
             if predicate.operator == "contains" and not _valid_list_member(predicate.value):
                 raise RetrievalError("FILTER_INVALID")
@@ -179,29 +192,33 @@ def validate_predicates(predicates: tuple[Predicate, ...]) -> None:
             raise RetrievalError("FILTER_INVALID")
 
 
-def matches_predicates(properties: tuple[PropertyValue, ...],
-                       predicates: tuple[Predicate, ...]) -> bool:
+def matches_predicates(
+    properties: tuple[PropertyValue, ...], predicates: tuple[Predicate, ...]
+) -> bool:
     indexed = {p.key: p for p in properties}
     for predicate in predicates:
         actual = indexed.get(predicate.key)
         if actual is None or actual.value_type != predicate.value_type:
             return False
         if predicate.operator == "contains":
-            if (actual.value_type != "list"
-                    or not any(type(item) is type(predicate.value)
-                               and item == predicate.value for item in actual.value)):
+            if actual.value_type != "list" or not any(
+                type(item) is type(predicate.value) and item == predicate.value
+                for item in actual.value
+            ):
                 return False
         elif actual.value_type == "list":
             if not _typed_list_equal(actual.value, predicate.value):
                 return False
         elif actual.value != predicate.value or (
-                actual.value_type == "number" and type(actual.value) is bool):
+            actual.value_type == "number" and type(actual.value) is bool
+        ):
             return False
     return True
 
 
-def rrf_fusion(lexical: tuple[str, ...], dense: tuple[str, ...],
-               *, k: int = RRF_K) -> list[tuple[str, int | None, int | None, float]]:
+def rrf_fusion(
+    lexical: tuple[str, ...], dense: tuple[str, ...], *, k: int = RRF_K
+) -> list[tuple[str, int | None, int | None, float]]:
     if k < 1 or len(set(lexical)) != len(lexical) or len(set(dense)) != len(dense):
         raise RetrievalError("FUSION_INVALID")
     lexical_ranks = {value: i + 1 for i, value in enumerate(lexical)}
@@ -209,8 +226,7 @@ def rrf_fusion(lexical: tuple[str, ...], dense: tuple[str, ...],
     rows = []
     for key in lexical_ranks.keys() | dense_ranks.keys():
         lr, dr = lexical_ranks.get(key), dense_ranks.get(key)
-        score = (1.0 / (k + lr) if lr else 0.0) + (
-            1.0 / (k + dr) if dr else 0.0)
+        score = (1.0 / (k + lr) if lr else 0.0) + (1.0 / (k + dr) if dr else 0.0)
         rows.append((key, lr, dr, score))
     return sorted(rows, key=lambda x: (-x[3], x[0]))
 
@@ -218,8 +234,12 @@ def rrf_fusion(lexical: tuple[str, ...], dense: tuple[str, ...],
 class RetrievalIndex:
     """Atomic in-memory experimental generation; no persistence or user Vault access."""
 
-    def __init__(self, reader: ScopedReader, documents: tuple[ParsedDocument, ...],
-                 model: OfflineDenseReference | None):
+    def __init__(
+        self,
+        reader: ScopedReader,
+        documents: tuple[ParsedDocument, ...],
+        model: OfflineDenseReference | None,
+    ):
         self.reader = reader
         self.lexical = LexicalIndex(reader, documents)
         self.generation_id: str | None = None
@@ -249,49 +269,69 @@ class RetrievalIndex:
             if model is not None:
                 if type(model) is not OfflineDenseReference:
                     raise RetrievalError("MODEL_INCOMPATIBLE")
-                if (not model.identity.runtime_tokenizer_parity_verified
-                        or model.identity.dimension != 1024
-                        or model.identity.normalization != "l2-cls"):
+                if (
+                    not model.identity.runtime_tokenizer_parity_verified
+                    or model.identity.dimension != 1024
+                    or model.identity.normalization != "l2-cls"
+                ):
                     raise RetrievalError("MODEL_INCOMPATIBLE")
                 staged = {}
                 for key, block in self._blocks.items():
-                    contextual = ("\n".join(block.headings) + "\n" if block.headings else "") + block.text
+                    contextual = (
+                        "\n".join(block.headings) + "\n" if block.headings else ""
+                    ) + block.text
                     vector = model.embed(contextual)
                     staged[key] = validate_dense_vector(list(vector), 1024)
                 self._vectors = staged
                 self._model = model
-            if any(not reader.fresh(doc.path, doc.digest) for doc in documents
-                   if doc.status in ("ok", "partial")):
+            if any(
+                not reader.fresh(doc.path, doc.digest)
+                for doc in documents
+                if doc.status in ("ok", "partial")
+            ):
                 raise RetrievalError("SOURCE_STALE")
             identity = asdict(model.identity) if model is not None else {"model": "unavailable"}
             payload = {
                 "schema": "oks-03b-memory-v1",
-                "sources": [(d.path, d.digest, d.status) for d in
-                            sorted(documents, key=lambda x: x.path)],
+                "sources": [
+                    (d.path, d.digest, d.status) for d in sorted(documents, key=lambda x: x.path)
+                ],
                 "model": identity,
                 "lexical_records": sorted(
-                    self._key(block) for block in self.lexical.blocks.values()),
+                    self._key(block) for block in self.lexical.blocks.values()
+                ),
                 "dense_records": sorted(self._vectors),
             }
-            self.generation_id = sha256(json.dumps(
-                payload, ensure_ascii=False, sort_keys=True,
-                separators=(",", ":")).encode()).hexdigest()
+            self.generation_id = sha256(
+                json.dumps(
+                    payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                ).encode()
+            ).hexdigest()
         except BaseException:
             self.lexical.close()
             raise
 
     @staticmethod
     def _key(block: ParsedBlock) -> str:
-        return sha256(json.dumps(
-            [block.path, block.digest, block.order, block.span.start, block.span.end],
-            ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        return sha256(
+            json.dumps(
+                [block.path, block.digest, block.order, block.span.start, block.span.end],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
 
     def close(self) -> None:
         self.lexical.close()
 
-    def search(self, query: str, mode: Mode, limit: int = 10,
-               predicates: tuple[Predicate, ...] = (),
-               allowed_paths: frozenset[str] | None = None) -> Response:
+    def search(
+        self,
+        query: str,
+        mode: Mode,
+        limit: int = 10,
+        predicates: tuple[Predicate, ...] = (),
+        allowed_paths: frozenset[str] | None = None,
+    ) -> Response:
         if mode not in ("lexical", "dense", "hybrid"):
             raise RetrievalError("MODE_INVALID")
         if type(query) is not str or not query:
@@ -313,7 +353,8 @@ class RetrievalIndex:
         # The unfiltered lexical index is still allowed to stream its bounded
         # rows; dense similarity and RRF only see the same eligible sources.
         eligible = {
-            key for key, block in self._blocks.items()
+            key
+            for key, block in self._blocks.items()
             if (allowed_paths is None or block.path in allowed_paths)
             and matches_predicates(self._source_properties[block.path], predicates)
         }
@@ -321,8 +362,8 @@ class RetrievalIndex:
         if mode != "dense":
             try:
                 lex_blocks = self.lexical.search(
-                    query, MAX_RESULTS,
-                    candidate_filter=lambda block: self._key(block) in eligible)
+                    query, MAX_RESULTS, candidate_filter=lambda block: self._key(block) in eligible
+                )
             except sqlite3.Error:
                 # Do not expose SQLite internals or return partial hybrid hits.
                 return self._failed(mode, "LEG_FAILED", failed_leg="lexical")
@@ -333,19 +374,20 @@ class RetrievalIndex:
             try:
                 assert self._model is not None
                 vector = self._model.embed(query)
-                dense_scores = {key: math.fsum(a * b for a, b in zip(vector, v))
-                                for key, v in self._vectors.items() if key in eligible}
+                dense_scores = {
+                    key: math.fsum(a * b for a, b in zip(vector, v))
+                    for key, v in self._vectors.items()
+                    if key in eligible
+                }
                 dense_keys = tuple(sorted(dense_scores, key=lambda x: (-dense_scores[x], x)))
             except (EmbeddingUnavailable, ValueError, RuntimeError):
                 return self._failed(mode, "LEG_FAILED", failed_leg="dense")
         if mode == "hybrid":
             ranked = rrf_fusion(lexical_keys, dense_keys)
         elif mode == "lexical":
-            ranked = [(key, i + 1, None, 0.0)
-                      for i, key in enumerate(lexical_keys)]
+            ranked = [(key, i + 1, None, 0.0) for i, key in enumerate(lexical_keys)]
         else:
-            ranked = [(key, None, i + 1, 0.0)
-                      for i, key in enumerate(dense_keys)]
+            ranked = [(key, None, i + 1, 0.0) for i, key in enumerate(dense_keys)]
         stale: set[str] = set()
         checked: dict[str, bool] = {}
         hits: list[Evidence] = []
@@ -359,24 +401,54 @@ class RetrievalIndex:
                 continue
             if block.span is None:
                 return self._failed(mode, "EVIDENCE_INCOMPLETE")
-            hits.append(Evidence(
-                key, block.digest, block.path, block.span.line_start,
-                block.span.line_end, block.span.start, block.span.end,
-                block.text, block.headings, block.wiki_links, len(hits) + 1,
-                mode, lexical_rank, dense_rank, dense_scores.get(key),
-                score if mode == "hybrid" else None, self.generation_id or "",
-            ))
+            hits.append(
+                Evidence(
+                    key,
+                    block.digest,
+                    block.path,
+                    block.span.line_start,
+                    block.span.line_end,
+                    block.span.start,
+                    block.span.end,
+                    block.text,
+                    block.headings,
+                    block.wiki_links,
+                    len(hits) + 1,
+                    mode,
+                    lexical_rank,
+                    dense_rank,
+                    dense_scores.get(key),
+                    score if mode == "hybrid" else None,
+                    self.generation_id or "",
+                )
+            )
             if len(hits) >= limit:
                 break
-        return Response("ok", mode, mode, self.generation_id, tuple(hits), None,
-                        "ready", "ready" if self._model else "unavailable", len(stale))
-
-    def _failed(self, mode: Mode, code: str, *,
-                failed_leg: Literal["lexical", "dense"] | None = None) -> Response:
         return Response(
-            "failed", mode, "none", self.generation_id, (), code,
+            "ok",
+            mode,
+            mode,
+            self.generation_id,
+            tuple(hits),
+            None,
+            "ready",
+            "ready" if self._model else "unavailable",
+            len(stale),
+        )
+
+    def _failed(
+        self, mode: Mode, code: str, *, failed_leg: Literal["lexical", "dense"] | None = None
+    ) -> Response:
+        return Response(
+            "failed",
+            mode,
+            "none",
+            self.generation_id,
+            (),
+            code,
             "failed" if failed_leg == "lexical" else "ready",
-            "failed" if failed_leg == "dense" else (
-                "ready" if self._model is not None else "unavailable"),
+            "failed"
+            if failed_leg == "dense"
+            else ("ready" if self._model is not None else "unavailable"),
             0,
         )

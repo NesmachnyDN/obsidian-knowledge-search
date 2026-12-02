@@ -1,4 +1,5 @@
 """Generate inert P1 document fixtures; independent of candidate extractors."""
+
 from argparse import ArgumentParser
 from hashlib import sha256
 from importlib.metadata import version
@@ -30,7 +31,7 @@ def docx_bytes(external=False, second=False):
 
     def paragraph(text, style="", extra=""):
         props = (f'<w:pStyle w:val="{style}"/>' if style else "") + extra
-        return f'<w:p><w:pPr>{props}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>'
+        return f"<w:p><w:pPr>{props}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"
 
     def relationship(id_, kind, target, external=False):
         mode = ' TargetMode="External"' if external else ""
@@ -39,29 +40,57 @@ def docx_bytes(external=False, second=False):
     def relationships(items):
         return f'<Relationships xmlns="{rel}">{"".join(items)}</Relationships>'
 
-    parts = {"document": "document.main", "styles": "styles", "numbering": "numbering",
-             "header1": "header", "footer1": "footer"}
-    types = "".join(f'<Override PartName="/word/{name}.xml" ContentType="{mime}{kind}+xml"/>'
-                    for name, kind in parts.items())
-    table_rows = ([("Control", "State"), ("Scope", "Ready"), ("ROW-469", "Local")]
-                  if second else [("Item", "Evidence"), ("Archive", "CELL-446")])
-    rows = "".join('<w:tr>' + "".join(f'<w:tc>{paragraph(cell)}</w:tc>' for cell in row) + '</w:tr>'
-                   for row in table_rows)
+    parts = {
+        "document": "document.main",
+        "styles": "styles",
+        "numbering": "numbering",
+        "header1": "header",
+        "footer1": "footer",
+    }
+    types = "".join(
+        f'<Override PartName="/word/{name}.xml" ContentType="{mime}{kind}+xml"/>'
+        for name, kind in parts.items()
+    )
+    table_rows = (
+        [("Control", "State"), ("Scope", "Ready"), ("ROW-469", "Local")]
+        if second
+        else [("Item", "Evidence"), ("Archive", "CELL-446")]
+    )
+    rows = "".join(
+        "<w:tr>" + "".join(f"<w:tc>{paragraph(cell)}</w:tc>" for cell in row) + "</w:tr>"
+        for row in table_rows
+    )
     body = paragraph("CIRCUIT-440", "Heading1") + paragraph("DOC-444: Local content search.")
-    body += paragraph("АРХИВ-445: Доказательная навигация.", "ListBullet",
-                      '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>')
-    table = '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2500"/><w:gridCol w:w="2500"/></w:tblGrid>' + rows + '</w:tbl>'
+    body += paragraph(
+        "АРХИВ-445: Доказательная навигация.",
+        "ListBullet",
+        '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>',
+    )
+    table = (
+        '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2500"/><w:gridCol w:w="2500"/></w:tblGrid>'
+        + rows
+        + "</w:tbl>"
+    )
     if second:
         body = paragraph("POLICY-467", "Heading1") + paragraph("МОДУЛЬ-468: Локальная обработка.")
-        body += table + paragraph("LIST-470: Verify version.", "ListBullet",
-                                  '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>')
+        body += table + paragraph(
+            "LIST-470: Verify version.",
+            "ListBullet",
+            '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>',
+        )
     else:
         body += table
     body += '<w:sectPr><w:headerReference w:type="default" r:id="rId3"/><w:footerReference w:type="default" r:id="rId4"/></w:sectPr>'
-    doc_rels = [relationship("rId1", "styles", "styles.xml"), relationship("rId2", "numbering", "numbering.xml"),
-                relationship("rId3", "header", "header1.xml"), relationship("rId4", "footer", "footer1.xml")]
+    doc_rels = [
+        relationship("rId1", "styles", "styles.xml"),
+        relationship("rId2", "numbering", "numbering.xml"),
+        relationship("rId3", "header", "header1.xml"),
+        relationship("rId4", "footer", "footer1.xml"),
+    ]
     if external:
-        doc_rels.append(relationship("rId5", "hyperlink", "https://example.invalid/inert-fixture", True))
+        doc_rels.append(
+            relationship("rId5", "hyperlink", "https://example.invalid/inert-fixture", True)
+        )
     files = {
         "[Content_Types].xml": f'<Types xmlns="{ct}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{types}</Types>',
         "_rels/.rels": relationships([relationship("rId1", "officeDocument", "word/document.xml")]),
@@ -83,7 +112,9 @@ def docx_bytes(external=False, second=False):
 
 def pdf_bytes(kind):
     output = BytesIO()
-    encryption = StandardEncryption("synthetic-fixture-only", strength=128) if kind == "encrypted" else None
+    encryption = (
+        StandardEncryption("synthetic-fixture-only", strength=128) if kind == "encrypted" else None
+    )
     canvas = Canvas(output, pagesize=(595, 842), invariant=1, pageCompression=1, encrypt=encryption)
     if kind == "text":
         canvas.setFont("FixtureSans", 15)
@@ -166,9 +197,13 @@ def manifest(sources):
         "fontSha256": FONT_HASH,
         "fontProvenance": "P1-FONT-NOTICE.md",
         "oracleSha256": sha256(oracle).hexdigest(),
-        "historicalManifestSha256": sha256((ROOT.parent / "extraction" / "manifest.json").read_bytes()).hexdigest(),
-        "sources": {name: {"sha256": sha256(data).hexdigest(), "bytes": len(data)}
-                    for name, data in sorted(sources.items())},
+        "historicalManifestSha256": sha256(
+            (ROOT.parent / "extraction" / "manifest.json").read_bytes()
+        ).hexdigest(),
+        "sources": {
+            name: {"sha256": sha256(data).hexdigest(), "bytes": len(data)}
+            for name, data in sorted(sources.items())
+        },
     }
 
 

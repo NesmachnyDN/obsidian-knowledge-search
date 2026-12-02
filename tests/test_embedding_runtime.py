@@ -1,4 +1,5 @@
 """Dependency-free negative tests for opt-in BGE-M3 reference inference gates."""
+
 from __future__ import annotations
 
 from hashlib import sha256
@@ -14,11 +15,16 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from engine.embedding import (
-    EmbeddingUnavailable, OfflineDenseReference, validate_dense_vector,
-    validate_input, verify_active_experiment_guard, verify_model_snapshot,
+    EmbeddingUnavailable,
+    OfflineDenseReference,
+    validate_dense_vector,
+    validate_input,
+    verify_active_experiment_guard,
+    verify_model_snapshot,
 )
 from scripts.run_embedding_bounded import (
-    run as guarded_runner, validate_cancel_ready,
+    run as guarded_runner,
+    validate_cancel_ready,
 )
 from scripts.run_embedding_recovery import exercise as recovery_runner
 
@@ -33,11 +39,14 @@ class ModelArtifactTests(unittest.TestCase):
         self.manifest_path = root / "manifest.json"
         data = {
             "README.md": b"---\nlicense: mit\n---\nSynthetic test card",
-            "config.json": json.dumps({
-                "model_type": "xlm-roberta", "hidden_size": 1024,
-                "architectures": ["XLMRobertaModel"],
-                "max_position_embeddings": 8194,
-            }).encode(),
+            "config.json": json.dumps(
+                {
+                    "model_type": "xlm-roberta",
+                    "hidden_size": 1024,
+                    "architectures": ["XLMRobertaModel"],
+                    "max_position_embeddings": 8194,
+                }
+            ).encode(),
             "pytorch_model.bin": b"SYNTHETIC ONLY, NEVER A MODEL",
         }
         for name, blob in data.items():
@@ -97,7 +106,8 @@ class ModelArtifactTests(unittest.TestCase):
         path = self.snapshot / "config.json"
         path.write_text('{"model_type":"causal-lm"}')
         self.manifest["files"]["config.json"] = {
-            "bytes": path.stat().st_size, "sha256": sha256(path.read_bytes()).hexdigest(),
+            "bytes": path.stat().st_size,
+            "sha256": sha256(path.read_bytes()).hexdigest(),
         }
         self._write_manifest()
         with self.assertRaises(EmbeddingUnavailable):
@@ -133,9 +143,15 @@ class VectorAndInputTests(unittest.TestCase):
                     validate_dense_vector(value)
 
     def test_reject_invalid_inputs_and_oversized_payload(self):
-        for text, budget in (("", 256), (42, 256), ("X" * 8193, 256),
-                             (chr(0xD800), 256), ("valid", 257),
-                             ("valid", 7), ("valid", True)):
+        for text, budget in (
+            ("", 256),
+            (42, 256),
+            ("X" * 8193, 256),
+            (chr(0xD800), 256),
+            ("valid", 257),
+            ("valid", 7),
+            ("valid", True),
+        ):
             with self.subTest(text=str(text)[:16], budget=budget):
                 with self.assertRaises(EmbeddingUnavailable):
                     validate_input(text, max_tokens=budget)
@@ -160,8 +176,10 @@ class GuardTests(unittest.TestCase):
         self.network = root / "netdev"
         self.network.write_text("lo: 0 0 0 0\n")
         for name, data in {
-            "memory.max": str(4 * 1024**3), "memory.swap.max": "0",
-            "cpu.max": "200000 100000", "pids.max": "128",
+            "memory.max": str(4 * 1024**3),
+            "memory.swap.max": "0",
+            "cpu.max": "200000 100000",
+            "pids.max": "128",
         }.items():
             (self.group / name).write_text(data)
 
@@ -169,7 +187,9 @@ class GuardTests(unittest.TestCase):
         with patch.dict(os.environ, {"OKS_03A_EXPLICIT_MODEL_APPROVAL": "1"}):
             with patch("os.sched_getaffinity", return_value={0, 1}):
                 verify_active_experiment_guard(
-                    cgroup_root=self.root, cgroup_file=self.proc, network_file=self.network,
+                    cgroup_root=self.root,
+                    cgroup_file=self.proc,
+                    network_file=self.network,
                 )
 
     def test_effective_offline_guard(self):
@@ -186,8 +206,11 @@ class GuardTests(unittest.TestCase):
             self._verify()
 
     def test_memory_cpu_and_tasks_are_bounded(self):
-        for name, value in (("memory.max", "max"), ("cpu.max", "300000 100000"),
-                            ("pids.max", "256")):
+        for name, value in (
+            ("memory.max", "max"),
+            ("cpu.max", "300000 100000"),
+            ("pids.max", "256"),
+        ):
             original = (self.group / name).read_text()
             (self.group / name).write_text(value)
             with self.subTest(name=name):
@@ -202,20 +225,29 @@ class GuardTests(unittest.TestCase):
 
     def test_real_model_cancellation_requires_permission(self):
         with self.assertRaisesRegex(RuntimeError, "APPROVAL_REQUIRED"):
-            guarded_runner(Path("/missing/python"), Path("/missing/model"),
-                           Path("/tmp/disallowed-cancel.json"),
-                           task="03a-cancel")
+            guarded_runner(
+                Path("/missing/python"),
+                Path("/missing/model"),
+                Path("/tmp/disallowed-cancel.json"),
+                task="03a-cancel",
+            )
         with self.assertRaisesRegex(RuntimeError, "APPROVAL_REQUIRED"):
-            recovery_runner(Path("/missing/python"), Path("/missing/model"),
-                            Path("/tmp/disallowed-recovery.json"))
+            recovery_runner(
+                Path("/missing/python"),
+                Path("/missing/model"),
+                Path("/tmp/disallowed-recovery.json"),
+            )
 
     def test_failed_recovery_retains_only_sanitized_partial(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "recovery.json"
             with self.assertRaisesRegex(RuntimeError, "MODEL_UNAVAILABLE"):
-                recovery_runner(Path(temp) / "missing-python",
-                                Path(temp) / "missing-snapshot", output,
-                                explicitly_approved=True)
+                recovery_runner(
+                    Path(temp) / "missing-python",
+                    Path(temp) / "missing-snapshot",
+                    output,
+                    explicitly_approved=True,
+                )
             self.assertFalse(output.exists())
             partial = output.with_suffix(".json.partial")
             recorded = json.loads(partial.read_text())
@@ -227,14 +259,22 @@ class GuardTests(unittest.TestCase):
     def test_model_ready_marker_validation_fails_closed(self):
         # Synthetic metadata for validator unit tests only, NOT a real model.
         ready = {
-            "phase": "OKS-03A-MODEL-READY", "model_backed": True,
-            "offline": True, "no_source_content_recorded": True,
-            "dimension": 1024, "unit_norm": 1.0,
-            "identity": {"dimension": 1024, "normalization": "l2-cls",
-                         "runtime_tokenizer_parity_verified": True},
+            "phase": "OKS-03A-MODEL-READY",
+            "model_backed": True,
+            "offline": True,
+            "no_source_content_recorded": True,
+            "dimension": 1024,
+            "unit_norm": 1.0,
+            "identity": {
+                "dimension": 1024,
+                "normalization": "l2-cls",
+                "runtime_tokenizer_parity_verified": True,
+            },
             "resource_evidence": {
-                "memory_max_bytes": 4 * 1024**3, "memory_swap_max_bytes": 0,
-                "pids_max": 128, "memory_peak_bytes": 1024**3,
+                "memory_max_bytes": 4 * 1024**3,
+                "memory_swap_max_bytes": 0,
+                "pids_max": 128,
+                "memory_peak_bytes": 1024**3,
                 "memory_events": {"high": 0, "max": 0, "oom": 0, "oom_kill": 0},
             },
         }
@@ -247,7 +287,10 @@ class GuardTests(unittest.TestCase):
             (("resource_evidence", "memory_max_bytes"), 8 * 1024**3),
             (("resource_evidence", "memory_swap_max_bytes"), 1),
             (("resource_evidence", "pids_max"), 129),
-            (("resource_evidence", "memory_events"), {"high": 0, "max": 0, "oom": 1, "oom_kill": 0}),
+            (
+                ("resource_evidence", "memory_events"),
+                {"high": 0, "max": 0, "oom": 1, "oom_kill": 0},
+            ),
         ):
             with self.subTest(path=path):
                 copy = json.loads(json.dumps(ready))
@@ -275,8 +318,7 @@ class MeasuredRecoveryEvidenceTests(unittest.TestCase):
         self.assertTrue(record["model_ready_before_stop"])
         self.assertEqual(record["initial_vector_dimension"], 1024)
         self.assertAlmostEqual(record["initial_vector_norm"], 1.0, places=5)
-        self.assertEqual(record["fault_injection"],
-                         "simulated-pressure-cancellation-not-live-oom")
+        self.assertEqual(record["fault_injection"], "simulated-pressure-cancellation-not-live-oom")
         self.assertIs(record["host_oom_induced"], False)
         self.assertTrue(record["cancelled_worker_exit_nonzero"])
         self.assertTrue(record["cancelled_scope_inactive"])
@@ -291,12 +333,11 @@ class MeasuredRecoveryEvidenceTests(unittest.TestCase):
             self.assertEqual(envelope["memory_max_bytes"], 4 * 1024**3)
             self.assertEqual(envelope["memory_swap_max_bytes"], 0)
             self.assertEqual(envelope["pids_max"], 128)
-            self.assertLessEqual(envelope["memory_peak_bytes"],
-                                 envelope["memory_max_bytes"])
+            self.assertLessEqual(envelope["memory_peak_bytes"], envelope["memory_max_bytes"])
             self.assertEqual(
-                [envelope["memory_events"][n]
-                 for n in ("high", "max", "oom", "oom_kill")],
-                [0, 0, 0, 0])
+                [envelope["memory_events"][n] for n in ("high", "max", "oom", "oom_kill")],
+                [0, 0, 0, 0],
+            )
 
 
 if __name__ == "__main__":

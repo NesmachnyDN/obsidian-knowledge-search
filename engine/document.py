@@ -1,4 +1,5 @@
 """Neutral source blocks; original evidence is distinct from derived metadata."""
+
 from dataclasses import dataclass
 import re
 from typing import Literal
@@ -16,6 +17,7 @@ class Span:
 @dataclass(frozen=True)
 class NativeLocation:
     """Extractor-reported geometry; character offsets are native-item-local."""
+
     page: int
     bbox: tuple[float, float, float, float]
     coordinate_origin: str
@@ -25,6 +27,7 @@ class NativeLocation:
 @dataclass(frozen=True)
 class NativeAnchor:
     """Native item identity within an explicitly versioned extraction profile."""
+
     item_ref: str
     content_layer: str
     representation: str
@@ -67,7 +70,7 @@ class ParsedBlock:
 class ParsedDocument:
     path: str
     digest: str | None
-    status: Literal['ok', 'empty', 'partial', 'failed', 'unsupported']
+    status: Literal["ok", "empty", "partial", "failed", "unsupported"]
     blocks: tuple[ParsedBlock, ...]
     diagnostics: tuple[str, ...] = ()
     properties: tuple[tuple[str, str], ...] = ()
@@ -77,8 +80,8 @@ class ParsedDocument:
 
 def physical_lines(data: bytes):
     """Yield exact byte spans and bytes, excluding CRLF/CR/LF delimiters."""
-    for n, match in enumerate(re.finditer(rb'[^\r\n]*(?:\r\n|\r|\n|$)', data), 1):
+    for n, match in enumerate(re.finditer(rb"[^\r\n]*(?:\r\n|\r|\n|$)", data), 1):
         if match.start() == match.end():
             break
-        value = match.group().rstrip(b'\r\n')
+        value = match.group().rstrip(b"\r\n")
         yield Span(match.start(), match.start() + len(value), n, n), value

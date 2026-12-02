@@ -3,14 +3,31 @@ import assert from 'node:assert/strict';
 import { defaultEffectivePolicyConfig } from '../plugin/src/ai/effective-policy';
 import { defaultMarkingRules } from '../plugin/src/ai/new-material-policy';
 import { defaultSettings, parseSettings } from '../plugin/src/search/settings';
-import { advancedDraft, ingestionDraft, needsOcr, needsStructure, probeDraft, topKDraft,
-  newProviderDraft, providerDraft, embeddingSpaceChanged } from '../plugin/src/search/settings-draft';
+import {
+  advancedDraft,
+  ingestionDraft,
+  needsOcr,
+  needsStructure,
+  probeDraft,
+  topKDraft,
+  newProviderDraft,
+  providerDraft,
+  embeddingSpaceChanged,
+} from '../plugin/src/search/settings-draft';
 import type { ProviderConfig } from '../plugin/src/ai/contracts';
 
 const fixture: ProviderConfig = {
-  state: 'configured', transport: 'local', origin: 'http://127.0.0.1:8765',
+  state: 'configured',
+  transport: 'local',
+  origin: 'http://127.0.0.1:8765',
   identity: { model: 'synthetic-embedding', revision: 'v1' },
-  limits: { timeoutMs: 1000, maxInputBytes: 2048, maxCandidates: 10, maxOutputTokens: 128, maxConcurrent: 1 },
+  limits: {
+    timeoutMs: 1000,
+    maxInputBytes: 2048,
+    maxCandidates: 10,
+    maxOutputTokens: 128,
+    maxConcurrent: 1,
+  },
 };
 
 test('UX-AC01/02: default view is Basic and presentation does not change enabled capabilities', () => {
@@ -49,34 +66,65 @@ test('UX-AC02/05: v5 imports without implicit opt-in, preserving hidden fields a
 test('UX-AC05: version 6 presentation mode and migrated enums reject coercible non-string JSON values', () => {
   const current = defaultSettings();
   for (const mode of ['basic', 'expert'] as const) {
-    const settings = {...current, presentationMode: mode};
+    const settings = { ...current, presentationMode: mode };
     assert.deepEqual(parseSettings(JSON.parse(JSON.stringify(settings))), settings);
   }
-  for (const value of [undefined, null, true, false, 0, 1, {}, [], ['basic'], ['expert'], [['expert']], 'Expert', ' basic']) {
-    assert.throws(() => parseSettings({...current, presentationMode: value}), /SETTINGS_INVALID/);
+  for (const value of [
+    undefined,
+    null,
+    true,
+    false,
+    0,
+    1,
+    {},
+    [],
+    ['basic'],
+    ['expert'],
+    [['expert']],
+    'Expert',
+    ' basic',
+  ]) {
+    assert.throws(() => parseSettings({ ...current, presentationMode: value }), /SETTINGS_INVALID/);
   }
   for (const profile of [['none'], ['local-stdio']]) {
-    assert.throws(() => parseSettings({...current, advanced: {...current.advanced, profile}}), /SETTINGS_INVALID/);
-    const {presentationMode: _mode, ai: _ai, ingestion: _ingestion, ...old} = current;
-    assert.throws(() => parseSettings({...old, version: 2, advanced: {enabled: false, profile}}), /SETTINGS_INVALID/);
+    assert.throws(
+      () => parseSettings({ ...current, advanced: { ...current.advanced, profile } }),
+      /SETTINGS_INVALID/,
+    );
+    const { presentationMode: _mode, ai: _ai, ingestion: _ingestion, ...old } = current;
+    assert.throws(
+      () => parseSettings({ ...old, version: 2, advanced: { enabled: false, profile } }),
+      /SETTINGS_INVALID/,
+    );
   }
   for (const pdfMode of [['text'], ['ocr'], ['structured'], ['structured-ocr']]) {
-    const ingestion = {...current.ingestion, enabled: true, interpreter: '/fixture/python',
-      entry: '/fixture/advanced_ingest.py', tokenizerSnapshot: '/fixture/tokenizer', pdfMode};
-    assert.throws(() => parseSettings({...current, ingestion}), /SETTINGS_INVALID/);
+    const ingestion = {
+      ...current.ingestion,
+      enabled: true,
+      interpreter: '/fixture/python',
+      entry: '/fixture/advanced_ingest.py',
+      tokenizerSnapshot: '/fixture/tokenizer',
+      pdfMode,
+    };
+    assert.throws(() => parseSettings({ ...current, ingestion }), /SETTINGS_INVALID/);
   }
 });
 
 test('UX-AC02: explicitly enabled historical backend and probe survive Basic/Expert migration', () => {
-  const {presentationMode: _mode, ...old} = defaultSettings();
-  const advanced = {enabled: true, profile: 'local-stdio', interpreter: '/fixture/python', entry: '/fixture/health.py'};
-  const probe = {fixtureMode: true, interpreter: '/fixture/python', entry: '/fixture/probe.py'};
-  const migrated = parseSettings({...old, version: 5, advanced, probe});
+  const { presentationMode: _mode, ...old } = defaultSettings();
+  const advanced = {
+    enabled: true,
+    profile: 'local-stdio',
+    interpreter: '/fixture/python',
+    entry: '/fixture/health.py',
+  };
+  const probe = { fixtureMode: true, interpreter: '/fixture/python', entry: '/fixture/probe.py' };
+  const migrated = parseSettings({ ...old, version: 5, advanced, probe });
   assert.equal(migrated.presentationMode, 'basic');
   assert.deepEqual(migrated.advanced, advanced);
   assert.deepEqual(migrated.probe, probe);
-  const expert = parseSettings({...migrated, presentationMode: 'expert'});
-  assert.deepEqual(parseSettings({...expert, presentationMode: 'basic'}), migrated);
+  const expert = parseSettings({ ...migrated, presentationMode: 'expert' });
+  assert.deepEqual(parseSettings({ ...expert, presentationMode: 'basic' }), migrated);
 });
 
 test('UX-AC04: Top K draft validates atomically without numeric coercion', () => {
@@ -108,9 +156,12 @@ test('UX-AC03/04: OCR and structured dependencies are conditional and preserve h
   assert.equal(ingestionDraft(draft).ok, true);
   draft.enabled = true;
   assert.equal(ingestionDraft(draft).ok, false);
-  Object.assign(draft, { interpreter:'/usr/bin/python3', entry:'/fixture/advanced_ingest.py',
-    tokenizerSnapshot:'/fixture/tokenizer' });
-  for (const mode of ['text','ocr','structured','structured-ocr'] as const) {
+  Object.assign(draft, {
+    interpreter: '/usr/bin/python3',
+    entry: '/fixture/advanced_ingest.py',
+    tokenizerSnapshot: '/fixture/tokenizer',
+  });
+  for (const mode of ['text', 'ocr', 'structured', 'structured-ocr'] as const) {
     draft.pdfMode = mode;
     assert.equal(ingestionDraft(draft).ok, true);
     assert.equal(needsOcr(mode), mode.includes('ocr'));
@@ -118,7 +169,10 @@ test('UX-AC03/04: OCR and structured dependencies are conditional and preserve h
   }
   assert.equal(ingestionDraft({ ...draft, tessdataPath: '' }).ok, false);
   assert.equal(ingestionDraft({ ...draft, artifactsPath: '' }).ok, false);
-  assert.equal(ingestionDraft({ ...draft, pdfMode: 'text', tessdataPath: '', artifactsPath: '' }).ok, true);
+  assert.equal(
+    ingestionDraft({ ...draft, pdfMode: 'text', tessdataPath: '', artifactsPath: '' }).ok,
+    true,
+  );
   assert.equal(draft.tessdataPath, '/existing-ocr');
   assert.equal(draft.artifactsPath, '/existing-artifacts');
 });
@@ -127,18 +181,26 @@ test('UX-AC04/05: legacy probe is explicit and never required by offline search'
   const p = defaultSettings().probe;
   assert.equal(probeDraft(p).ok, true);
   assert.equal(probeDraft({ ...p, fixtureMode: true }).ok, false);
-  assert.equal(probeDraft({fixtureMode: true, interpreter:'/usr/bin/python3', entry:'/fixture/probe.py'}).ok, true);
+  assert.equal(
+    probeDraft({ fixtureMode: true, interpreter: '/usr/bin/python3', entry: '/fixture/probe.py' })
+      .ok,
+    true,
+  );
 });
 
 test('UX-AC03/04/06: provider drafts are isolated and validated with no secrets', () => {
-  const start = newProviderDraft({state:'disabled'});
+  const start = newProviderDraft({ state: 'disabled' });
   assert.equal(providerDraft(start).ok, false);
-  Object.assign(start, { origin: fixture.origin, model: fixture.identity.model, revision: fixture.identity.revision });
+  Object.assign(start, {
+    origin: fixture.origin,
+    model: fixture.identity.model,
+    revision: fixture.identity.revision,
+  });
   const accepted = providerDraft(start);
   assert.equal(accepted.ok, true);
   assert.equal(accepted.ok && accepted.value.state, 'configured');
   assert.equal(newProviderDraft(fixture).maxCandidates, '10');
-  for (const key of ['maxInputBytes','timeoutMs','maxCandidates','maxOutputTokens'] as const) {
+  for (const key of ['maxInputBytes', 'timeoutMs', 'maxCandidates', 'maxOutputTokens'] as const) {
     assert.equal(providerDraft({ ...start, [key]: '1.2' }).ok, false);
     assert.equal(providerDraft({ ...start, [key]: '1e3' }).ok, false);
   }
@@ -146,68 +208,151 @@ test('UX-AC03/04/06: provider drafts are isolated and validated with no secrets'
   assert.equal(providerDraft({ ...start, origin: 'http://127.0.0.1:8765/a' }).ok, false);
   assert.equal(providerDraft({ ...start, model: '' }).ok, false);
   assert.equal(providerDraft({ ...start, revision: '' }).ok, false);
-  assert.equal(providerDraft({ ...start, transport: 'cloud', origin: 'https://api.example.com' }).ok, true);
+  assert.equal(
+    providerDraft({ ...start, transport: 'cloud', origin: 'https://api.example.com' }).ok,
+    true,
+  );
   assert.equal(JSON.stringify(accepted).includes('token'), false);
 });
 
 test('UX-AC07: embedding-space identity change is visible without a rebuild side effect', () => {
-  assert.equal(embeddingSpaceChanged({state:'disabled'},fixture), false);
-  assert.equal(embeddingSpaceChanged(fixture,fixture), false);
-  assert.equal(embeddingSpaceChanged(fixture,{...fixture,identity:{...fixture.identity,revision:'v2'}}),true);
-  assert.equal(embeddingSpaceChanged(fixture,{...fixture,origin:'http://127.0.0.1:8766'}),true);
-  assert.equal(embeddingSpaceChanged(fixture,{...fixture,limits:{...fixture.limits,maxCandidates:20}}),false);
+  assert.equal(embeddingSpaceChanged({ state: 'disabled' }, fixture), false);
+  assert.equal(embeddingSpaceChanged(fixture, fixture), false);
+  assert.equal(
+    embeddingSpaceChanged(fixture, {
+      ...fixture,
+      identity: { ...fixture.identity, revision: 'v2' },
+    }),
+    true,
+  );
+  assert.equal(
+    embeddingSpaceChanged(fixture, { ...fixture, origin: 'http://127.0.0.1:8766' }),
+    true,
+  );
+  assert.equal(
+    embeddingSpaceChanged(fixture, {
+      ...fixture,
+      limits: { ...fixture.limits, maxCandidates: 20 },
+    }),
+    false,
+  );
 });
 
-test('06B.2c optional graph settings are explicit, canonical, independently fail-closed and migration-safe',async()=>{
-  const {parseGraphDraft,configuredGraph}=await import('../plugin/src/search/graph-settings');
-  const initial=defaultSettings();
-  assert.equal(configuredGraph(initial.graph),null);
-  const mapping={schemaVersion:'oks-06b-mapping-v1',businessIdKey:'id',rules:[
-    {relationId:'z',propertyKey:'depends',targetEncoding:'business-id',direction:'author-to-target'},
-    {relationId:'a',propertyKey:'source',targetEncoding:'path',direction:'target-to-author'},
-  ]};
-  const parsed=parseGraphDraft(JSON.stringify(mapping));
-  assert.ok(parsed);assert.deepEqual(parsed.rules.map(r=>r.relationId),['a','z']);
-  const saved=parseSettings({...initial,graph:{state:'configured',mapping}});
-  assert.equal(saved.enabled,true);assert.deepEqual(configuredGraph(saved.graph),parsed);
-  assert.deepEqual(parseSettings(JSON.parse(JSON.stringify(saved))),saved);
-  for (const graph of [null,{}, {state:'configured',mapping:{...mapping,invalid:true}},
-    {state:'configured',mapping,credential:'discard'}, {state:'disabled',extra:true}]) {
-    const bad=parseSettings({...initial,graph});
-    assert.equal(bad.enabled,true);assert.deepEqual(bad.graph,{state:'invalid'});assert.equal(configuredGraph(bad.graph),null);
+test('06B.2c optional graph settings are explicit, canonical, independently fail-closed and migration-safe', async () => {
+  const { parseGraphDraft, configuredGraph } = await import('../plugin/src/search/graph-settings');
+  const initial = defaultSettings();
+  assert.equal(configuredGraph(initial.graph), null);
+  const mapping = {
+    schemaVersion: 'oks-06b-mapping-v1',
+    businessIdKey: 'id',
+    rules: [
+      {
+        relationId: 'z',
+        propertyKey: 'depends',
+        targetEncoding: 'business-id',
+        direction: 'author-to-target',
+      },
+      {
+        relationId: 'a',
+        propertyKey: 'source',
+        targetEncoding: 'path',
+        direction: 'target-to-author',
+      },
+    ],
+  };
+  const parsed = parseGraphDraft(JSON.stringify(mapping));
+  assert.ok(parsed);
+  assert.deepEqual(
+    parsed.rules.map((r) => r.relationId),
+    ['a', 'z'],
+  );
+  const saved = parseSettings({ ...initial, graph: { state: 'configured', mapping } });
+  assert.equal(saved.enabled, true);
+  assert.deepEqual(configuredGraph(saved.graph), parsed);
+  assert.deepEqual(parseSettings(JSON.parse(JSON.stringify(saved))), saved);
+  for (const graph of [
+    null,
+    {},
+    { state: 'configured', mapping: { ...mapping, invalid: true } },
+    { state: 'configured', mapping, credential: 'discard' },
+    { state: 'disabled', extra: true },
+  ]) {
+    const bad = parseSettings({ ...initial, graph });
+    assert.equal(bad.enabled, true);
+    assert.deepEqual(bad.graph, { state: 'invalid' });
+    assert.equal(configuredGraph(bad.graph), null);
   }
-  assert.equal(parseGraphDraft('{"broken":'),null);assert.equal(parseGraphDraft(' '.repeat(16385)),null);
-  const {presentationMode:_mode,...v5}=initial;
-  assert.throws(()=>parseSettings({...v5,version:5,graph:{state:'configured',mapping}}),/SETTINGS_INVALID/);
-  assert.equal(parseSettings({...v5,version:5}).graph,undefined);
+  assert.equal(parseGraphDraft('{"broken":'), null);
+  assert.equal(parseGraphDraft(' '.repeat(16385)), null);
+  const { presentationMode: _mode, ...v5 } = initial;
+  assert.throws(
+    () => parseSettings({ ...v5, version: 5, graph: { state: 'configured', mapping } }),
+    /SETTINGS_INVALID/,
+  );
+  assert.equal(parseSettings({ ...v5, version: 5 }).graph, undefined);
 });
 
-
-test('P0.1c explicit effective settings are independent, strict and never implicitly migrated',()=>{
-  const base=defaultSettings(),effective=defaultEffectivePolicyConfig(),legacy=defaultMarkingRules();
-  assert.equal(base.effectivePolicy,undefined);
-  assert.equal(parseSettings({...base,markingRules:legacy}).effectivePolicy,undefined);
-  const saved=parseSettings({...base,effectivePolicy:effective});
-  assert.deepEqual(saved.effectivePolicy,effective);assert.notEqual(saved.effectivePolicy,effective);
-  assert.deepEqual(parseSettings(JSON.parse(JSON.stringify(saved))),saved);
-  assert.throws(()=>parseSettings({...base,effectivePolicy:effective,markingRules:legacy}),/SETTINGS_INVALID/);
-  for(const value of [null,undefined,legacy,{...effective,verifiedAbsent:true},{...effective,unknown:true}]){
-    assert.throws(()=>parseSettings({...base,effectivePolicy:value}),/SETTINGS_INVALID/);
+test('P0.1c explicit effective settings are independent, strict and never implicitly migrated', () => {
+  const base = defaultSettings(),
+    effective = defaultEffectivePolicyConfig(),
+    legacy = defaultMarkingRules();
+  assert.equal(base.effectivePolicy, undefined);
+  assert.equal(parseSettings({ ...base, markingRules: legacy }).effectivePolicy, undefined);
+  const saved = parseSettings({ ...base, effectivePolicy: effective });
+  assert.deepEqual(saved.effectivePolicy, effective);
+  assert.notEqual(saved.effectivePolicy, effective);
+  assert.deepEqual(parseSettings(JSON.parse(JSON.stringify(saved))), saved);
+  assert.throws(
+    () => parseSettings({ ...base, effectivePolicy: effective, markingRules: legacy }),
+    /SETTINGS_INVALID/,
+  );
+  for (const value of [
+    null,
+    undefined,
+    legacy,
+    { ...effective, verifiedAbsent: true },
+    { ...effective, unknown: true },
+  ]) {
+    assert.throws(() => parseSettings({ ...base, effectivePolicy: value }), /SETTINGS_INVALID/);
   }
-  const {presentationMode:_mode,...older}=base;
-  assert.throws(()=>parseSettings({...older,version:5,effectivePolicy:effective}),/SETTINGS_INVALID/);
+  const { presentationMode: _mode, ...older } = base;
+  assert.throws(
+    () => parseSettings({ ...older, version: 5, effectivePolicy: effective }),
+    /SETTINGS_INVALID/,
+  );
 });
 
-test('P1 native document mode is opt-in, independent from historical ingestion and strictly validated',()=>{
-  const base=defaultSettings();
-  assert.equal(base.attachments,undefined);
-  const attachments={enabled:true,interpreter:'/fixture/python',entry:'/fixture/document_extraction.py'};
-  assert.deepEqual(parseSettings({...base,attachments}).attachments,attachments);
-  for(const invalid of [{...attachments,entry:'/fixture/advanced_ingest.py'},
-    {...attachments,interpreter:'python'},{...attachments,enabled:'true'},{...attachments,buildId:'untrusted'}])
-    assert.throws(()=>parseSettings({...base,attachments:invalid}),/SETTINGS_INVALID/);
-  const {presentationMode,...v5}=base;
-  assert.throws(()=>parseSettings({...v5,version:5,attachments}),/SETTINGS_INVALID/);
-  assert.throws(()=>parseSettings({...base,attachments,ingestion:{...base.ingestion,enabled:true,
-    interpreter:'/fixture/python',entry:'/fixture/advanced_ingest.py',tokenizerSnapshot:'/fixture/tokenizer'}}),/SETTINGS_INVALID/);
+test('P1 native document mode is opt-in, independent from historical ingestion and strictly validated', () => {
+  const base = defaultSettings();
+  assert.equal(base.attachments, undefined);
+  const attachments = {
+    enabled: true,
+    interpreter: '/fixture/python',
+    entry: '/fixture/document_extraction.py',
+  };
+  assert.deepEqual(parseSettings({ ...base, attachments }).attachments, attachments);
+  for (const invalid of [
+    { ...attachments, entry: '/fixture/advanced_ingest.py' },
+    { ...attachments, interpreter: 'python' },
+    { ...attachments, enabled: 'true' },
+    { ...attachments, buildId: 'untrusted' },
+  ])
+    assert.throws(() => parseSettings({ ...base, attachments: invalid }), /SETTINGS_INVALID/);
+  const { presentationMode, ...v5 } = base;
+  assert.throws(() => parseSettings({ ...v5, version: 5, attachments }), /SETTINGS_INVALID/);
+  assert.throws(
+    () =>
+      parseSettings({
+        ...base,
+        attachments,
+        ingestion: {
+          ...base.ingestion,
+          enabled: true,
+          interpreter: '/fixture/python',
+          entry: '/fixture/advanced_ingest.py',
+          tokenizerSnapshot: '/fixture/tokenizer',
+        },
+      }),
+    /SETTINGS_INVALID/,
+  );
 });

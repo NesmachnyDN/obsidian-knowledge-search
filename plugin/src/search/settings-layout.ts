@@ -70,32 +70,50 @@ export function applySettingsLayout(root: HTMLElement, surface = false): void {
 
 /** Use only the Settings document; never the global main-window document. */
 export function restoreSettingsFocus(root: HTMLElement, key: string): void {
-  const target = [...root.querySelectorAll<HTMLElement>('[data-oks-focus]')]
-    .find(el => el.dataset.oksFocus === key);
+  const target = [...root.querySelectorAll<HTMLElement>('[data-oks-focus]')].find(
+    (el) => el.dataset.oksFocus === key,
+  );
   target?.focus();
 }
 
-export function settingsDisclosure(parent: HTMLElement, openEditors: Set<string>,
-  key: string, title: string, openLabel: string, onOpen: () => void, onClose?: () => void):
-  { form: HTMLElement; open: () => void } {
+export function settingsDisclosure(
+  parent: HTMLElement,
+  openEditors: Set<string>,
+  key: string,
+  title: string,
+  openLabel: string,
+  onOpen: () => void,
+  onClose?: () => void,
+): { form: HTMLElement; open: () => void } {
   // The opener must precede the form in DOM order. Native Tab enters it next.
   const row = new Setting(parent).setName(t(title));
   const form = parent.createEl('div');
   form.id = 'oks-settings-editor-' + key;
   let opener: HTMLButtonElement;
   const setOpen = (open: boolean): void => {
-    if (open) { openEditors.add(key); onOpen(); }
-    else { openEditors.delete(key); onClose?.(); }
+    if (open) {
+      openEditors.add(key);
+      onOpen();
+    } else {
+      openEditors.delete(key);
+      onClose?.();
+    }
     form.hidden = !open;
     opener.setAttribute('aria-expanded', String(open));
     opener.textContent = t(open ? 'Close editor' : openLabel);
   };
-  row.addButton(button => {
+  row.addButton((button) => {
     opener = button.buttonEl;
     opener.dataset.oksFocus = key;
     opener.setAttribute('aria-controls', form.id);
     setOpen(openEditors.has(key));
     button.onClick(() => setOpen(form.hidden === true));
   });
-  return { form, open: () => { setOpen(true); opener.focus(); } };
+  return {
+    form,
+    open: () => {
+      setOpen(true);
+      opener.focus();
+    },
+  };
 }

@@ -1,4 +1,5 @@
 """Deterministically split the full guarded benchmark into reviewable evidence files."""
+
 from __future__ import annotations
 import argparse
 from hashlib import sha256
@@ -24,19 +25,21 @@ def summarize(raw: dict, cases: list[dict], case_sha256: str):
             "full_budget_violations": sum(m["token_budget_violations"] for m in metrics),
             "cross_section_mixed_chunks": sum(m["cross_section_chunks"] for m in metrics),
             "table_cells_preserved_runs": sum(m["table_cells_preserved"] for m in metrics),
-            "lost_source_characters": sum(m["source_characters"] -
-                                          m["covered_source_characters"] for m in metrics),
-            "duplicated_source_characters": sum(m["duplicated_source_characters"]
-                                                for m in metrics),
+            "lost_source_characters": sum(
+                m["source_characters"] - m["covered_source_characters"] for m in metrics
+            ),
+            "duplicated_source_characters": sum(m["duplicated_source_characters"] for m in metrics),
             "token_duplication_ratio_mean": statistics.mean(
-                m["token_duplication_ratio"] for m in metrics),
+                m["token_duplication_ratio"] for m in metrics
+            ),
             "chunk_count_total": sum(m["chunks"] for m in metrics),
             "prefix_tokens_total": sum(m["prefix_tokens_total"] for m in metrics),
             "locator_incorrect_total": sum(m["locator_incorrect"] for m in metrics),
             "locator_missing_total": sum(m["locator_missing"] for m in metrics),
             "locator_incomplete_total": sum(m["locator_incomplete"] for m in metrics),
-            "native_unaligned_observations": sum(r["native_unaligned_count"] or 0
-                                                  for r in matching),
+            "native_unaligned_observations": sum(
+                r["native_unaligned_count"] or 0 for r in matching
+            ),
             "worst_case_wall_seconds": max(r["seconds"] for r in matching),
         }
     return {
@@ -57,18 +60,24 @@ def run(source: Path, summary_path: Path, cases_path: Path):
     expected = len(data["policies"]) * len(data["budgets"]) * len(data["overlap_tokens"])
     if len(cases) != data["input"]["sources"] * expected:
         raise ValueError("incomplete benchmark case set")
-    lines = "".join(json.dumps(item, ensure_ascii=False, sort_keys=True,
-                               separators=(",", ":")) + "\n" for item in cases)
+    lines = "".join(
+        json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+        for item in cases
+    )
     encoded = lines.encode("utf-8")
     summary = summarize(data, cases, sha256(encoded).hexdigest())
     # Source is synthetic-only and output stays within the caller's approved scope.
     cases_path.write_bytes(encoded)
-    summary_path.write_text(json.dumps(summary, ensure_ascii=False, sort_keys=True,
-                                       indent=2) + "\n", encoding="utf-8")
+    summary_path.write_text(
+        json.dumps(summary, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
     readback = [json.loads(line) for line in cases_path.read_text().splitlines()]
-    if readback != cases or sha256(cases_path.read_bytes()).hexdigest() != summary["case_record_sha256"]:
+    if (
+        readback != cases
+        or sha256(cases_path.read_bytes()).hexdigest() != summary["case_record_sha256"]
+    ):
         raise ValueError("lossy result serialization")
-    print("summarized",len(cases),"cases; sha256",summary["case_record_sha256"])
+    print("summarized", len(cases), "cases; sha256", summary["case_record_sha256"])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 """One-shot, stdlib-only synthetic probe. No paths or execution requests on wire."""
+
 import hashlib
 import json
 import math
@@ -35,34 +36,54 @@ def digest(value):
 
 
 def integer(value):
-    return type(value) is int or (type(value) is float and math.isfinite(value) and value.is_integer())
+    return type(value) is int or (
+        type(value) is float and math.isfinite(value) and value.is_integer()
+    )
 
 
 def is_request(value):
     if not exact(value, ("version", "id", "method", "source", "query")):
         return False
     source = value["source"]
-    return (integer(value["version"]) and value["version"] == 1
-            and request_id(value["id"]) and value["method"] == "probe"
-            and exact(source, ("id", "digest", "text")) and source["id"] == FIXTURE_ID
-            and digest(source["digest"]) and utf8(source["text"], SOURCE_LIMIT)
-            and utf8(value["query"], QUERY_LIMIT, True))
+    return (
+        integer(value["version"])
+        and value["version"] == 1
+        and request_id(value["id"])
+        and value["method"] == "probe"
+        and exact(source, ("id", "digest", "text"))
+        and source["id"] == FIXTURE_ID
+        and digest(source["digest"])
+        and utf8(source["text"], SOURCE_LIMIT)
+        and utf8(value["query"], QUERY_LIMIT, True)
+    )
 
 
 def is_response(value):
     if type(value) is not dict or not integer(value.get("version")) or value["version"] != 1:
         return False
     if value.get("ok") is False:
-        return (exact(value, ("version", "id", "ok", "error"))
-                and (value["id"] is None or request_id(value["id"]))
-                and exact(value["error"], ("code",)) and value["error"]["code"] in ERROR_CODES)
-    if value.get("ok") is not True or not exact(value, ("version", "id", "ok", "evidence")) or not request_id(value["id"]):
+        return (
+            exact(value, ("version", "id", "ok", "error"))
+            and (value["id"] is None or request_id(value["id"]))
+            and exact(value["error"], ("code",))
+            and value["error"]["code"] in ERROR_CODES
+        )
+    if (
+        value.get("ok") is not True
+        or not exact(value, ("version", "id", "ok", "evidence"))
+        or not request_id(value["id"])
+    ):
         return False
     evidence = value["evidence"]
-    return evidence is None or (exact(evidence, ("sourceId", "digest", "line", "excerpt"))
-        and evidence["sourceId"] == FIXTURE_ID and digest(evidence["digest"])
-        and integer(evidence["line"]) and 1 <= evidence["line"] <= SOURCE_LIMIT + 1
-        and utf8(evidence["excerpt"], SOURCE_LIMIT) and not re.search(r"[\r\n]", evidence["excerpt"]))
+    return evidence is None or (
+        exact(evidence, ("sourceId", "digest", "line", "excerpt"))
+        and evidence["sourceId"] == FIXTURE_ID
+        and digest(evidence["digest"])
+        and integer(evidence["line"])
+        and 1 <= evidence["line"] <= SOURCE_LIMIT + 1
+        and utf8(evidence["excerpt"], SOURCE_LIMIT)
+        and not re.search(r"[\r\n]", evidence["excerpt"])
+    )
 
 
 def error(code, identity=None):
@@ -78,12 +99,20 @@ def handle(value):
     if not is_request(value):
         return error("INVALID_REQUEST", identity)
     source = value["source"]
-    if source["digest"] != FIXTURE_DIGEST or hashlib.sha256(source["text"].encode("utf-8")).hexdigest() != FIXTURE_DIGEST:
+    if (
+        source["digest"] != FIXTURE_DIGEST
+        or hashlib.sha256(source["text"].encode("utf-8")).hexdigest() != FIXTURE_DIGEST
+    ):
         return error("FIXTURE_REJECTED", identity)
     evidence = None
     for number, line in enumerate(re.split(r"\r\n|\n|\r", source["text"]), 1):
         if value["query"] in line:
-            evidence = {"sourceId": FIXTURE_ID, "digest": FIXTURE_DIGEST, "line": number, "excerpt": line}
+            evidence = {
+                "sourceId": FIXTURE_ID,
+                "digest": FIXTURE_DIGEST,
+                "line": number,
+                "excerpt": line,
+            }
             break
     return {"version": 1, "id": identity, "ok": True, "evidence": evidence}
 
@@ -102,7 +131,11 @@ def read_frame(stream):
     data = stream.readline(FRAME_LIMIT + 1)
     if len(data) > FRAME_LIMIT or not data.endswith(b"\n") or stream.read(1):
         raise ValueError("INVALID_FRAME")
-    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+    return json.loads(
+        data.decode("utf-8"),
+        object_pairs_hook=unique_object,
+        parse_constant=lambda _: (_ for _ in ()).throw(ValueError()),
+    )
 
 
 def main():
@@ -111,7 +144,9 @@ def main():
     except (ValueError, UnicodeError, RecursionError):
         response = error("INVALID_REQUEST")
     assert is_response(response)
-    encoded = (json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    encoded = (json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+        "utf-8"
+    )
     assert len(encoded) <= FRAME_LIMIT
     sys.stdout.buffer.write(encoded)
     sys.stdout.buffer.flush()

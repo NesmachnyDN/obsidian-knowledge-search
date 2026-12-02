@@ -1,4 +1,5 @@
 """02C chunk-to-source-line projection checks for 03B paired model benchmark."""
+
 from __future__ import annotations
 
 from dataclasses import replace
@@ -8,7 +9,11 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmarks.retrieval.chunk_policy_run import (
-    decode_line_key, line_anchors, line_key, POLICIES, MAX_TOKENS,
+    decode_line_key,
+    line_anchors,
+    line_key,
+    POLICIES,
+    MAX_TOKENS,
 )
 from engine.chunking import ChunkPolicy, plan_chunks, coverage_report
 from engine.markdown import parse_markdown
@@ -38,8 +43,9 @@ class PolicyAnchorTests(unittest.TestCase):
                         span = locator.file_bytes
                         self.assertIsNotNone(span)
                         original = doc.blocks[source_slice.block_order].text[
-                            source_slice.start:source_slice.end]
-                        self.assertEqual(raw[span.start:span.end].decode(), original)
+                            source_slice.start : source_slice.end
+                        ]
+                        self.assertEqual(raw[span.start : span.end].decode(), original)
                 self.assertEqual(all_anchors, {("unicode.md", 1), ("unicode.md", 2)})
                 report = coverage_report(doc, chunks, tokenizer)
                 self.assertFalse(report["lost_spans"])
