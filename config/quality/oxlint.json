@@ -1,0 +1,23 @@
+{
+  "plugins": ["eslint", "typescript", "unicorn", "oxc", "import"],
+  "categories": {"correctness": "warn"},
+  "rules": {
+    "eslint/complexity": ["warn", 15],
+    "eslint/max-lines-per-function": ["warn", {"max": 150, "skipBlankLines": true, "skipComments": true}],
+    "import/no-cycle": "warn"
+  },
+  "overrides": [
+    {
+      "files": ["plugin/src/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}"],
+      "rules": {
+        "eslint/no-restricted-imports": ["warn", {"patterns": ["**/tests/**", "**/benchmarks/**"]}]
+      }
+    },
+    {
+      "files": ["plugin/src/standalone/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}"],
+      "rules": {
+        "eslint/no-restricted-imports": ["warn", {"paths": ["obsidian"], "patterns": ["**/tests/**", "**/benchmarks/**", "../search/**"]}]
+      }
+    }
+  ]
+}

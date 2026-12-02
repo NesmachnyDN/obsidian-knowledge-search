@@ -267,6 +267,22 @@ export class DurableLifecycleLedger{
     try{return await this.run(()=>action(attempt));}
     catch{throw failure(attempt.switchAttempted?'uncertain-publication':'denied');}
   }
+  private initialBaselineGuard(guard: InitialBaselineCommitGuard): PublicationGuard {
+    const { signal, revalidate, current: hostCurrent } = guard;
+    if (
+      !(signal instanceof AbortSignal) ||
+      typeof revalidate !== 'function' ||
+      typeof hostCurrent !== 'function'
+    )
+      return bad();
+    const current = (): boolean => {
+      if (this.closing || signal.aborted) return false;
+      const valid = hostCurrent() === true;
+      return valid && !this.closing && !signal.aborted;
+    };
+    return { current, revalidate };
+  }
+
   /** Explicit host action only. Opening or reading an empty store does not
    * initialize an epoch. Actual owner authorization is a 2e3 prerequisite. */
   async initializeEmptyEpoch():Promise<Readonly<Loaded>>{
@@ -283,13 +299,7 @@ export class DurableLifecycleLedger{
    * from the low-level test/recovery substrate above.
    */
   async initializeEmptyEpochForInitialBaseline(guard:InitialBaselineCommitGuard):Promise<Readonly<Loaded>>{
-    const {signal,revalidate,current:hostCurrent}=guard;
-    if(!(signal instanceof AbortSignal)||typeof revalidate!=='function'||typeof hostCurrent!=='function')return bad();
-    const current=():boolean=>{
-      if(this.closing||signal.aborted)return false;
-      const valid=hostCurrent()===true;
-      return valid&&!this.closing&&!signal.aborted;
-    };
+    const { current, revalidate } = this.initialBaselineGuard(guard);
     return this.guardedPublication(attempt=>this.withDirs(async d=>{
       if(!current()||await this.currentAt(d)!==null||!current())return bad();
       if(await revalidate()!==true||!current())return bad();
@@ -323,13 +333,7 @@ export class DurableLifecycleLedger{
     const captured=immutableLedgerSnapshot(candidate).entries;
     if(captured.some(entry=>entry.state!=='existing'||entry.originVersionId!==entry.proof.version.versionId))
       return bad();
-    const {signal,revalidate,current:hostCurrent}=guard;
-    if(!(signal instanceof AbortSignal)||typeof revalidate!=='function'||typeof hostCurrent!=='function')return bad();
-    const current=():boolean=>{
-      if(this.closing||signal.aborted)return false;
-      const valid=hostCurrent()===true;
-      return valid&&!this.closing&&!signal.aborted;
-    };
+    const { current, revalidate } = this.initialBaselineGuard(guard);
     return this.guardedPublication(attempt=>this.withDirs(async d=>{
       if(!current())return bad();
       const old=await this.currentAt(d);

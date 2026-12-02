@@ -8,6 +8,7 @@ Quality profile (ITERATION / PHASE_CLOSE):
 Describe bounded implementation, decisions and non-goals.
 
 ## Validation
+Exact-base Code Quality Gate result and reuse/ownership assessment (executable changes):
 Exact commands and outcomes; unrun checks; negative tests; benchmark manifest if relevant.
 
 ## Privacy and operations

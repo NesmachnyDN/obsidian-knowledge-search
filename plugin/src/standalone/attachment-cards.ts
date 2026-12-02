@@ -5,7 +5,7 @@ import { BOUNDS, hash, validDocumentPath, validPath, matches,
 import { metadataAnchor } from './metadata';
 import type { AttachmentFormat } from './document-formats';
 import type { SourceProvider } from './source';
-import { verifySpan } from '../search/navigation';
+import { verifySpan } from './evidence-verification';
 
 export type AttachmentLinkResolver=(cardPath:string,target:string,line:number,original:string)=>string|null;
 export type AttachmentCardRef={

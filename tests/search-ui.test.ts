@@ -7,6 +7,7 @@ import { SearchController, StandaloneApi, propertyInput, uiRequest } from '../pl
 import { defaultSettings, parseSettings } from '../plugin/src/search/settings';
 import { diagnostics, statusSnapshot } from '../plugin/src/search/status';
 import { SourceNavigator, verifySpan, type Position } from '../plugin/src/search/navigation';
+import { verifySpan as canonicalVerifySpan } from '../plugin/src/standalone/evidence-verification';
 import { textElement } from '../plugin/src/search/render';
 import { BoundedVaultReader } from '../plugin/src/standalone/source';
 import { parseMarkdown } from '../plugin/src/standalone/markdown';
@@ -146,6 +147,9 @@ test('text rendering uses textContent only for malicious HTML and Markdown', () 
   }; } } as unknown as Document;
   const value = '<img src=x onerror=alert(1)> [link](javascript:alert(1))';
   textElement(document, 'pre', value); assert.deepEqual(events, ['pre',value]);
+});
+test('navigation re-exports the single canonical evidence verifier', () => {
+  assert.equal(verifySpan, canonicalVerifySpan);
 });
 test('navigation verifies exact raw UTF-8 bytes, codepoints, full physical CRLF line and UTF-16 editor position', () => {
   const evidence = hit(), bytes = Buffer.from(RAW), span = verifySpan(evidence, bytes);
