@@ -1,3 +1,5 @@
+import { observeLifecycleEntries } from './lifecycle-observation';
+import { LegacyCreationEvidence } from './legacy-creation-evidence';
 import { BOUNDS, isDigest, validPath } from '../standalone/contracts';
 import { BoundedVaultReader, type DescriptorLifecycleProof } from '../standalone/source';
 import {
@@ -68,8 +70,7 @@ export type {
  * arbitrary callers are not evidence. Durable epoch initialization and native admission are still separate gates.
  */
 export class NewMaterialTracker<T extends object> {
-  private readonly entries = new Map<string, T | null>();
-  private overflow = false;
+  private readonly legacy = new LegacyCreationEvidence<T>(() => this.noteLegacyMutation());
   private readonly exact = new Map<string, Entry<T>>();
   private context?: LifecycleContext;
   private opened = false;
@@ -94,57 +95,22 @@ export class NewMaterialTracker<T extends object> {
     return !this.durableEpoch;
   }
   created(path: string, owner: T): void {
-    if (!this.noteLegacyMutation()) return;
-    if (this.overflow || !validPath(path)) return;
-    if (this.entries.size >= BOUNDS.sources && !this.entries.has(path)) {
-      this.entries.clear();
-      this.overflow = true;
-      return;
-    }
-    // Duplicate create for an existing tracked path is ambiguous.
-    if (this.entries.has(path)) {
-      this.entries.set(path, null);
-      return;
-    }
-    this.entries.set(path, owner);
+    this.legacy.created(path, owner);
   }
-  /** A modify/metadata event is not creation evidence. Preserve only exact live identity. */
   changed(path: string, owner: T): void {
-    if (!this.noteLegacyMutation()) return;
-    if (this.overflow || !validPath(path)) return;
-    if (this.entries.has(path) && this.entries.get(path) !== owner) this.entries.set(path, null);
+    this.legacy.changed(path, owner);
   }
-  /** Only an exact file-owner move can carry creation provenance to a new path. */
   renamed(oldPath: string, path: string, owner: T): void {
-    if (!this.noteLegacyMutation()) return;
-    if (this.overflow) return;
-    if (oldPath === path) {
-      this.changed(path, owner);
-      return;
-    }
-    const known = validPath(oldPath) && this.entries.get(oldPath) === owner;
-    const collision = this.entries.has(path);
-    this.invalidate(oldPath);
-    if (!validPath(path)) return;
-    if (collision) {
-      this.entries.set(path, null);
-      return;
-    }
-    if (known) this.entries.set(path, owner);
+    this.legacy.renamed(oldPath, path, owner);
   }
   invalidate(path: string): void {
-    if (!this.noteLegacyMutation()) return;
-    for (const key of this.entries.keys())
-      if (key === path || key.startsWith(path + '/')) this.entries.delete(key);
+    this.legacy.invalidate(path);
   }
   state(path: string, owner: T): 'verified-new' | 'unresolved' {
-    return !this.durableEpoch && !this.overflow && this.entries.get(path) === owner
-      ? 'verified-new'
-      : 'unresolved';
+    return this.durableEpoch ? 'unresolved' : this.legacy.state(path, owner);
   }
   clear(): void {
-    this.entries.clear();
-    this.overflow = false;
+    this.legacy.clear();
     this.lifecycleRevision++;
     this.sealLifecycle();
   }
@@ -253,7 +219,7 @@ export class NewMaterialTracker<T extends object> {
     }
     const path = proof.version.sourceId,
       previous = this.exact.get(path);
-    if ((previous !== undefined && previous !== 'deleted') || this.entries.has(path)) {
+    if ((previous !== undefined && previous !== 'deleted') || this.legacy.has(path)) {
       this.store(path, 'ambiguous');
       return 'unresolved';
     }
@@ -290,7 +256,7 @@ export class NewMaterialTracker<T extends object> {
       !sameProof(current.proof, prior) ||
       prior.stableIdentity !== next.stableIdentity ||
       samePath !== (kind === 'modify') ||
-      (!samePath && (this.exact.has(to) || this.entries.has(to)))
+      (!samePath && (this.exact.has(to) || this.legacy.has(to)))
     ) {
       this.store(from, 'ambiguous');
       if (!samePath && !this.sealed) this.store(to, 'ambiguous');
@@ -385,8 +351,7 @@ export class NewMaterialTracker<T extends object> {
       this.durableAnchor === expectedAnchor &&
       this.durableSignal === signal &&
       !this.legacyTouched &&
-      !this.overflow &&
-      this.entries.size === 0 &&
+      this.legacy.pristine() &&
       ledger.rootAvailable(capturedContext.rootId);
     const current = (): boolean => {
       if (!intact()) return false;
@@ -396,58 +361,17 @@ export class NewMaterialTracker<T extends object> {
         return false;
       }
     };
-    const observe = async (): Promise<readonly LifecycleObservation[] | null> => {
-      if (!current()) return null;
-      const loaded = await ledger.read();
-      if (
-        !loaded ||
-        !sameLedgerAnchor(loaded.anchor, expectedAnchor) ||
-        loaded.snapshot.rootId !== capturedContext.rootId ||
-        !loaded.snapshot.baselineAdmitted ||
-        !current()
-      )
-        return null;
-      const records = new Map(loaded.snapshot.entries.map((record) => [record.sourceId, record]));
-      const observations: LifecycleObservation[] = [];
-      for (const request of copied) {
-        if (!current()) return null;
-        const entry = this.exact.get(request.sourceId),
-          record = records.get(request.sourceId);
-        if (
-          !admitted(entry) ||
-          !sameLedgerEntry(entry, record) ||
-          entry.proof.version.sha256 !== request.expectedSha256
-        )
-          return null;
-        const first = host.resolveNativeOwner(request.sourceId);
-        if (!objectIdentity(first) || first !== entry.owner || !current()) return null;
-        let proof: DescriptorLifecycleProof;
-        try {
-          proof = await reader.readLifecycleProof(request.sourceId);
-        } catch {
-          return null;
-        }
-        if (
-          !current() ||
-          !sameProof(entry.proof, proof) ||
-          proof.version.sha256 !== request.expectedSha256 ||
-          host.resolveNativeOwner(request.sourceId) !== first ||
-          !current()
-        )
-          return null;
-        observations.push(
-          Object.freeze({
-            sourceId: request.sourceId,
-            sha256: request.expectedSha256,
-            state: entry.state,
-            origin: entry.origin,
-            originVersionId: entry.originVersionId,
-            proof: copyProof(proof),
-          }),
-        );
-      }
-      return current() ? Object.freeze(observations) : null;
-    };
+    const observe = () =>
+      observeLifecycleEntries({
+        ledger,
+        reader,
+        host,
+        requests: copied,
+        exact: this.exact,
+        expectedAnchor,
+        rootId: capturedContext.rootId,
+        current,
+      });
     try {
       const first = await observe();
       if (!first || !current()) return null;
@@ -483,8 +407,7 @@ export class NewMaterialTracker<T extends object> {
       this.lifecycleRevision === 0 &&
       this.eventSequence === 0 &&
       !this.legacyTouched &&
-      !this.overflow &&
-      this.entries.size === 0 &&
+      this.legacy.pristine() &&
       this.exact.size === 0
     );
   }
@@ -535,7 +458,7 @@ export class NewMaterialTracker<T extends object> {
       context,
       input,
       this.exact,
-      this.entries,
+      this.legacy,
       allowEmpty,
     );
     if (!candidates) return null;
@@ -572,7 +495,7 @@ export class NewMaterialTracker<T extends object> {
       now >= preview.expiresAt
     )
       return false;
-    const fresh = captureBaselineInventory(context, input, this.exact, this.entries);
+    const fresh = captureBaselineInventory(context, input, this.exact, this.legacy);
     if (
       !fresh ||
       fresh.length !== preview.candidates.length ||
@@ -619,8 +542,7 @@ export class NewMaterialTracker<T extends object> {
       this.eventSequence !== 0 ||
       this.lifecycleRevision !== 1 ||
       this.legacyTouched ||
-      this.overflow ||
-      this.entries.size !== 0 ||
+      !this.legacy.pristine() ||
       !(ledger instanceof DurableLifecycleLedger) ||
       !(reader instanceof BoundedVaultReader) ||
       reader.rootId !== context.rootId ||
@@ -654,8 +576,7 @@ export class NewMaterialTracker<T extends object> {
       this.lifecycleRevision === revision &&
       this.eventSequence === sequence &&
       !this.legacyTouched &&
-      !this.overflow &&
-      this.entries.size === 0 &&
+      this.legacy.pristine() &&
       this.exact.size === 0 &&
       !this.baselineDone &&
       ledger.rootAvailable(capturedContext.rootId);
@@ -789,8 +710,7 @@ export class NewMaterialTracker<T extends object> {
       this.pending ||
       this.baselineDone ||
       this.legacyTouched ||
-      this.overflow ||
-      this.entries.size !== 0 ||
+      !this.legacy.pristine() ||
       !(ledger instanceof DurableLifecycleLedger) ||
       !(reader instanceof BoundedVaultReader) ||
       reader.rootId !== context.rootId ||
@@ -951,8 +871,7 @@ export class NewMaterialTracker<T extends object> {
         !this.baselineDone ||
         this.pending ||
         this.legacyTouched ||
-        this.overflow ||
-        this.entries.size !== 0 ||
+        !this.legacy.pristine() ||
         !(ledger instanceof DurableLifecycleLedger) ||
         !(reader instanceof BoundedVaultReader)
       )
@@ -990,8 +909,7 @@ export class NewMaterialTracker<T extends object> {
         this.durableAnchor === expectedAnchor &&
         this.durableSignal === signal &&
         !this.legacyTouched &&
-        !this.overflow &&
-        this.entries.size === 0;
+        this.legacy.pristine();
       if (
         !this.current(suppliedContext) ||
         reader.rootId !== capturedContext.rootId ||

@@ -240,7 +240,7 @@ export function captureBaselineInventory<T extends object>(
   context: LifecycleContext,
   input: BaselineInventory<T>,
   exact: ReadonlyMap<string, Entry<T>>,
-  entries: ReadonlyMap<string, T | null>,
+  entries: Pick<ReadonlyMap<string, T | null>, 'has'>,
   allowEmpty = false,
 ): readonly BaselineCandidate<T>[] | null {
   if (!validInventoryEnvelope(input, allowEmpty)) return null;
