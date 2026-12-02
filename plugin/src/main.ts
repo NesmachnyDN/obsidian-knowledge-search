@@ -75,6 +75,7 @@ import { ChatView, CHAT_VIEW } from './search/chat-view';
 import { ChatSettingsModal } from './search/chat-settings-modal';
 import { editorChatScope } from './search/chat-native-scope';
 import { settingsLocale } from './search/settings-i18n';
+import { registerCoreCommands, registerAdvancedCommands } from './search/host-commands';
 import { obsidianNavigator, obsidianAttachmentLinks } from './search/obsidian-navigation';
 import { verifySpan, type SourceNavigator } from './search/navigation';
 import {
@@ -423,57 +424,12 @@ export default class SyntheticEvidencePlugin extends Plugin {
           () => this.openChatSettings(),
         ),
     );
-    const chatLabel = (en: string, ru: string) =>
-      settingsLocale(getLanguage()) === 'ru' ? ru : en;
-    const chat = (kind?: 'active-note' | 'editor-selection') => {
-      void this.openChat(kind).catch(
-        (error) =>
-          new Notice('OKS Chat: ' + (error instanceof StandaloneError ? error.code : 'NOT_READY')),
-      );
-    };
-    this.addRibbonIcon('messages-square', chatLabel('Open OKS chat', 'Открыть чат OKS'), () =>
-      chat(),
-    );
-    this.addCommand({
-      id: 'open-chat',
-      name: chatLabel('Open OKS chat', 'Открыть чат OKS'),
-      callback: () => chat(),
+    registerCoreCommands(this, {
+      openChat: (kind) => this.openChat(kind),
+      openFirstSource: () => this.searchController.open(0),
+      openBaselinePreview: () => this.openInitialBaselinePreview(),
+      controlSearch: (action) => this.controlSearch(action),
     });
-    this.addCommand({
-      id: 'open-chat-active-note',
-      name: chatLabel('Chat with active note', 'Чат по активной заметке'),
-      callback: () => chat('active-note'),
-    });
-    this.addCommand({
-      id: 'open-chat-editor-selection',
-      name: chatLabel('Chat with editor selection', 'Чат по выделенному фрагменту'),
-      callback: () => chat('editor-selection'),
-    });
-    this.addCommand({
-      id: 'open-first-search-source',
-      name: 'Verify and open first search source',
-      callback: () => {
-        void this.searchController.open(0);
-      },
-    });
-    this.addCommand({
-      id: 'confirm-initial-lifecycle-baseline',
-      name: chatLabel(
-        'Preview initial existing-material baseline',
-        'Просмотреть исходный набор существующих материалов',
-      ),
-      callback: () => {
-        void this.openInitialBaselinePreview();
-      },
-    });
-    for (const action of ['pause', 'resume', 'cancel', 'rebuild'] as const)
-      this.addCommand({
-        id: `${action}-standalone`,
-        name: `${action[0]!.toUpperCase() + action.slice(1)} Standalone indexing`,
-        callback: () => {
-          void this.controlSearch(action);
-        },
-      });
     this.controller = new ProbeController(new Supervisor(), {
       status: (value) => {
         if (this.unloaded) return;
@@ -521,68 +477,14 @@ export default class SyntheticEvidencePlugin extends Plugin {
     };
     this.registerEvent(this.app.workspace.on('file-open', retirePreview));
     this.registerEvent(this.app.workspace.on('active-leaf-change', retirePreview));
-    this.addCommand({
-      id: 'ingest-active-advanced-source',
-      name: 'Ingest active Vault document (Advanced opt-in)',
-      callback: () => {
-        void this.ingestAdvancedActiveFile().catch(
-          (error) =>
-            new Notice(
-              'OKS Advanced: ' +
-                (error instanceof IngestError ? error.code : 'ADVANCED_UNAVAILABLE'),
-            ),
-        );
-      },
-    });
-    this.addCommand({
-      id: 'index-active-advanced-source',
-      name: 'Build BGE-M3 index for active Vault document (Advanced)',
-      callback: () => {
-        void this.indexAdvancedActiveFile().catch(
-          (error) =>
-            new Notice(
-              'OKS Advanced: ' + (error instanceof Error ? error.message : 'INDEX_FAILED'),
-            ),
-        );
-      },
-    });
-    this.addCommand({
-      id: 'rebuild-active-advanced-source',
-      name: 'Rebuild model index for active Vault document (Advanced)',
-      callback: () => {
-        void this.indexAdvancedActiveFile(true).catch(
-          (error) =>
-            new Notice(
-              'OKS Advanced: ' + (error instanceof Error ? error.message : 'INDEX_FAILED'),
-            ),
-        );
-      },
-    });
-    this.addCommand({
-      id: 'open-advanced-search',
-      name: 'Open Advanced lexical/dense/hybrid search',
-      callback: () => {
-        this.openAdvancedSearch();
-      },
-    });
-    this.addCommand({
-      id: 'cancel-advanced-work',
-      name: 'Cancel Advanced indexing / retrieval',
-      callback: () => {
-        void this.cancelAdvancedWork().catch(() => new Notice('OKS Advanced: cancel failed'));
-      },
-    });
-    this.addCommand({
-      id: 'run-synthetic-evidence-probe',
-      name: 'Run synthetic evidence probe',
-      callback: () => {
-        void this.runProbe();
-      },
-    });
-    this.addCommand({
-      id: 'cancel-synthetic-evidence-probe',
-      name: 'Cancel synthetic evidence probe',
-      callback: () => this.controller?.cancel(),
+    registerAdvancedCommands(this, {
+      ingest: () => this.ingestAdvancedActiveFile(),
+      index: (rebuild) =>
+        rebuild ? this.indexAdvancedActiveFile(true) : this.indexAdvancedActiveFile(),
+      openSearch: () => this.openAdvancedSearch(),
+      cancel: () => this.cancelAdvancedWork(),
+      runProbe: () => this.runProbe(),
+      cancelProbe: () => this.controller?.cancel(),
     });
     // Changes can arrive before the asynchronous core has opened; startup does
     // a full authoritative reconciliation after the event handlers are registered.
