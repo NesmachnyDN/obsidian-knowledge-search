@@ -21,6 +21,7 @@ import { freezeScope, parseScopeSelector, type ScopeSelector, type ScopedSearch,
 import type { NavigationAuthority } from './navigation';
 import { diagnostics, safeCode, statusSnapshot, type SearchStatus } from './status';
 import { assistantResponse, parseAssistantOutput, type AssistantSearchResponse } from './assistant-response';
+import { ObserverDispatcher, type ObserverChannel } from './observer-dispatcher';
 
 export type ApiError = { apiVersion: 1; ok: false; error: string };
 export type ApiResult<T> = { apiVersion: 1; ok: true; value: T } | ApiError;
@@ -178,7 +179,6 @@ export class SearchController {
   private generationTransitionRole?:EvidenceRole;
   private generationTransitionView?:object;
   private generationPreviewReading = false;
-  private previewNotificationDeferred = false;
   private readonly generationPolicyGate:GenerationPolicyGate;
   private generationPolicyPreparation?: {role:EvidenceRole;abort:AbortController;pending?:PendingEvidencePreview;context?:CallContext};
   private readonly defaultGenerationView = Object.freeze({});
@@ -189,10 +189,10 @@ export class SearchController {
   private readonly rerankProfiles = new RerankRuntimeProfiles(()=>this.invalidateRerankProfile());
   private active = false;
   private pending?: { request: SearchRequest; revision: number; resolve: (v: ApiResult<SearchResponse>) => void };
-  private listeners = new Set<() => void>();
-  private evidenceListeners = new Set<() => void>();
-  private pendingExpiryNotification?: object;
-  private notifying = false;
+  private readonly observers: ObserverDispatcher;
+  private get notifying(): boolean {
+    return this.observers.notifying;
+  }
   private revokingSharedAuthority = false;
   private sharedResetDepth = 0;
   private runtimeSettingsChanging = false;
@@ -342,12 +342,12 @@ export class SearchController {
     if(!this.disposed&&!this.sourceRetirementPending)this.advanceSourceAuthority();
     this.retirement.overflow=true;
   }
-  private deliveringLifecycle = false;
-  private evidencePending?: number;
-  private lifecyclePending?: {revision:number; final:boolean; listeners:(() => void)[]};
-  private notificationVersion = 0;
-  private waveAdditions = 0;
-  private readonly quarantined = new WeakSet<() => void>();
+  private get deliveringLifecycle(): boolean {
+    return this.observers.deliveringLifecycleNotification;
+  }
+  private get notificationVersion(): number {
+    return this.observers.notificationVersion;
+  }
   private state: UiState = { phase: 'idle', message: 'Enter a query to search original Markdown.', response: null };
   constructor(private readonly navigate: (hit: EvidenceHit, authority?: NavigationAuthority) => Promise<void>,
     private readonly advancedStatus?: () => AdvancedHealth,
@@ -361,6 +361,32 @@ export class SearchController {
     credentialAuthority?:GenerationCredentialAuthority,policyGate?:GenerationPolicyGate) {
       this.generationCredential=credentialAuthority??new GenerationCredentialAuthority();
       this.generationPolicyGate=policyGate??new GenerationPolicyGate();
+    this.observers = new ObserverDispatcher({
+      disposed: () => this.disposed,
+      revision: () => this.revision,
+      canStartDrain: () =>
+        !this.revokingSharedAuthority &&
+        !this.sharedResetDepth &&
+        !this.retirement.running &&
+        !this.retirement.sourceRunning &&
+        !this.sharedPublicationPending() &&
+        !this.terminalPublicationBlocked(),
+      canContinueDrain: () =>
+        !this.sharedPublicationPending() && !this.terminalPublicationBlocked(),
+      previewReading: () => this.generationPreviewReading,
+      lifecycleCurrent: (revision, final) => this.revision === revision && this.disposed === final,
+      evidenceCurrent: (revision) => !this.disposed && this.revision === revision,
+      refreshPolicyPreviews: () => {
+        for (const role of ['reranking', 'generation'] as const)
+          if (this.prepared[role]?.preview.policy) this.currentPreview(role);
+      },
+      reportRejected: (reason) => console.warn('SEARCH_OBSERVER_REJECTED', reason),
+      reportQuarantined: (reason) => console.warn('SEARCH_OBSERVER_QUARANTINED', reason),
+      settled: () => this.settleNotifications(),
+      pump: () => {
+        void this.pump();
+      },
+    });
   }
   attach(engine: Engine): void {
     if (this.disposed) return;
@@ -401,131 +427,41 @@ export class SearchController {
     return {phase:state?.phase === 'results' ? 'complete' : 'idle',error:null};
   }
   subscribe(listener: () => void): () => void {
-    return this.addObserver(this.listeners, listener);
+    return this.addObserver('lifecycle', listener);
   }
   // Role-local evidence transitions must not invalidate the independent dense machine.
   subscribeEvidence(listener: () => void): () => void {
-    return this.addObserver(this.evidenceListeners, listener);
+    return this.addObserver('evidence', listener);
   }
-  private addObserver(channel: Set<() => void>, listener: () => void): () => void {
-    if (this.disposed) return () => {};
-    if (this.quarantined.has(listener)) {
-      console.warn('SEARCH_OBSERVER_REJECTED', 'quarantined');
-      return () => {};
-    }
-    if (!channel.has(listener)) {
-      // Count successful additions, including remove/re-add, across both channels.
-      if ((this.notifying || this.revokingSharedAuthority) && this.waveAdditions >= 32) {
-        console.warn('SEARCH_OBSERVER_REJECTED', 'registration-budget');
-        return () => {};
-      }
-      channel.add(listener);
-      if (this.notifying || this.revokingSharedAuthority) {
-        this.waveAdditions++;
-        this.notificationVersion++;
-        if (channel === this.listeners) this.queueLifecycle();
-        else this.evidencePending = this.revision;
-      }
-    }
-    return () => { channel.delete(listener); };
-  }
-  private quarantine(listener: () => void, reason: 'mutation-budget' | 'exception'): void {
-    this.quarantined.add(listener);
-    this.listeners.delete(listener);
-    this.evidenceListeners.delete(listener);
-    // Never log callback identity, exception text, state, or source material.
-    console.warn('SEARCH_OBSERVER_QUARANTINED', reason);
+  private addObserver(channel: ObserverChannel, listener: () => void): () => void {
+    return this.observers.subscribe(channel, listener, this.revokingSharedAuthority);
   }
   private emitEvidence(): void {
-    this.pendingExpiryNotification = undefined;
-    if (this.disposed) return;
-    this.evidencePending = this.revision;
-    this.notificationVersion++;
-    this.drainNotifications();
+    this.observers.emitEvidence();
   }
   private drainNotifications(continueWave = false): void {
-    if (this.notifying || this.revokingSharedAuthority || this.sharedResetDepth || this.retirement.running || this.retirement.sourceRunning) return;
-    if (this.sharedPublicationPending()) return;
-    if (this.terminalPublicationBlocked()) return;
-    // A trusted synchronous policy callback may itself request publication.
-    // Finish the preview read/retirement before exposing any observer state.
-    if(this.generationPreviewReading){
-      if(!this.previewNotificationDeferred){
-        this.previewNotificationDeferred=true;
-        queueMicrotask(()=>{this.previewNotificationDeferred=false;this.drainNotifications(continueWave);});
-      }
-      return;
+    this.observers.drain(continueWave);
+  }
+  private settleNotifications(): void {
+    if (!this.terminalPublicationBlocked() && !this.sharedPublicationPending()) {
+      this.retirement.publication = undefined;
+      this.observers.clearPending();
+      if (this.disposed) this.observers.clearMembership();
     }
-    this.notifying = true;
-    if (!continueWave) this.waveAdditions = 0;
-    const mutations = new Map<() => void, number>();
-    try {
-      while (this.lifecyclePending || this.evidencePending !== undefined) {
-        if (this.terminalPublicationBlocked() || this.sharedPublicationPending()) break;
-        const lifecycle = this.lifecyclePending;
-        const revision = this.evidencePending;
-        const evidence = revision === undefined ? [] : [...this.evidenceListeners];
-        this.lifecyclePending = undefined;
-        this.evidencePending = undefined;
-        const refreshPolicyPreviews=():void=>{
-          for(const role of ['reranking','generation'] as const)
-            if(this.prepared[role]?.preview.policy)this.currentPreview(role);
-        };
-        const deliver = (listener: () => void): void => {
-          if (this.quarantined.has(listener)) return;
-          const before = this.notificationVersion;
-          try { listener(); }
-          catch { this.quarantine(listener, 'exception'); return; }
-          if (before !== this.notificationVersion) {
-            const count = (mutations.get(listener) ?? 0) + 1;
-            mutations.set(listener, count);
-            if (count >= 16) this.quarantine(listener, 'mutation-budget');
-          }
-        };
-        this.deliveringLifecycle = !!lifecycle;
-        try {
-          for (const listener of lifecycle?.listeners ?? []) {
-            refreshPolicyPreviews();
-            if (this.revision !== lifecycle!.revision || this.disposed !== lifecycle!.final) break;
-            if (this.listeners.has(listener)) deliver(listener);
-          }
-        } finally { this.deliveringLifecycle = false; }
-        for (const listener of evidence) {
-          refreshPolicyPreviews();
-          if (this.disposed || this.revision !== revision) break;
-          if (this.evidenceListeners.has(listener)) deliver(listener);
-        }
-      }
-    } finally {
-      this.notifying = false;
-      // A role-local callback may still own retirement outside this
-      // notification wave. Do not consume its deferred terminal publication.
-      if (!this.terminalPublicationBlocked() && !this.sharedPublicationPending()) {
-        this.retirement.publication = undefined;
-        this.lifecyclePending = undefined;
-        this.evidencePending = undefined;
-        if (this.disposed) { this.listeners.clear(); this.evidenceListeners.clear(); }
-      }
-    }
-    // A search submitted by an observer is already queued; start only after
-    // the wave has settled, so a later listener can supersede it first.
-    void this.pump();
   }
   // Polling/rendering may discover expiry while a listener is already executing.
   // Commit cancellation now; join the active notification wave or defer to
   // a single microtask when expiry is discovered outside evidence delivery.
   private notifyExpiry(): void {
     if (this.disposed) return;
-    if (this.notifying || this.revokingSharedAuthority) { this.emitEvidence(); return; }
-    if (this.pendingExpiryNotification) return;
-    const notification = {};
-    this.pendingExpiryNotification = notification;
-    queueMicrotask(() => {
-      if (!this.disposed && this.pendingExpiryNotification === notification) this.emitEvidence();
-    });
+    if (this.revokingSharedAuthority) {
+      this.emitEvidence();
+      return;
+    }
+    this.observers.notifyExpiry();
   }
   private queueLifecycle(): void {
-    this.lifecyclePending = {revision:this.revision,final:this.disposed,listeners:[...this.listeners]};
+    this.observers.queueLifecycle();
   }
   private terminalRetirementBusy(): boolean {
     return this.sharedResetDepth > 0 || this.retirement.running || this.retirement.sourceRunning
@@ -539,10 +475,10 @@ export class SearchController {
   /** Reserve publication without executing callbacks. Every deferred shared
    * transition owns the same hook reservation, including ordinary resets. */
   private reserveRetirementPublication(): void {
-    this.pendingExpiryNotification = undefined;
-    if (!this.notifying && !this.revokingSharedAuthority) this.waveAdditions = 0;
+    this.observers.cancelExpiry();
+    if (!this.revokingSharedAuthority) this.observers.resetWaveIfIdle();
     this.queueLifecycle();
-    this.notificationVersion++;
+    this.observers.incrementVersion();
     this.retirement.publication = this.revokingSharedAuthority ? 'hook-owned' : 'hook-pending';
   }
   private emit(final = false, retireHost?: RetirementTarget, requireRetirement = false): void {
@@ -561,9 +497,13 @@ export class SearchController {
    * for every running concrete owner. A logical seal alone cannot publish. */
   private completeRetirementPublication(retireHost?: RetirementTarget, requireRetirement = false): void {
     if (this.revokingSharedAuthority || this.sharedResetDepth || this.retirement.running || this.retirement.sourceRunning) return;
-    if (this.disposed && (!this.terminalRetired || !this.lifecyclePending?.final || this.terminalRetirementBusy())) return;
+    if (
+      this.disposed &&
+      (!this.terminalRetired || !this.observers.lifecycleFinal || this.terminalRetirementBusy())
+    )
+      return;
     if (this.retirement.publication !== 'hook-pending') {
-      if (this.lifecyclePending || this.evidencePending !== undefined) this.drainNotifications();
+      if (this.observers.hasPending) this.drainNotifications();
       return;
     }
     if (!this.disposed && this.basicRetirementPending) this.failRetirement();
@@ -598,7 +538,7 @@ export class SearchController {
         this.resetSharedState({phase:'error',message:'INTERNAL_FAILURE',response:null},undefined,true);
       }
       this.queueLifecycle();
-      this.notificationVersion++;
+      this.observers.incrementVersion();
       console.warn('SEARCH_AUTHORITY_REVOKE_FAILED');
       if (requireRetirement) throw error;
     } finally {
@@ -615,7 +555,14 @@ export class SearchController {
       &&!this.prepared.generation&&!this.prepared.reranking&&!this.activeEvidence.generation&&!this.activeEvidence.reranking;
   }
   private sharedRetirementTransition(fault = this.sharedAuthorityFault): boolean {
-    return this.disposed || fault || this.sharedResetDepth > 0 || this.revokingSharedAuthority || this.deliveringLifecycle || !!this.lifecyclePending;
+    return (
+      this.disposed ||
+      fault ||
+      this.sharedResetDepth > 0 ||
+      this.revokingSharedAuthority ||
+      this.deliveringLifecycle ||
+      this.observers.hasLifecyclePending
+    );
   }
   sharedAuthorityTransition(): boolean {
     return this.runtimeSettingsChanging || this.retirement.running || this.sharedRetirementTransition();
@@ -1717,7 +1664,18 @@ export class SearchController {
       attempted:false,run:()=>operation.abort.abort()});
   }
   private async pump(): Promise<void> {
-    if (this.notifying || this.runtimeSettingsChanging || this.sharedResetDepth || this.retirement.running || this.revokingSharedAuthority || this.lifecyclePending || this.basicAuthorityFault || this.active || !this.pending) return;
+    if (
+      this.notifying ||
+      this.runtimeSettingsChanging ||
+      this.sharedResetDepth ||
+      this.retirement.running ||
+      this.revokingSharedAuthority ||
+      this.observers.hasLifecyclePending ||
+      this.basicAuthorityFault ||
+      this.active ||
+      !this.pending
+    )
+      return;
     const job = this.pending; this.pending = undefined;
     if (this.disposed || job.revision !== this.revision || !this.engine) {
       job.resolve(failure('SUPERSEDED')); return;
@@ -2356,9 +2314,7 @@ export class SearchController {
     this.lastQuery = '';
     this.state = {phase:'idle',message:'Results cleared; search to verify current sources.',response:null};
     this.clearPreview('reranking',false,true); this.clearPreview('generation',false,true);
-    this.pendingExpiryNotification = undefined;
-    this.evidencePending = undefined;
-    this.evidenceListeners.clear();
+    this.observers.clearEvidence();
     this.pending?.resolve(failure('SUPERSEDED')); this.pending = undefined;
     this.rerankProfiles.revoke();
   }
