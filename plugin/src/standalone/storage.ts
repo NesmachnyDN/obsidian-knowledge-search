@@ -15,7 +15,12 @@ import {
   type GenerationSchema,
 } from './contracts';
 
-import { samePointer, syncDir, type GenerationPointer } from './generation-storage-primitives';
+import {
+  decodeGenerationPointer,
+  samePointer,
+  syncDir,
+  type GenerationPointer,
+} from './generation-storage-primitives';
 
 type Pointer = GenerationPointer<GenerationSchema>;
 export type LoadResult = {
@@ -158,14 +163,7 @@ export class GenerationStore {
   ): Promise<Pointer | null> {
     const bytes = await readBounded(join(this.dir, name), 4096);
     if (!bytes) return null;
-    let value: unknown;
-    try {
-      value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-    } catch {
-      throw new StandaloneError('INDEX_CORRUPT');
-    }
-    if (isRecord(value) && value.rootId !== this.rootId)
-      throw new StandaloneError('VAULT_IDENTITY_CHANGED');
+    const value = decodeGenerationPointer(bytes, this.rootId);
     if (
       !isRecord(value) ||
       (value.schemaVersion !== SCHEMA && value.schemaVersion !== MIXED_SCHEMA) ||
