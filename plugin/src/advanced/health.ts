@@ -10,17 +10,32 @@ import { constants } from 'node:fs';
 import { dirname, isAbsolute, parse, resolve, sep } from 'node:path';
 import { freemem } from 'node:os';
 
-export type AdvancedConfig = { enabled: boolean; profile: 'none' | 'local-stdio'; interpreter: string; entry: string };
+export type AdvancedConfig = {
+  enabled: boolean;
+  profile: 'none' | 'local-stdio';
+  interpreter: string;
+  entry: string;
+};
 export type AdvancedHealth = {
-  profile: 'none' | 'local-stdio'; status: 'disabled' | 'initializing' | 'ready' | 'failed';
-  error: null | 'ADVANCED_CONFIG_INVALID' | 'ADVANCED_RESOURCE_REFUSED' | 'ADVANCED_UNAVAILABLE' |
-    'ADVANCED_PROTOCOL_INVALID' | 'ADVANCED_TIMEOUT' | 'ADVANCED_EXIT' | 'ADVANCED_CANCELLED';
+  profile: 'none' | 'local-stdio';
+  status: 'disabled' | 'initializing' | 'ready' | 'failed';
+  error:
+    | null
+    | 'ADVANCED_CONFIG_INVALID'
+    | 'ADVANCED_RESOURCE_REFUSED'
+    | 'ADVANCED_UNAVAILABLE'
+    | 'ADVANCED_PROTOCOL_INVALID'
+    | 'ADVANCED_TIMEOUT'
+    | 'ADVANCED_EXIT'
+    | 'ADVANCED_CANCELLED';
   // Transport-only readiness; never implies model/extraction/lexical/dense/hybrid readiness.
   transportOnly: true;
 };
 type ErrorCode = NonNullable<AdvancedHealth['error']>;
 class HealthFailure extends Error {
-  constructor(readonly code: ErrorCode) { super(code); }
+  constructor(readonly code: ErrorCode) {
+    super(code);
+  }
 }
 const MAX_FRAME = 1024;
 const MAX_STDERR = 4096;
@@ -36,7 +51,11 @@ const STOP_GRACE_MS = 350;
 async function verifiedRootlessSingleUid(): Promise<boolean> {
   if (process.platform !== 'linux' || process.getuid?.() !== 0) return false;
   let map: string;
-  try { map = await readFile('/proc/self/uid_map', 'utf8'); } catch { return false; }
+  try {
+    map = await readFile('/proc/self/uid_map', 'utf8');
+  } catch {
+    return false;
+  }
   const match = /^\s*0\s+([1-9]\d*)\s+1\s*$/.exec(map);
   return match !== null;
 }
@@ -48,25 +67,41 @@ export async function checkedPath(value: string, executable: boolean): Promise<v
   const rootless = await verifiedRootlessSingleUid();
   let path = root;
   for (const component of value.slice(root.length).split(sep)) {
-    if (!component || component === '.' || component === '..') throw new HealthFailure('ADVANCED_CONFIG_INVALID');
+    if (!component || component === '.' || component === '..')
+      throw new HealthFailure('ADVANCED_CONFIG_INVALID');
     path = resolve(path, component);
     let st;
-    try { st = await lstat(path); } catch { throw new HealthFailure('ADVANCED_UNAVAILABLE'); }
+    try {
+      st = await lstat(path);
+    } catch {
+      throw new HealthFailure('ADVANCED_UNAVAILABLE');
+    }
     // Owner-controlled group-writable development trees are allowed only when
     // the selected file is in the caller's *own* user/group trust boundary.
     const own = st.uid === (process.getuid?.() ?? -1);
     const unmappedReadOnly = rootless && st.uid === 65534 && (st.mode & 0o022) === 0;
-    if (st.isSymbolicLink() || (!own && st.uid !== 0 && !unmappedReadOnly)
-      || (st.mode & 0o002) ||
-      ((st.mode & 0o020) !== 0 && (!own || st.gid !== (process.getgid?.() ?? -1))))
+    if (
+      st.isSymbolicLink() ||
+      (!own && st.uid !== 0 && !unmappedReadOnly) ||
+      st.mode & 0o002 ||
+      ((st.mode & 0o020) !== 0 && (!own || st.gid !== (process.getgid?.() ?? -1)))
+    )
       throw new HealthFailure('ADVANCED_CONFIG_INVALID');
     if (path !== value) {
       if (!st.isDirectory()) throw new HealthFailure('ADVANCED_CONFIG_INVALID');
-    } else if (!st.isFile() || st.nlink !== 1 || st.size === 0 || st.size > (executable ? 32 : 2) * 1024 * 1024)
+    } else if (
+      !st.isFile() ||
+      st.nlink !== 1 ||
+      st.size === 0 ||
+      st.size > (executable ? 32 : 2) * 1024 * 1024
+    )
       throw new HealthFailure('ADVANCED_CONFIG_INVALID');
   }
-  try { await access(value, executable ? constants.X_OK : constants.R_OK); }
-  catch { throw new HealthFailure('ADVANCED_UNAVAILABLE'); }
+  try {
+    await access(value, executable ? constants.X_OK : constants.R_OK);
+  } catch {
+    throw new HealthFailure('ADVANCED_UNAVAILABLE');
+  }
 }
 
 /** Strict canonical single-line response: no JSON duplicate keys, BOM, extra fields or loose coercion. */
@@ -91,20 +126,31 @@ type GroupState = 'live' | 'gone' | 'foreign';
 
 /** /proc/<pid>/stat (comm may contain spaces or closing parentheses). */
 async function procIdentity(pid: number): Promise<{
-  state: string; pgrp: number; session: number; birth: bigint;
+  state: string;
+  pgrp: number;
+  session: number;
+  birth: bigint;
 } | null> {
   let raw: string;
-  try { raw = await readFile('/proc/' + pid + '/stat', 'utf8'); }
-  catch (error) {
+  try {
+    raw = await readFile('/proc/' + pid + '/stat', 'utf8');
+  } catch (error) {
     if (['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) return null;
     throw error;
   }
   const end = raw.lastIndexOf(')');
   if (end < 0) throw new HealthFailure('ADVANCED_UNAVAILABLE');
-  const fields = raw.slice(end + 2).trim().split(/\s+/);
+  const fields = raw
+    .slice(end + 2)
+    .trim()
+    .split(/\s+/);
   if (fields.length < 20) throw new HealthFailure('ADVANCED_UNAVAILABLE');
-  return { state: fields[0]!, pgrp: Number(fields[2]), session: Number(fields[3]),
-    birth: BigInt(fields[19]!) };
+  return {
+    state: fields[0]!,
+    pgrp: Number(fields[2]),
+    session: Number(fields[3]),
+    birth: BigInt(fields[19]!),
+  };
 }
 
 /**
@@ -126,7 +172,7 @@ async function groupState(group: OwnedGroup): Promise<GroupState> {
   }
   return live ? 'live' : 'gone';
 }
-const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export class AdvancedHealthBridge {
   private owned?: OwnedGroup;
@@ -134,12 +180,20 @@ export class AdvancedHealthBridge {
   // Every lifecycle transition, including spontaneous exit cleanup, uses one queue.
   private operations: Promise<void> = Promise.resolve();
   private epoch = 0;
-  private current: AdvancedHealth = { profile: 'none', status: 'disabled', error: null, transportOnly: true };
+  private current: AdvancedHealth = {
+    profile: 'none',
+    status: 'disabled',
+    error: null,
+    transportOnly: true,
+  };
 
   snapshot(): AdvancedHealth {
     // exitCode can be populated before the Node 'exit' callback is dispatched.
-    if (this.current.status === 'ready' && this.owned &&
-        (this.owned.child.exitCode !== null || this.owned.child.signalCode !== null))
+    if (
+      this.current.status === 'ready' &&
+      this.owned &&
+      (this.owned.child.exitCode !== null || this.owned.child.signalCode !== null)
+    )
       this.failOnExit(this.owned);
     return { ...this.current };
   }
@@ -149,22 +203,37 @@ export class AdvancedHealthBridge {
   }
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
     const result = this.operations.then(task);
-    this.operations = result.then(() => undefined, () => undefined);
+    this.operations = result.then(
+      () => undefined,
+      () => undefined,
+    );
     return result;
   }
   private failOnExit(group: OwnedGroup, epoch = this.epoch): void {
     if (this.owned !== group || epoch !== this.epoch || this.current.status === 'disabled') return;
-    this.current = { profile: 'local-stdio', status: 'failed', error: 'ADVANCED_EXIT', transportOnly: true };
+    this.current = {
+      profile: 'local-stdio',
+      status: 'failed',
+      error: 'ADVANCED_EXIT',
+      transportOnly: true,
+    };
     // Never touch an unrelated, subsequently started group.
-    void this.enqueue(async () => { if (this.owned === group) await this.stopChild(); })
-      .catch(() => { /* owned group is retained; next start must fail closed */ });
+    void this.enqueue(async () => {
+      if (this.owned === group) await this.stopChild();
+    }).catch(() => {
+      /* owned group is retained; next start must fail closed */
+    });
   }
 
   start(config: AdvancedConfig): Promise<AdvancedHealth> {
     const epoch = ++this.epoch;
     this.cancelPending?.();
-    this.current = { profile: config.profile, status: config.enabled ? 'initializing' : 'disabled',
-      error: null, transportOnly: true };
+    this.current = {
+      profile: config.profile,
+      status: config.enabled ? 'initializing' : 'disabled',
+      error: null,
+      transportOnly: true,
+    };
     return this.enqueue(async () => {
       try {
         // Neither a superseded start nor a health recheck may bypass old cleanup.
@@ -180,14 +249,32 @@ export class AdvancedHealthBridge {
         if (epoch !== this.epoch) return this.snapshot();
         await this.connect(config, epoch);
         if (epoch !== this.epoch) throw new HealthFailure('ADVANCED_CANCELLED');
-        if (!this.owned || this.owned.invalidated || this.owned.child.exitCode !== null ||
-            this.owned.child.signalCode !== null) throw new HealthFailure('ADVANCED_EXIT');
-        this.current = { profile: config.profile, status: 'ready', error: null, transportOnly: true };
+        if (
+          !this.owned ||
+          this.owned.invalidated ||
+          this.owned.child.exitCode !== null ||
+          this.owned.child.signalCode !== null
+        )
+          throw new HealthFailure('ADVANCED_EXIT');
+        this.current = {
+          profile: config.profile,
+          status: 'ready',
+          error: null,
+          transportOnly: true,
+        };
       } catch (error) {
-        try { await this.stopChild(); }
-        catch { error = new HealthFailure('ADVANCED_UNAVAILABLE'); }
-        if (epoch === this.epoch) this.current = { profile: config.profile, status: 'failed',
-          error: error instanceof HealthFailure ? error.code : 'ADVANCED_UNAVAILABLE', transportOnly: true };
+        try {
+          await this.stopChild();
+        } catch {
+          error = new HealthFailure('ADVANCED_UNAVAILABLE');
+        }
+        if (epoch === this.epoch)
+          this.current = {
+            profile: config.profile,
+            status: 'failed',
+            error: error instanceof HealthFailure ? error.code : 'ADVANCED_UNAVAILABLE',
+            transportOnly: true,
+          };
       }
       return this.snapshot();
     });
@@ -196,15 +283,22 @@ export class AdvancedHealthBridge {
   private async connect(config: AdvancedConfig, epoch: number): Promise<void> {
     const nonce = randomBytes(24).toString('hex');
     const child = spawn(config.interpreter, ['-I', '-B', config.entry], {
-      cwd: dirname(config.entry), detached: true, shell: false, stdio: ['pipe','pipe','pipe'],
+      cwd: dirname(config.entry),
+      detached: true,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
       env: { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1' },
     });
     // Spawn may fail asynchronously after checkedPath (e.g. the binary was
     // removed). Always consume the error even before the handshake is attached.
-    child.once('error', () => { /* startup rejects through pid/handshake guards */ });
+    child.once('error', () => {
+      /* startup rejects through pid/handshake guards */
+    });
     if (!child.pid) throw new HealthFailure('ADVANCED_UNAVAILABLE');
     const group: OwnedGroup = {
-      child, pgid: child.pid, birth: 0n,
+      child,
+      pgid: child.pid,
+      birth: 0n,
       invalidated: false,
     };
     this.owned = group;
@@ -214,7 +308,9 @@ export class AdvancedHealthBridge {
     if (!identity || identity.pgrp !== group.pgid || identity.session !== group.pgid) {
       // No health request has yet been sent. Abort the directly spawned leader
       // when its detached group identity cannot be authenticated.
-      try { child.kill('SIGKILL'); } catch {}
+      try {
+        child.kill('SIGKILL');
+      } catch {}
       throw new HealthFailure('ADVANCED_UNAVAILABLE');
     }
     group.birth = identity.birth;
@@ -222,12 +318,16 @@ export class AdvancedHealthBridge {
       if (this.owned === group && epoch === this.epoch) this.failOnExit(group, epoch);
     });
     await new Promise<void>((ok, fail) => {
-      let settled = false, stderr = 0;
+      let settled = false,
+        stderr = 0;
       let output = Buffer.alloc(0);
       const settle = (error?: ErrorCode): void => {
         if (settled) return;
-        settled = true; clearTimeout(timer); this.cancelPending = undefined;
-        if (error) fail(new HealthFailure(error)); else ok();
+        settled = true;
+        clearTimeout(timer);
+        this.cancelPending = undefined;
+        if (error) fail(new HealthFailure(error));
+        else ok();
       };
       const timer = setTimeout(() => settle('ADVANCED_TIMEOUT'), FRAME_TIMEOUT_MS);
       this.cancelPending = () => settle('ADVANCED_CANCELLED');
@@ -237,26 +337,45 @@ export class AdvancedHealthBridge {
       const revoke = (): void => {
         if (epoch !== this.epoch) return;
         group.invalidated = true;
-        this.current = { profile:'local-stdio', status:'failed',
-          error:'ADVANCED_PROTOCOL_INVALID', transportOnly:true };
-        void this.enqueue(async () => { if (this.owned === group) await this.stopChild(); })
-          .catch(() => { /* keep owned group and block subsequent admission */ });
+        this.current = {
+          profile: 'local-stdio',
+          status: 'failed',
+          error: 'ADVANCED_PROTOCOL_INVALID',
+          transportOnly: true,
+        };
+        void this.enqueue(async () => {
+          if (this.owned === group) await this.stopChild();
+        }).catch(() => {
+          /* keep owned group and block subsequent admission */
+        });
       };
       child.stderr.on('data', (buf: Buffer) => {
         stderr += buf.length;
         if (stderr > MAX_STDERR) {
-          if (settled) revoke(); else settle('ADVANCED_PROTOCOL_INVALID');
+          if (settled) revoke();
+          else settle('ADVANCED_PROTOCOL_INVALID');
         }
       });
       child.stdout.on('data', (buf: Buffer) => {
-        if (settled) { revoke(); return; }
-        if (output.length + buf.length > MAX_FRAME) { settle('ADVANCED_PROTOCOL_INVALID'); return; }
+        if (settled) {
+          revoke();
+          return;
+        }
+        if (output.length + buf.length > MAX_FRAME) {
+          settle('ADVANCED_PROTOCOL_INVALID');
+          return;
+        }
         output = Buffer.concat([output, buf]);
-        if (output.includes(10)) settle(parseHealthFrame(output, nonce) ? undefined : 'ADVANCED_PROTOCOL_INVALID');
+        if (output.includes(10))
+          settle(parseHealthFrame(output, nonce) ? undefined : 'ADVANCED_PROTOCOL_INVALID');
       });
-      const request = Buffer.from(JSON.stringify({ version: 2, id: nonce, method: 'health' }) + '\n');
+      const request = Buffer.from(
+        JSON.stringify({ version: 2, id: nonce, method: 'health' }) + '\n',
+      );
       child.stdin.on('error', () => settle('ADVANCED_EXIT'));
-      child.stdin.write(request, error => { if (error) settle('ADVANCED_EXIT'); });
+      child.stdin.write(request, (error) => {
+        if (error) settle('ADVANCED_EXIT');
+      });
     });
   }
 
@@ -276,8 +395,9 @@ export class AdvancedHealthBridge {
     if (state === 'gone') return;
     // Only the captured detached PGID/SID, not an arbitrary PID. Never send
     // another signal once the group is observed gone; check birth on every call.
-    try { process.kill(-group.pgid, signal); }
-    catch (error) {
+    try {
+      process.kill(-group.pgid, signal);
+    } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
     }
   }
@@ -301,8 +421,13 @@ export class AdvancedHealthBridge {
       if (this.owned === group) this.owned = undefined;
     } catch (error) {
       // Fail closed: an uncertain group remains owned, preventing replacement.
-      if (this.current.status === 'ready') this.current = {
-        profile: 'local-stdio', status: 'failed', error: 'ADVANCED_UNAVAILABLE', transportOnly: true };
+      if (this.current.status === 'ready')
+        this.current = {
+          profile: 'local-stdio',
+          status: 'failed',
+          error: 'ADVANCED_UNAVAILABLE',
+          transportOnly: true,
+        };
       throw error;
     }
   }
@@ -311,8 +436,12 @@ export class AdvancedHealthBridge {
   blockOnPriorShutdown(): void {
     ++this.epoch;
     this.cancelPending?.();
-    this.current = { profile:'local-stdio', status:'failed',
-      error:'ADVANCED_UNAVAILABLE', transportOnly:true };
+    this.current = {
+      profile: 'local-stdio',
+      status: 'failed',
+      error: 'ADVANCED_UNAVAILABLE',
+      transportOnly: true,
+    };
   }
 
   stop(): Promise<void> {
@@ -320,10 +449,15 @@ export class AdvancedHealthBridge {
     this.cancelPending?.();
     this.current = { profile: 'none', status: 'disabled', error: null, transportOnly: true };
     return this.enqueue(async () => {
-      try { await this.stopChild(); }
-      catch (error) {
-        this.current = { profile:'none', status:'failed',
-          error:'ADVANCED_UNAVAILABLE', transportOnly:true };
+      try {
+        await this.stopChild();
+      } catch (error) {
+        this.current = {
+          profile: 'none',
+          status: 'failed',
+          error: 'ADVANCED_UNAVAILABLE',
+          transportOnly: true,
+        };
         // The cross-instance barrier MUST reject: a new plugin cannot proceed
         // while cleanup is unproven.
         throw error;

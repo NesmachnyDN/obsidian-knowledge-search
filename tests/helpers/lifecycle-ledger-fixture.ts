@@ -1,3 +1,5 @@
+import assert from 'node:assert/strict';
+import type { TestContext } from 'node:test';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -63,4 +65,58 @@ export async function withLifecycleLedgerFixture(
     else process.env.XDG_DATA_HOME = prior;
     await rm(base, { recursive: true, force: true });
   }
+}
+
+export const ledgerUnavailable = { code: 'LIFECYCLE_LEDGER_UNAVAILABLE' };
+export function baseline(entry: LedgerEntry): LedgerEntry {
+  if (!('proof' in entry)) throw Error('expected synthetic original');
+  return {
+    ...entry,
+    state: 'existing',
+    origin: 'baseline',
+    originVersionId: entry.proof.version.versionId,
+  };
+}
+export function baselineGuard(signal = new AbortController().signal) {
+  return { signal, revalidate: async () => true, current: () => true };
+}
+
+export async function assertLedgerReopens(
+  open: () => Promise<DurableLifecycleLedger>,
+  closing: DurableLifecycleLedger,
+  expected: Awaited<ReturnType<DurableLifecycleLedger['read']>>,
+): Promise<void> {
+  await closing.close();
+  const reopened = await open();
+  assert.deepEqual(await reopened.read(), expected);
+}
+
+export function booleanRevalidationGate() {
+  let ready!: () => void, release!: (ok: boolean) => void;
+  const entered = new Promise<void>((r) => {
+    ready = r;
+  });
+  const suspended = new Promise<boolean>((r) => {
+    release = r;
+  });
+  return {
+    entered,
+    release,
+    revalidate: () => {
+      ready();
+      return suspended;
+    },
+  };
+}
+
+export function interruptLedgerSwitch(t: TestContext, switched: boolean, message: string) {
+  const fs = require('node:fs') as typeof import('node:fs');
+  const original = fs.renameSync;
+  return t.mock.method(fs, 'renameSync', ((
+    from: import('node:fs').PathLike,
+    to: import('node:fs').PathLike,
+  ) => {
+    if (switched) original(from, to);
+    throw Error(message);
+  }) as typeof fs.renameSync);
 }

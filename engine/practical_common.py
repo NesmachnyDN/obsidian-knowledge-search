@@ -1,4 +1,5 @@
 """Shared, bounded source-only evidence and XML admission for practical adapters."""
+
 from dataclasses import dataclass, field
 from xml.etree import ElementTree as ET
 
@@ -34,7 +35,7 @@ class BoundedTree(ET.TreeBuilder):
         self.depth += 1
         self.nodes += 1
         if self.depth > self.max_depth or self.nodes > self.max_nodes:
-            raise FormatError('XML structure bound')
+            raise FormatError("XML structure bound")
         return super().start(tag, attrs)
 
     def end(self, tag: str) -> ET.Element:
@@ -42,28 +43,33 @@ class BoundedTree(ET.TreeBuilder):
         return super().end(tag)
 
     def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
-        raise FormatError('DTD refused')
+        raise FormatError("DTD refused")
 
 
-def xml(data: bytes, *, max_nodes: int = MAX_XML_NODES, max_depth: int = MAX_XML_DEPTH) -> ET.Element:
+def xml(
+    data: bytes, *, max_nodes: int = MAX_XML_NODES, max_depth: int = MAX_XML_DEPTH
+) -> ET.Element:
     if len(data) > MAX_XML_BYTES:
-        raise FormatError('XML byte bound')
+        raise FormatError("XML byte bound")
     if not 1 <= max_nodes <= 262144 or not 1 <= max_depth <= MAX_XML_DEPTH:
-        raise FormatError('invalid XML bounds')
-    return ET.fromstring(data, parser=ET.XMLParser(target=BoundedTree(max_nodes=max_nodes, max_depth=max_depth)))
+        raise FormatError("invalid XML bounds")
+    return ET.fromstring(
+        data, parser=ET.XMLParser(target=BoundedTree(max_nodes=max_nodes, max_depth=max_depth))
+    )
 
 
 def local_name(tag: str) -> str:
-    return tag.rsplit('}', 1)[-1]
+    return tag.rsplit("}", 1)[-1]
 
 
 def namespace(tag: str) -> str:
-    return tag[1:].partition('}')[0] if tag.startswith('{') else ''
+    return tag[1:].partition("}")[0] if tag.startswith("{") else ""
 
 
 @dataclass
 class Evidence:
     """One authored field/item per block; block order is independent of locator."""
+
     path: str
     digest: str
     blocks: list[ParsedBlock] = field(default_factory=list)
@@ -71,23 +77,51 @@ class Evidence:
     _refs: set[str] = field(default_factory=set)
     _bytes: int = 0
 
-    def add(self, kind: str, text: str, ref: str, *, headings: tuple[str, ...] = (),
-            row: int | None = None, layer: str = 'body', representation: str = 'native-text') -> None:
+    def add(
+        self,
+        kind: str,
+        text: str,
+        ref: str,
+        *,
+        headings: tuple[str, ...] = (),
+        row: int | None = None,
+        layer: str = "body",
+        representation: str = "native-text",
+    ) -> None:
         if not text:
             return
-        size = len(text.encode('utf-8'))
-        if (len(self.blocks) >= MAX_BLOCKS or size > MAX_FIELD or '\x00' in text
-                or not ref or len(ref.encode('utf-8')) > 512 or '\x00' in ref
-                or len(headings) > 64 or any(len(h.encode('utf-8')) > 4096 or '\x00' in h for h in headings)
-                or ref in self._refs):
-            raise FormatError('invalid or out-of-bound evidence item')
-        self._bytes += size + len(ref.encode('utf-8')) + sum(len(h.encode('utf-8')) for h in headings)
+        size = len(text.encode("utf-8"))
+        if (
+            len(self.blocks) >= MAX_BLOCKS
+            or size > MAX_FIELD
+            or "\x00" in text
+            or not ref
+            or len(ref.encode("utf-8")) > 512
+            or "\x00" in ref
+            or len(headings) > 64
+            or any(len(h.encode("utf-8")) > 4096 or "\x00" in h for h in headings)
+            or ref in self._refs
+        ):
+            raise FormatError("invalid or out-of-bound evidence item")
+        self._bytes += (
+            size + len(ref.encode("utf-8")) + sum(len(h.encode("utf-8")) for h in headings)
+        )
         if self._bytes > MAX_TEXT_BYTES:
-            raise FormatError('extracted evidence byte bound')
+            raise FormatError("extracted evidence byte bound")
         self._refs.add(ref)
-        self.blocks.append(ParsedBlock(self.path, self.digest, len(self.blocks), kind, text, None,
-                                       headings, row=row, native=NativeAnchor(
-                                           ref, layer, representation, original_text=text)))
+        self.blocks.append(
+            ParsedBlock(
+                self.path,
+                self.digest,
+                len(self.blocks),
+                kind,
+                text,
+                None,
+                headings,
+                row=row,
+                native=NativeAnchor(ref, layer, representation, original_text=text),
+            )
+        )
 
     def partial(self, reason: str) -> None:
         self.diagnostics.add(reason)

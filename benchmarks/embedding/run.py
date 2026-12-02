@@ -1,15 +1,16 @@
 """Actual 03A synthetic-only CPU inference worker; invoked only by guarded wrapper."""
+
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
 import json
 import math
-from pathlib import Path
 import resource
 import statistics
 import sys
 import time
+from dataclasses import asdict
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -25,7 +26,8 @@ SYNTHETIC_TEXTS = (
 def _resource_evidence() -> dict:
     """Only numeric kernel counters, never host paths or source content."""
     rows = [
-        line.split("::", 1)[1] for line in Path("/proc/self/cgroup").read_text().splitlines()
+        line.split("::", 1)[1]
+        for line in Path("/proc/self/cgroup").read_text().splitlines()
         if line.startswith("0::")
     ]
     if len(rows) != 1:
@@ -74,8 +76,10 @@ def run(snapshot: Path) -> dict:
     resource_evidence = _resource_evidence()
     if resource_evidence["memory_peak_bytes"] > resource_evidence["memory_max_bytes"]:
         raise ValueError("cgroup peak exceeded admitted memory")
-    if any(resource_evidence["memory_events"].get(name, 0)
-           for name in ("high", "max", "oom", "oom_kill")):
+    if any(
+        resource_evidence["memory_events"].get(name, 0)
+        for name in ("high", "max", "oom", "oom_kill")
+    ):
         raise ValueError("memory pressure/oom event: experiment not accepted")
     return {
         "protocol_version": 1,
@@ -115,23 +119,33 @@ def run_cancel_ready_probe(snapshot: Path) -> None:
     if len(vector) != 1024 or abs(norm - 1.0) > 1e-5:
         raise ValueError("real model not ready for cancellation")
     resources = _resource_evidence()
-    if (resources["memory_max_bytes"] != 4 * 1024**3
-            or resources["memory_swap_max_bytes"] != 0
-            or resources["pids_max"] > 128
-            or resources["memory_peak_bytes"] > resources["memory_max_bytes"]
-            or any(resources["memory_events"].get(event, 0)
-                   for event in ("high", "max", "oom", "oom_kill"))):
+    if (
+        resources["memory_max_bytes"] != 4 * 1024**3
+        or resources["memory_swap_max_bytes"] != 0
+        or resources["pids_max"] > 128
+        or resources["memory_peak_bytes"] > resources["memory_max_bytes"]
+        or any(
+            resources["memory_events"].get(event, 0) for event in ("high", "max", "oom", "oom_kill")
+        )
+    ):
         raise ValueError("invalid model worker resource limit")
-    print(json.dumps({
-        "phase": "OKS-03A-MODEL-READY",
-        "model_backed": True,
-        "offline": True,
-        "identity": asdict(model.identity),
-        "dimension": 1024,
-        "unit_norm": norm,
-        "no_source_content_recorded": True,
-        "resource_evidence": resources,
-    }, sort_keys=True, separators=(",", ":")), flush=True)
+    print(
+        json.dumps(
+            {
+                "phase": "OKS-03A-MODEL-READY",
+                "model_backed": True,
+                "offline": True,
+                "identity": asdict(model.identity),
+                "dimension": 1024,
+                "unit_norm": norm,
+                "no_source_content_recorded": True,
+                "resource_evidence": resources,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+        flush=True,
+    )
     # The model remains resident and its process deliberately stays alive;
     # only the outer bounded runner may stop the scope.
     while True:

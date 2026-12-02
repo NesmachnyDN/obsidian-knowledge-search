@@ -1,20 +1,25 @@
 """OKS-03B pure retrieval/fail-closed tests; no fake model accepted by a live index."""
+
 from __future__ import annotations
 
-from dataclasses import replace
-import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from engine.embedding import EmbeddingUnavailable
 from engine.markdown import read_markdown
 from engine.retrieval import (
-    Predicate, RetrievalError, RetrievalIndex, PropertyValue,
-    matches_predicates, parse_typed_properties, rrf_fusion,
+    Predicate,
+    PropertyValue,
+    RetrievalError,
+    RetrievalIndex,
+    matches_predicates,
+    parse_typed_properties,
+    rrf_fusion,
 )
 from engine.scope import ScopedReader
 
@@ -27,10 +32,13 @@ class RetrievalUnitTests(unittest.TestCase):
         (self.root / "one.md").write_text(
             "---\nstatus: accepted\npriority: 7\nflag: true\nreviewed: 2026-11-22\n"
             'tags: ["infra","architecture"]\noptional: null\n---\n'
-            "# Глава 🚀\nREQ-A-42: Архитектура [[target|alias]]\n", encoding="utf-8")
+            "# Глава 🚀\nREQ-A-42: Архитектура [[target|alias]]\n",
+            encoding="utf-8",
+        )
         (self.root / "two.md").write_text(
-            "---\nstatus: proposed\npriority: 2\n---\n"
-            "# Header\nREQ-A-420: unrelated\n", encoding="utf-8")
+            "---\nstatus: proposed\npriority: 2\n---\n# Header\nREQ-A-420: unrelated\n",
+            encoding="utf-8",
+        )
         self.reader = ScopedReader(self.root)
         self.addCleanup(self.reader.close)
         self.docs = tuple(read_markdown(self.reader, p) for p in ("one.md", "two.md"))
@@ -59,13 +67,16 @@ class RetrievalUnitTests(unittest.TestCase):
         result = self.index.search("REQ-A-42", "lexical")
         evidence = result.hits[0]
         raw = (self.root / evidence.path).read_bytes()
-        self.assertEqual(raw[evidence.byte_start:evidence.byte_end].decode("utf-8"), evidence.excerpt)
+        self.assertEqual(
+            raw[evidence.byte_start : evidence.byte_end].decode("utf-8"), evidence.excerpt
+        )
         self.assertEqual(evidence.line_start, 10)
         self.assertIn("Архитектура", evidence.excerpt)
 
     def test_typed_property_filtering(self):
-        accepted = self.index.search("REQ-A-42", "lexical", predicates=(Predicate(
-            "status", "string", "accepted"),))
+        accepted = self.index.search(
+            "REQ-A-42", "lexical", predicates=(Predicate("status", "string", "accepted"),)
+        )
         self.assertEqual([e.path for e in accepted.hits], ["one.md"])
         for pred in (
             Predicate("priority", "number", 7),
@@ -76,8 +87,9 @@ class RetrievalUnitTests(unittest.TestCase):
         ):
             result = self.index.search("REQ-A-42", "lexical", predicates=(pred,))
             self.assertEqual([e.path for e in result.hits], ["one.md"])
-        mismatch = self.index.search("REQ-A-42", "lexical", predicates=(
-            Predicate("priority", "string", "7"),))
+        mismatch = self.index.search(
+            "REQ-A-42", "lexical", predicates=(Predicate("priority", "string", "7"),)
+        )
         self.assertEqual(mismatch.hits, ())
 
     def test_property_types_are_not_lossily_coerced(self):
@@ -87,26 +99,30 @@ class RetrievalUnitTests(unittest.TestCase):
         self.assertEqual(data["reviewed"], PropertyValue("reviewed", "date", "2026-11-22"))
         self.assertEqual(data["tags"], PropertyValue("tags", "list", ("infra", "architecture")))
         self.assertEqual(data["optional"], PropertyValue("optional", "null", None))
-        self.assertFalse(matches_predicates(tuple(data.values()), (
-            Predicate("priority", "boolean", True),)))
+        self.assertFalse(
+            matches_predicates(tuple(data.values()), (Predicate("priority", "boolean", True),))
+        )
         # Python's True == 1 must not collapse typed YAML/JSON list members.
         typed = (PropertyValue("mixed", "list", (1, True, "1")),)
-        self.assertTrue(matches_predicates(typed, (
-            Predicate("mixed", "list", True, "contains"),)))
-        self.assertFalse(matches_predicates(
-            (PropertyValue("mixed", "list", (1,)),),
-            (Predicate("mixed", "list", True, "contains"),)))
+        self.assertTrue(matches_predicates(typed, (Predicate("mixed", "list", True, "contains"),)))
+        self.assertFalse(
+            matches_predicates(
+                (PropertyValue("mixed", "list", (1,)),),
+                (Predicate("mixed", "list", True, "contains"),),
+            )
+        )
 
     def test_list_equality_and_membership_preserve_scalar_types(self):
         (self.root / "mixed.md").write_text(
-            '---\nflags: [1, true, 1.0, null, "1"]\n---\n# Mixed\nneedle\n',
-            encoding="utf-8")
+            '---\nflags: [1, true, 1.0, null, "1"]\n---\n# Mixed\nneedle\n', encoding="utf-8"
+        )
         doc = read_markdown(self.reader, "mixed.md")
         index = RetrievalIndex(self.reader, (doc,), None)
         self.addCleanup(index.close)
         actual = (1, True, 1.0, None, "1")
-        correct = index.search("needle", "lexical", predicates=(
-            Predicate("flags", "list", actual),))
+        correct = index.search(
+            "needle", "lexical", predicates=(Predicate("flags", "list", actual),)
+        )
         self.assertEqual([h.path for h in correct.hits], ["mixed.md"])
         for unequal in (
             (True, True, 1.0, None, "1"),
@@ -116,50 +132,77 @@ class RetrievalUnitTests(unittest.TestCase):
             (1, True, 1.0, "null", "1"),
         ):
             with self.subTest(unequal=unequal):
-                self.assertEqual(index.search("needle", "lexical", predicates=(
-                    Predicate("flags", "list", unequal),)).hits, ())
+                self.assertEqual(
+                    index.search(
+                        "needle", "lexical", predicates=(Predicate("flags", "list", unequal),)
+                    ).hits,
+                    (),
+                )
         for item in actual:
             self.assertEqual(
-                len(index.search("needle", "lexical", predicates=(
-                    Predicate("flags", "list", item, "contains"),)).hits), 1)
-        self.assertEqual(index.search("needle", "lexical", predicates=(
-            Predicate("flags", "list", False, "contains"),)).hits, ())
+                len(
+                    index.search(
+                        "needle",
+                        "lexical",
+                        predicates=(Predicate("flags", "list", item, "contains"),),
+                    ).hits
+                ),
+                1,
+            )
+        self.assertEqual(
+            index.search(
+                "needle", "lexical", predicates=(Predicate("flags", "list", False, "contains"),)
+            ).hits,
+            (),
+        )
         for invalid in (
-            ([], "eq"), ((float("nan"),), "eq"), ((float("inf"),), "eq"),
-            (({"nested": 1},), "eq"), (((1,),), "eq"),
-            (float("inf"), "contains"), ({"nested": 1}, "contains"),
+            ([], "eq"),
+            ((float("nan"),), "eq"),
+            ((float("inf"),), "eq"),
+            (({"nested": 1},), "eq"),
+            (((1,),), "eq"),
+            (float("inf"), "contains"),
+            ({"nested": 1}, "contains"),
         ):
             with self.subTest(invalid=invalid), self.assertRaises(RetrievalError):
-                index.search("needle", "lexical", predicates=(
-                    Predicate("flags", "list", invalid[0], invalid[1]),))
+                index.search(
+                    "needle",
+                    "lexical",
+                    predicates=(Predicate("flags", "list", invalid[0], invalid[1]),),
+                )
 
     def test_filters_applied_before_candidate_top_k_for_all_modes(self):
         # 70 matching sources > MAX_RESULTS=50; the only admissible file
         # ranks strictly beyond the truncated unfiltered lexical candidates.
         for i in range(70):
             (self.root / f"bulk-{i:03d}.md").write_text(
-                "---\nstatus: " + ("target" if i == 69 else "other") +
-                "\n---\n# Header\nneedle alpha\n", encoding="utf-8")
-        docs = tuple(read_markdown(self.reader, f"bulk-{i:03d}.md")
-                     for i in range(70))
+                "---\nstatus: "
+                + ("target" if i == 69 else "other")
+                + "\n---\n# Header\nneedle alpha\n",
+                encoding="utf-8",
+            )
+        docs = tuple(read_markdown(self.reader, f"bulk-{i:03d}.md") for i in range(70))
         index = RetrievalIndex(self.reader, docs, None)
         self.addCleanup(index.close)
         target = "bulk-069.md"
         self.assertEqual(len(index.lexical.search("needle", 50)), 50)
+
         # Only the ranking logic is unit-tested with injected artificial
         # vectors. This does NOT establish genuine model readiness, and the
         # constructor still rejects fabricated embedding implementations.
         class TestOnlyVector:
             def embed(self, _text):
                 return (1.0,) + (0.0,) * 1023
+
         index._model = TestOnlyVector()
-        index._vectors = {key: TestOnlyVector().embed("")
-                          for key in index._blocks}
+        index._vectors = {key: TestOnlyVector().embed("") for key in index._blocks}
         variants = (
             {"predicates": (Predicate("status", "string", "target"),)},
             {"allowed_paths": frozenset({target})},
-            {"predicates": (Predicate("status", "string", "target"),),
-             "allowed_paths": frozenset({target})},
+            {
+                "predicates": (Predicate("status", "string", "target"),),
+                "allowed_paths": frozenset({target}),
+            },
         )
         for mode in ("lexical", "dense", "hybrid"):
             for filters in variants:
@@ -193,9 +236,7 @@ class RetrievalUnitTests(unittest.TestCase):
                 return (1.0,) + (0.0,) * 1023
 
         self.index._model = TestOnlyModel()
-        self.index._vectors = {
-            key: TestOnlyModel().embed("") for key in self.index._blocks
-        }
+        self.index._vectors = {key: TestOnlyModel().embed("") for key in self.index._blocks}
         self.assertTrue(self.index.search("REQ-A-42", "dense").hits)
         self.index.lexical.db.execute("DROP TABLE lexical")
         for mode in ("lexical", "hybrid"):
@@ -233,8 +274,7 @@ class RetrievalUnitTests(unittest.TestCase):
     def test_dense_indexes_canonical_blocks_without_fts_terms(self):
         # This valid Markdown paragraph has no FTS terms. Its admission
         # must not be gated on the lexical tokenizer, even in hybrid mode.
-        (self.root / "glyph.md").write_text(
-            "---\nstatus: target\n---\n🚀\n", encoding="utf-8")
+        (self.root / "glyph.md").write_text("---\nstatus: target\n---\n🚀\n", encoding="utf-8")
         doc = read_markdown(self.reader, "glyph.md")
         index = RetrievalIndex(self.reader, (doc,), None)
         self.addCleanup(index.close)
@@ -249,15 +289,12 @@ class RetrievalUnitTests(unittest.TestCase):
         # A test-only vector exercises ranking/scope/provenance; a fake
         # model is still rejected by RetrievalIndex's constructor.
         index._model = TestOnlyVector()
-        index._vectors = {
-            key: TestOnlyVector().embed("") for key in index._blocks
-        }
+        index._vectors = {key: TestOnlyVector().embed("") for key in index._blocks}
         allowed = frozenset({"glyph.md"})
         predicate = (Predicate("status", "string", "target"),)
         for mode in ("dense", "hybrid"):
             with self.subTest(mode=mode):
-                result = index.search(
-                    "rocket", mode, allowed_paths=allowed, predicates=predicate)
+                result = index.search("rocket", mode, allowed_paths=allowed, predicates=predicate)
                 self.assertEqual(result.status, "ok")
                 self.assertEqual(result.executed_mode, mode)
                 self.assertEqual(len(result.hits), 1)
@@ -267,21 +304,26 @@ class RetrievalUnitTests(unittest.TestCase):
                 self.assertEqual(hit.dense_rank, 1)
                 self.assertIsNone(hit.lexical_rank)
                 self.assertEqual(
-                    (self.root / hit.path).read_bytes()[
-                        hit.byte_start:hit.byte_end].decode("utf-8"),
-                    hit.excerpt)
-                self.assertEqual(index.search(
-                    "rocket", mode, allowed_paths=frozenset()).hits, ())
-                self.assertEqual(index.search(
-                    "rocket", mode,
-                    predicates=(Predicate("status", "string", "other"),)).hits,
-                    ())
+                    (self.root / hit.path)
+                    .read_bytes()[hit.byte_start : hit.byte_end]
+                    .decode("utf-8"),
+                    hit.excerpt,
+                )
+                self.assertEqual(index.search("rocket", mode, allowed_paths=frozenset()).hits, ())
+                self.assertEqual(
+                    index.search(
+                        "rocket", mode, predicates=(Predicate("status", "string", "other"),)
+                    ).hits,
+                    (),
+                )
         (self.root / "glyph.md").write_text("changed", encoding="utf-8")
         for mode in ("dense", "hybrid"):
             self.assertEqual(index.search("rocket", mode).hits, ())
 
     def test_source_mutation_rename_delete_suppressed_immediately(self):
-        (self.root / "one.md").write_text("# changed\nREQ-A-42: no longer current", encoding="utf-8")
+        (self.root / "one.md").write_text(
+            "# changed\nREQ-A-42: no longer current", encoding="utf-8"
+        )
         self.assertEqual(self.index.search("REQ-A-42", "lexical").hits, ())
         (self.root / "two.md").rename(self.root / "two-renamed.md")
         self.assertEqual(self.index.search("REQ-A-420", "lexical").hits, ())
@@ -312,8 +354,13 @@ class RetrievalUnitTests(unittest.TestCase):
             RetrievalIndex(self.reader, self.docs, None)
 
     def test_reject_forged_source_before_generation_commit(self):
-        forged = replace(self.docs[0], blocks=(replace(
-            self.docs[0].blocks[-1], text="INVENTED EVIDENCE"), *self.docs[0].blocks[:-1]))
+        forged = replace(
+            self.docs[0],
+            blocks=(
+                replace(self.docs[0].blocks[-1], text="INVENTED EVIDENCE"),
+                *self.docs[0].blocks[:-1],
+            ),
+        )
         with self.assertRaises((ValueError, RetrievalError)):
             RetrievalIndex(self.reader, (forged,), None)
 
@@ -321,8 +368,10 @@ class RetrievalUnitTests(unittest.TestCase):
         # This stub does NOT produce a production index or count toward CAP-04/05.
         class Fake:
             identity = object()
+
             def embed(self, text):
                 return [0.0] * 1024
+
         with self.assertRaises(RetrievalError) as raised:
             RetrievalIndex(self.reader, self.docs, Fake())
         self.assertEqual(raised.exception.code, "MODEL_INCOMPATIBLE")

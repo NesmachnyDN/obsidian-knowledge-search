@@ -9,7 +9,10 @@ const FILE = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 /** Same descriptor-anchored, no-follow and bounded-read pattern as BoundedVaultReader.
  * JSONL artifacts are not Markdown and need a separate (larger) benchmark byte cap. */
-export async function readOpenedArtifact(handle: FileHandle, anchoredPath: string): Promise<Buffer> {
+export async function readOpenedArtifact(
+  handle: FileHandle,
+  anchoredPath: string,
+): Promise<Buffer> {
   const before = await handle.stat({ bigint: true });
   if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(MAX_ARTIFACT))
     throw Error('CORPUS_FILE_INVALID');
@@ -23,16 +26,28 @@ export async function readOpenedArtifact(handle: FileHandle, anchoredPath: strin
   if (count > MAX_ARTIFACT) throw Error('CORPUS_FILE_LIMIT');
   const after = await handle.stat({ bigint: true });
   const current = await lstat(anchoredPath, { bigint: true });
-  if (!current.isFile() || after.nlink !== 1n || current.nlink !== 1n ||
-      before.size !== BigInt(count) || after.size !== before.size ||
-      after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs ||
-      current.ino !== before.ino || current.dev !== before.dev ||
-      current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs)
+  if (
+    !current.isFile() ||
+    after.nlink !== 1n ||
+    current.nlink !== 1n ||
+    before.size !== BigInt(count) ||
+    after.size !== before.size ||
+    after.mtimeNs !== before.mtimeNs ||
+    after.ctimeNs !== before.ctimeNs ||
+    current.ino !== before.ino ||
+    current.dev !== before.dev ||
+    current.mtimeNs !== before.mtimeNs ||
+    current.ctimeNs !== before.ctimeNs
+  )
     throw Error('CORPUS_FILE_CHANGED');
   return bytes.subarray(0, count);
 }
 
-export async function readArtifact(root: string, name: string, expectedDigest?: string): Promise<Buffer> {
+export async function readArtifact(
+  root: string,
+  name: string,
+  expectedDigest?: string,
+): Promise<Buffer> {
   if (!/^[a-z]+\.jsonl?$/.test(name)) throw Error('CORPUS_FILE_INVALID');
   let directory: FileHandle | undefined;
   let handle: FileHandle | undefined;
@@ -51,6 +66,10 @@ export async function readArtifact(root: string, name: string, expectedDigest?: 
       throw Error('CORPUS_DIGEST_MISMATCH');
     return raw;
   } finally {
-    try { await handle?.close(); } finally { await directory?.close(); }
+    try {
+      await handle?.close();
+    } finally {
+      await directory?.close();
+    }
   }
 }

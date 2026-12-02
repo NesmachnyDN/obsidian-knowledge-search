@@ -1,15 +1,17 @@
 """Losslessly publish the guarded 03B frozen corpus trial as navigable case evidence."""
+
 from __future__ import annotations
 
 import argparse
-from hashlib import sha256
 import json
-from pathlib import Path
 import sys
+from hashlib import sha256
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from benchmarks.corpus_v1 import ROOT as CORPUS, validate
+from benchmarks.corpus_v1 import ROOT as CORPUS
+from benchmarks.corpus_v1 import validate
 from benchmarks.lexical_metrics import summarize
 
 MODES = ("lexical", "dense", "hybrid")
@@ -23,13 +25,19 @@ def materialize(source: Path, summary_file: Path, cases_file: Path) -> None:
     if summary_file.exists() or cases_file.exists():
         raise ValueError("refuse to overwrite frozen evidence")
     raw = json.loads(source.read_text(encoding="utf-8"))
-    if (raw.get("phase") != "OKS-03B" or raw.get("model_backed") is not True
-            or raw.get("no_fake_embedding") is not True
-            or set(raw.get("split_metrics", {})) != set(SPLITS)):
+    if (
+        raw.get("phase") != "OKS-03B"
+        or raw.get("model_backed") is not True
+        or raw.get("no_fake_embedding") is not True
+        or set(raw.get("split_metrics", {})) != set(SPLITS)
+    ):
         raise ValueError("not a valid real-model 03B source")
     manifest, _ = validate()
     for name in ("tuning", "held_out"):
-        if raw.get("judgment_sha256", {}).get(name + ".json") != manifest["judgments"][name + ".json"]:
+        if (
+            raw.get("judgment_sha256", {}).get(name + ".json")
+            != manifest["judgments"][name + ".json"]
+        ):
             raise ValueError("judgments changed")
     cases = []
     summaries = {}
@@ -47,8 +55,10 @@ def materialize(source: Path, summary_file: Path, cases_file: Path) -> None:
             summaries[split][mode] = {"summary": recalculated}
             for row in rows:
                 cases.append({"split": split, "mode": mode, **row})
-    content = "".join(json.dumps(case, ensure_ascii=False, sort_keys=True,
-                                 separators=(",", ":")) + "\n" for case in cases)
+    content = "".join(
+        json.dumps(case, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+        for case in cases
+    )
     digest = sha256(content.encode()).hexdigest()
     summary = {
         **{key: value for key, value in raw.items() if key != "split_metrics"},
@@ -58,8 +68,9 @@ def materialize(source: Path, summary_file: Path, cases_file: Path) -> None:
         "case_stream_sha256": digest,
     }
     cases_file.write_text(content, encoding="utf-8")
-    summary_file.write_text(json.dumps(summary, sort_keys=True,
-                                       ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    summary_file.write_text(
+        json.dumps(summary, sort_keys=True, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     loaded = [json.loads(line) for line in cases_file.read_text().splitlines()]
     if loaded != cases or sha256(cases_file.read_bytes()).hexdigest() != digest:
         raise ValueError("lossy benchmark evidence publication")

@@ -1,4 +1,5 @@
 """Verified, tokenizer-only BGE-M3 input accounting. No model or network loading."""
+
 from __future__ import annotations
 
 import hashlib
@@ -31,10 +32,12 @@ def verify_snapshot(snapshot: Path) -> dict:
         if digest != expected["sha256"]:
             raise TokenBudgetError("tokenizer artifact checksum mismatch: " + name)
     config = json.loads((snapshot / "tokenizer_config.json").read_text())
-    if (config.get("model_max_length") != manifest["model_max_length"]
-            or config.get("tokenizer_class") != manifest["tokenizer_class"]
-            or config.get("cls_token") != manifest["cls_token"]
-            or config.get("sep_token") != manifest["sep_token"]):
+    if (
+        config.get("model_max_length") != manifest["model_max_length"]
+        or config.get("tokenizer_class") != manifest["tokenizer_class"]
+        or config.get("cls_token") != manifest["cls_token"]
+        or config.get("sep_token") != manifest["sep_token"]
+    ):
         raise TokenBudgetError("tokenizer configuration drift")
     readme = (snapshot / "README.md").read_text()
     if "license: mit" not in readme.lower().split("---", 2)[1]:
@@ -73,8 +76,13 @@ class ExactTokenizer:
         sample = self._raw.encode("Проверка ID-7", add_special_tokens=True)
         bos = self._raw.token_to_id(manifest["cls_token"])
         eos = self._raw.token_to_id(manifest["sep_token"])
-        if (bos is None or eos is None or not sample.ids
-                or sample.ids[0] != bos or sample.ids[-1] != eos):
+        if (
+            bos is None
+            or eos is None
+            or not sample.ids
+            or sample.ids[0] != bos
+            or sample.ids[-1] != eos
+        ):
             raise TokenBudgetError("tokenizer special-token policy mismatch")
 
     def count(self, text: str) -> int:
@@ -84,12 +92,16 @@ class ExactTokenizer:
 
     def pieces(self, text: str) -> tuple[tuple[int, int], ...]:
         """Return exact original-text Unicode offsets, without special-token spans."""
-        return tuple((start, end) for start, end in
-                     self._raw.encode(text, add_special_tokens=False).offsets
-                     if end > start)
+        return tuple(
+            (start, end)
+            for start, end in self._raw.encode(text, add_special_tokens=False).offsets
+            if end > start
+        )
 
 
-def serialize_text(headings: tuple[str, ...], original: str, *, literal_prefix: str = "") -> tuple[str, str]:
+def serialize_text(
+    headings: tuple[str, ...], original: str, *, literal_prefix: str = ""
+) -> tuple[str, str]:
     """Original content is not changed; derived headings/prefix stay separate."""
     prefix = literal_prefix + ("\n".join(headings) + "\n" if headings else "")
     return prefix + original, prefix

@@ -37,7 +37,9 @@ test('canonical original version proof is exact, immutable and root/path-bound',
     const other = await BoundedVaultReader.open(join(root, 'other'), () => ['moved.md']);
     assert.notEqual((await other.readVersionProof('moved.md')).versionId, moved.versionId);
     await assert.rejects(reader.readVersionProof('note.md'));
-  } finally { await rm(root, { recursive: true, force: true }); }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 test('canonical original version proof refuses links, non-original paths, and oversized files', async () => {
   const root = await mkdtemp(join(tmpdir(), 'oks-original-denial-'));
@@ -48,48 +50,71 @@ test('canonical original version proof refuses links, non-original paths, and ov
     await writeFile(join(root, 'large.md'), Buffer.alloc(BOUNDS.fileBytes + 1));
     await mkdir(join(root, 'directory.md'));
     const reader = await BoundedVaultReader.open(root, () => []);
-    for (const path of ['alias.md', 'hard.md', 'original.md', '../note.md', 'directory.md', 'large.md'])
+    for (const path of [
+      'alias.md',
+      'hard.md',
+      'original.md',
+      '../note.md',
+      'directory.md',
+      'large.md',
+    ])
       await assert.rejects(reader.readVersionProof(path), { code: 'SOURCE_REJECTED' });
-  } finally { await rm(root, { recursive: true, force: true }); }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 const fs = require('node:fs/promises') as typeof import('node:fs/promises');
 
-test('original reader denies ancestor move and symlink substitution after descriptor open', async t => {
-  for (const proof of ['bytes', 'version', 'lifecycle'] as const) for (const duringRewalk of [false, true]) {
-    const base = await mkdtemp(join(tmpdir(), 'oks-original-ancestor-race-'));
-    const root = join(base, 'vault');
-    const nested = join(root, 'nested');
-    const outside = join(base, 'outside');
-    try {
-      await mkdir(nested, { recursive: true });
-      await writeFile(join(nested, 'note.md'), 'original');
-      const reader = await BoundedVaultReader.open(root, () => ['nested/note.md']);
-      const original = fs.open;
-      let substituted = false;
-      let parentOpens = 0;
-      const mock = t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
-        const handle = await original(...args);
-        const path = String(args[0]);
-        if (path.endsWith('/nested')) parentOpens++;
-        if (!substituted && (duringRewalk ? path.endsWith('/nested') && parentOpens === 2 : path.endsWith('/note.md'))) {
-          substituted = true;
-          try {
-            await rename(nested, outside);
-            await symlink(outside, nested);
-          } catch (error) {
-            await handle.close();
-            throw error;
-          }
-        }
-        return handle;
-      });
+test('original reader denies ancestor move and symlink substitution after descriptor open', async (t) => {
+  for (const proof of ['bytes', 'version', 'lifecycle'] as const)
+    for (const duringRewalk of [false, true]) {
+      const base = await mkdtemp(join(tmpdir(), 'oks-original-ancestor-race-'));
+      const root = join(base, 'vault');
+      const nested = join(root, 'nested');
+      const outside = join(base, 'outside');
       try {
-        const read = proof==='version' ? reader.readVersionProof('nested/note.md')
-          : proof==='lifecycle' ? reader.readLifecycleProof('nested/note.md') : reader.read('nested/note.md');
-        await assert.rejects(read, { code: duringRewalk ? 'SOURCE_CHANGED' : 'SOURCE_REJECTED' });
-        assert.equal(substituted, true);
-      } finally { mock.mock.restore(); }
-    } finally { await rm(base, { recursive: true, force: true }); }
-  }
+        await mkdir(nested, { recursive: true });
+        await writeFile(join(nested, 'note.md'), 'original');
+        const reader = await BoundedVaultReader.open(root, () => ['nested/note.md']);
+        const original = fs.open;
+        let substituted = false;
+        let parentOpens = 0;
+        const mock = t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+          const handle = await original(...args);
+          const path = String(args[0]);
+          if (path.endsWith('/nested')) parentOpens++;
+          if (
+            !substituted &&
+            (duringRewalk
+              ? path.endsWith('/nested') && parentOpens === 2
+              : path.endsWith('/note.md'))
+          ) {
+            substituted = true;
+            try {
+              await rename(nested, outside);
+              await symlink(outside, nested);
+            } catch (error) {
+              await handle.close();
+              throw error;
+            }
+          }
+          return handle;
+        });
+        try {
+          const read =
+            proof === 'version'
+              ? reader.readVersionProof('nested/note.md')
+              : proof === 'lifecycle'
+                ? reader.readLifecycleProof('nested/note.md')
+                : reader.read('nested/note.md');
+          await assert.rejects(read, { code: duringRewalk ? 'SOURCE_CHANGED' : 'SOURCE_REJECTED' });
+          assert.equal(substituted, true);
+        } finally {
+          mock.mock.restore();
+        }
+      } finally {
+        await rm(base, { recursive: true, force: true });
+      }
+    }
 });

@@ -1,13 +1,13 @@
 """Linux descriptor-relative bounded read under a caller-trusted root."""
+
 from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path
 import stat
 import sys
 from dataclasses import dataclass
-
+from pathlib import Path
 
 # This is only a reader hard stop.  Each source-only caller must request its
 # selected profile's smaller finite limit (see document_limits.source_bytes).
@@ -16,13 +16,12 @@ MAX_SOURCE_BYTES = 64 * 1024 * 1024
 
 def open_directory(root: Path) -> int:
     """Anchor every ancestor without following symlinks."""
-    if not root.is_absolute() or '..' in root.parts:
-        raise ValueError('noncanonical root')
-    current = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    if not root.is_absolute() or ".." in root.parts:
+        raise ValueError("noncanonical root")
+    current = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
         for part in root.parts[1:]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                            dir_fd=current)
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
             old, current = current, child
             os.close(old)
         result, current = current, None
@@ -48,13 +47,16 @@ class Source:
 
 
 class ScopedReader:
-    def __init__(self, root: Path, ignored: frozenset[str] = frozenset({'.git', '.obsidian'})):
-        if (sys.platform != 'linux' or os.open not in os.supports_dir_fd
-                or not hasattr(os, 'O_NOFOLLOW')):
-            raise OSError('unsupported descriptor filesystem interface')
+    def __init__(self, root: Path, ignored: frozenset[str] = frozenset({".git", ".obsidian"})):
+        if (
+            sys.platform != "linux"
+            or os.open not in os.supports_dir_fd
+            or not hasattr(os, "O_NOFOLLOW")
+        ):
+            raise OSError("unsupported descriptor filesystem interface")
         # Root is explicitly trusted, but its spelling and all ancestors must be canonical.
         if not root.is_absolute() or str(root.resolve(strict=True)) != str(root):
-            raise ValueError('noncanonical root')
+            raise ValueError("noncanonical root")
         self.root = root
         self.fd = open_directory(root)
         info = os.fstat(self.fd)
@@ -64,18 +66,22 @@ class ScopedReader:
 
     def read(self, relative: str, maximum: int = 8192) -> Source:
         if self.fd is None:
-            raise ValueError('reader closed')
+            raise ValueError("reader closed")
         if root_identity(self.root) != self.identity:
-            raise ValueError('stale root')
-        if (type(relative) is not str or len(relative.encode('utf-8')) > 1024
-                or '\\' in relative or '\x00' in relative
-                or any(p in ('', '.', '..') or p in self.ignored for p in relative.split('/'))):
-            raise ValueError('scope path')
+            raise ValueError("stale root")
+        if (
+            type(relative) is not str
+            or len(relative.encode("utf-8")) > 1024
+            or "\\" in relative
+            or "\x00" in relative
+            or any(p in ("", ".", "..") or p in self.ignored for p in relative.split("/"))
+        ):
+            raise ValueError("scope path")
         if type(maximum) is not int or not 1 <= maximum <= MAX_SOURCE_BYTES:
-            raise ValueError('read bound')
+            raise ValueError("read bound")
         current = os.dup(self.fd)
         try:
-            parts = relative.split('/')
+            parts = relative.split("/")
             for index, part in enumerate(parts):
                 flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
                 if index < len(parts) - 1:
@@ -84,10 +90,10 @@ class ScopedReader:
                 os.close(current)
                 current = child
                 if os.fstat(current).st_dev != self.device:
-                    raise ValueError('cross-device source unsupported')
+                    raise ValueError("cross-device source unsupported")
             before = os.fstat(current)
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > maximum:
-                raise ValueError('nonregular or oversize source')
+                raise ValueError("nonregular or oversize source")
             data = bytearray()
             while len(data) <= maximum:
                 block = os.read(current, maximum + 1 - len(data))
@@ -95,9 +101,16 @@ class ScopedReader:
                     break
                 data.extend(block)
             after = os.fstat(current)
-            stamp = lambda s: (s.st_dev, s.st_ino, s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+            stamp = lambda s: (
+                s.st_dev,
+                s.st_ino,
+                s.st_nlink,
+                s.st_size,
+                s.st_mtime_ns,
+                s.st_ctime_ns,
+            )
             if len(data) > maximum or stamp(before) != stamp(after):
-                raise ValueError('source changed or oversize')
+                raise ValueError("source changed or oversize")
             # Re-walk from the anchored root: renamed/replaced path components
             # must not make detached bytes appear current.
             check = os.dup(self.fd)
@@ -109,9 +122,11 @@ class ScopedReader:
                     child = os.open(part, flags, dir_fd=check)
                     old, check = check, child
                     os.close(old)
-                if (stamp(os.fstat(check)) != stamp(after)
-                        or root_identity(self.root) != self.identity):
-                    raise ValueError('stale source path')
+                if (
+                    stamp(os.fstat(check)) != stamp(after)
+                    or root_identity(self.root) != self.identity
+                ):
+                    raise ValueError("stale source path")
             finally:
                 os.close(check)
             return Source(bytes(data), hashlib.sha256(data).hexdigest())

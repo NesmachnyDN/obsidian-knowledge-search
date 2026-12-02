@@ -1,7 +1,30 @@
 import { Setting, getLanguage } from 'obsidian';
-import { translateSettings } from './settings-i18n';
+import {
+  translateSettings,
+  formatSettings,
+  localizeSettingsState,
+  type SettingsDisplayState,
+} from './settings-i18n';
 
-const t = (source: string): string => translateSettings(source, getLanguage());
+export const t = (source: string): string => translateSettings(source, getLanguage());
+export const f = (source: string, values: Record<string, string | number>): string =>
+  formatSettings(source, values, getLanguage());
+export const st = (state?: SettingsDisplayState): string =>
+  localizeSettingsState(state, getLanguage());
+
+export const heading = (root: HTMLElement, name: string): HTMLElement => {
+  const section = root.createEl('section');
+  section.setAttribute('aria-label', t(name));
+  section.createEl('h3', { text: t(name) });
+  return section;
+};
+
+export const settingsAlert = (root: HTMLElement): HTMLElement => {
+  const error = root.createEl('p');
+  error.setAttribute('role', 'alert');
+  error.setAttribute('aria-live', 'polite');
+  return error;
+};
 
 // Scope all overrides to OKS. Settings can live in a separate Electron document.
 const layout = `
@@ -70,32 +93,81 @@ export function applySettingsLayout(root: HTMLElement, surface = false): void {
 
 /** Use only the Settings document; never the global main-window document. */
 export function restoreSettingsFocus(root: HTMLElement, key: string): void {
-  const target = [...root.querySelectorAll<HTMLElement>('[data-oks-focus]')]
-    .find(el => el.dataset.oksFocus === key);
+  const target = [...root.querySelectorAll<HTMLElement>('[data-oks-focus]')].find(
+    (el) => el.dataset.oksFocus === key,
+  );
   target?.focus();
 }
 
-export function settingsDisclosure(parent: HTMLElement, openEditors: Set<string>,
-  key: string, title: string, openLabel: string, onOpen: () => void, onClose?: () => void):
-  { form: HTMLElement; open: () => void } {
+export function settingsDisclosure(
+  parent: HTMLElement,
+  openEditors: Set<string>,
+  key: string,
+  title: string,
+  openLabel: string,
+  onOpen: () => void,
+  onClose?: () => void,
+): { form: HTMLElement; open: () => void } {
   // The opener must precede the form in DOM order. Native Tab enters it next.
   const row = new Setting(parent).setName(t(title));
   const form = parent.createEl('div');
   form.id = 'oks-settings-editor-' + key;
   let opener: HTMLButtonElement;
   const setOpen = (open: boolean): void => {
-    if (open) { openEditors.add(key); onOpen(); }
-    else { openEditors.delete(key); onClose?.(); }
+    if (open) {
+      openEditors.add(key);
+      onOpen();
+    } else {
+      openEditors.delete(key);
+      onClose?.();
+    }
     form.hidden = !open;
     opener.setAttribute('aria-expanded', String(open));
     opener.textContent = t(open ? 'Close editor' : openLabel);
   };
-  row.addButton(button => {
+  row.addButton((button) => {
     opener = button.buttonEl;
     opener.dataset.oksFocus = key;
     opener.setAttribute('aria-controls', form.id);
     setOpen(openEditors.has(key));
     button.onClick(() => setOpen(form.hidden === true));
   });
-  return { form, open: () => { setOpen(true); opener.focus(); } };
+  return {
+    form,
+    open: () => {
+      setOpen(true);
+      opener.focus();
+    },
+  };
+}
+
+export function draftTextRow(
+  form: HTMLElement,
+  label: string,
+  value: string,
+  change: (value: string) => void,
+): HTMLElement {
+  return new Setting(form).setName(t(label)).addText((text) => {
+    text.inputEl.setAttribute('aria-label', t(label));
+    return text.setValue(value).onChange(change);
+  }).settingEl;
+}
+
+export function setRowsVisible(rows: readonly HTMLElement[], visible: boolean): void {
+  for (const row of rows) row.hidden = !visible;
+}
+
+/** The trusted interpreter and entry fields share presentation, not validation. */
+export function draftPathRows(
+  form: HTMLElement,
+  draft: { interpreter: string; entry: string },
+  labels: readonly [string, string],
+  changed: () => void,
+): HTMLElement[] {
+  return (['interpreter', 'entry'] as const).map((key, index) =>
+    draftTextRow(form, labels[index]!, draft[key], (value) => {
+      draft[key] = value;
+      changed();
+    }),
+  );
 }

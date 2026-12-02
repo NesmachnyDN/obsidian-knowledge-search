@@ -5,7 +5,6 @@ import {
   StandaloneError,
   hash,
   generationId,
-  makeGeneration,
   validPath,
   validDocumentPath,
   markdownGeneration,
@@ -14,21 +13,18 @@ import {
   type SearchRequest,
   type SearchResponse,
   type EvidenceHit,
-  type SourceVersion,
 } from './contracts';
 import type { AttachmentPort } from './attachment-port';
-import { attachmentRoute, type AttachmentAuthority } from './attachment-extraction';
+import type { AttachmentAuthority } from './attachment-extraction';
 import {
   collectAttachmentCards,
   filterAttachmentCards,
   verifyAttachmentCard,
-  MAX_LINKED_CARDS,
-  type AttachmentLinkResolver,
   type AttachmentCardRef,
+  type AttachmentLinkResolver,
 } from './attachment-cards';
 import { containsLocator, verifyOriginalRange } from './selection-range';
 import { freezeScope, parseScopeSelector, resolveScope, type ScopedSearch } from './chat-scope';
-import { metadataAnchor } from './metadata';
 import { verifySpan } from './evidence-verification';
 import type { MarkdownParser, PolicyMetadataParser } from './worker';
 import {
@@ -38,16 +34,12 @@ import {
 } from '../ai/processing-policy';
 import { ProviderFailure, type CallContext } from '../ai/contracts';
 import { captureCallContext, deadlineFailure } from '../ai/active-deadline';
-import { MARKDOWN_PROFILE, type PolicyMetadataProof } from './shared';
+import { type PolicyMetadataProof } from './shared';
 import { verifiedOriginalDigest, type SourceProvider } from './source';
 import type { GenerationStore } from './storage';
 import {
   SegmentedGenerationStore,
-  mixedBlockCount,
   segmentedAttachment,
-  segmentedGenerationId,
-  type MixedInput,
-  type MixedDocument,
   type SegmentedGeneration,
 } from './segmented-generation';
 import {
@@ -79,44 +71,25 @@ import {
   type LocalGraphLease,
   type LocalGraphResult,
 } from './graph-retrieval';
+import { loadedStatus, projectEngineState } from './engine-state';
+import { lexicalCompletion, projectLexicalResponse, searchInventoryDrift } from './search-response';
+import {
+  ReconciliationInventory,
+  auditExistingSources,
+  currentProjection,
+} from './reconciliation-inventory';
+import { extractReconciliationTargets } from './reconciliation-extraction';
+import { planReconciliationPublication } from './reconciliation-publication';
+import { collectVerifiedEvidence, finalizeEvidenceHits } from './search-evidence';
+import { captureDenseCorpus as captureDenseCorpusLease } from './dense-corpus';
 
-function loadedStatus(
-  excluded: boolean,
-  hasGeneration: boolean,
-  error: string | null,
-  loadError: string | null,
-  recovered: boolean,
-): EngineState['status'] {
-  if (excluded) return 'initializing';
-  if (!hasGeneration && error) return 'failed';
-  if (loadError || recovered) return 'degraded';
-  return hasGeneration ? 'ready' : 'initializing';
-}
-function currentProjection(
-  document: Pick<SourceVersion, 'sourceType' | 'profileId'> | undefined,
-): boolean {
-  return (
-    !!document && (document.sourceType !== 'markdown' || document.profileId === MARKDOWN_PROFILE)
-  );
-}
-function reusableProjection(
-  document: Pick<SourceVersion, 'sourceType' | 'profileId' | 'sha256'> | undefined,
-  digest: string | null,
-): boolean {
-  return !!document && document.sha256 === digest && currentProjection(document);
-}
 export type {
   AttachmentCoverage,
   EngineState,
   SelectedCorpus,
   ChatScopeLease,
 } from './engine-contracts';
-import type {
-  AttachmentCoverage,
-  EngineState,
-  SelectedCorpus,
-  ChatScopeLease,
-} from './engine-contracts';
+import type { EngineState, SelectedCorpus, ChatScopeLease } from './engine-contracts';
 
 // Query-driven bounded audit; no recurring timer or hidden background scanner.
 // Every search checks the complete path catalog and lstat-based version hints.
@@ -240,60 +213,21 @@ export class StandaloneEngine {
     this.graphRevision++;
     this.graphCache = null;
   }
-  private attachmentCoverage(): AttachmentCoverage {
-    const counts = () => ({
-      ok: 0,
-      partial: 0,
-      empty: 0,
-      failed: 0,
-      unsupported: 0,
-      unavailable: 0,
-    });
-    const result: AttachmentCoverage = {
-      pdf: counts(),
-      docx: counts(),
-      xlsx: counts(),
-      pptx: counts(),
-      archimate: counts(),
-      csv: counts(),
-      txt: counts(),
-      ocr: 'unavailable',
-    };
-    for (const doc of this.generation?.documents ?? []) {
-      if (doc.sourceType !== 'markdown') result[doc.sourceType][doc.extractionStatus]++;
-    }
-    if (!this.scopeRetired)
-      for (const path of this.unavailableAttachments) {
-        const format = attachmentRoute(path)?.sourceType;
-        if (!format) continue;
-        result[format].unavailable++;
-      }
-    return result;
-  }
   private recordState(status: EngineState['status'], error: string | null): void {
     if (this.scopeRetired) {
       status = 'unavailable';
       error = 'SEARCH_SCOPE_INVALID';
     }
     if (status !== 'ready') this.retireGraph();
-    this.state = {
+    this.state = projectEngineState({
       status,
       error,
       maintenanceWarning: this.maintenanceWarning,
-      generationId: this.generation?.generationId ?? null,
-      sources: this.generation?.documents.length ?? 0,
-      records:
-        this.generation?.documents.reduce(
-          (n, d) =>
-            n +
-            (segmentedAttachment(d)
-              ? d.blockCount
-              : d.blocks.filter((b) => b.terms.length > 0).length),
-          0,
-        ) ?? 0,
+      generation: this.generation,
       busy: this.work !== null,
-      ...(this.attachments ? { attachmentCoverage: this.attachmentCoverage() } : {}),
-    };
+      scopeRetired: this.scopeRetired,
+      unavailableAttachments: this.attachments ? this.unavailableAttachments : undefined,
+    });
   }
   /** Reuse the source owner's immutable predicate, including for recovered data. */
   private generationAllowed(generation: IndexGeneration | SegmentedGeneration): boolean {
@@ -1163,13 +1097,11 @@ export class StandaloneEngine {
       const beforeHints = await this.provider.versionHints(paths);
       this.requireScope();
       if (this.reconciliationRetired(revision)) return;
-      const live = new Set(paths);
-      const prior = new Map<string, MixedInput>(
-        (this.generation?.documents ?? []).map((doc) => [doc.sourceId, doc as MixedInput]),
+      const draft = new ReconciliationInventory(
+        paths,
+        this.generation?.documents ?? [],
+        unavailable,
       );
-      for (const path of [...prior.keys()]) if (!live.has(path)) prior.delete(path);
-      for (const path of unavailable) if (!live.has(path)) unavailable.delete(path);
-      let blocks = [...prior.values()].reduce((count, doc) => count + mixedBlockCount(doc), 0);
       // A periodic full-content audit must still authenticate every source at
       // the accepted 30-second query-driven boundary.  Reading a multi-GiB real
       // corpus serially made that safety check occupy a large fraction of active
@@ -1177,120 +1109,41 @@ export class StandaloneEngine {
       // Only changed/new sources enter the parse/extraction path below.  This is
       // not sampling: every admitted path is byte-read and compared with its
       // authenticated generation before verifiedAt advances.
-      let fullChanged: Set<string> | null = null,
-        fullUnchanged = 0;
-      if (full && this.generation) {
-        fullChanged = new Set<string>();
-        const auditConcurrency = 4;
-        for (let offset = 0; offset < paths.length; offset += auditConcurrency) {
-          this.requireScope();
-          const batch = paths.slice(offset, offset + auditConcurrency);
-          const observed = await Promise.all(
-            batch.map(async (path) => {
-              this.requireScope();
-              const previous = prior.get(path);
-              try {
-                const bytes = await this.provider.read(path);
-                return { path, previous, digest: hash(bytes), error: null as unknown };
-              } catch (error) {
-                return { path, previous, digest: null, error };
-              }
-            }),
-          );
-          this.requireScope();
-          if (this.reconciliationRetired(revision)) return;
-          for (const item of observed) {
-            if (item.error) {
-              if (!this.attachments || validPath(item.path)) throw item.error;
-              if (item.previous) blocks -= mixedBlockCount(item.previous);
-              prior.delete(item.path);
-              unavailable.add(item.path);
-              continue;
-            }
-            if (!reusableProjection(item.previous, item.digest)) fullChanged.add(item.path);
-            else fullUnchanged++;
-          }
-          // provider.read() is already asynchronous; do not introduce an extra
-          // physical lifecycle yield before the existing parse/publication cuts.
-          this.requireScope();
-          if (this.reconciliationRetired(revision)) return;
-        }
-      }
-      const targets = full
-        ? fullChanged
-          ? [...fullChanged]
-          : paths
-        : paths.filter((path) => {
-            const previous = prior.get(path);
-            return changes.has(path) || !currentProjection(previous);
-          });
+      const audit =
+        full && this.generation
+          ? await auditExistingSources(paths, draft, {
+              provider: this.provider,
+              requireScope: () => this.requireScope(),
+              retired: () => this.reconciliationRetired(revision),
+              attachmentsEnabled: !!this.attachments,
+            })
+          : undefined;
+      if (audit === null || this.reconciliationRetired(revision)) return;
+      const targets = draft.targets(paths, full, changes, audit?.changed);
       // Sources parsed in this run need a second byte check before publication.
       // Reused authenticated versions were already byte-verified above; the
       // before/after version-hint fence detects ordinary concurrent drift, while
       // query-time verification and the periodic full audit preserve stale-hit
       // suppression without rereading the entire corpus for one-source updates.
-      const reverify = new Set<string>();
-      for (const path of targets) {
-        if (this.reconciliationRetired(revision)) return;
-        const previous = prior.get(path);
-        this.requireScope();
-        let bytes: Uint8Array;
-        try {
-          bytes = await this.provider.read(path);
-        } catch (error) {
-          this.requireScope();
-          if (!active()) return;
-          if (!this.attachments || validPath(path)) throw error;
-          if (previous) blocks -= mixedBlockCount(previous);
-          prior.delete(path);
-          unavailable.add(path);
-          continue;
-        }
-        this.requireScope();
-        if (previous && reusableProjection(previous, hash(bytes))) {
-          await this.yieldJob();
-          this.requireScope();
-          continue; // Full audit reuses unchanged, already authenticated documents.
-        }
-        if (previous) blocks -= mixedBlockCount(previous);
-        let doc: MixedInput;
-        if (validPath(path)) doc = await this.parser.parse(path, bytes, this.provider.rootId);
-        else {
-          if (!this.attachments || !run) throw new StandaloneError('CAPABILITY_UNAVAILABLE');
-          if (!active()) return;
-          try {
-            doc = await this.attachments.parse(path, bytes, authority, run.signal);
-          } catch {
-            this.requireScope();
-            if (!active()) return;
-            prior.delete(path);
-            unavailable.add(path);
-            continue;
-          }
-          if (!active()) return;
-          if (
-            doc.sourceId !== path ||
-            doc.sha256 !== hash(bytes) ||
-            doc.scopeId !== this.provider.rootId
-          )
-            throw new StandaloneError('EVIDENCE_INCOMPLETE');
-          if (this.segmentedStore) doc = await this.segmentedStore.stageAttachment(doc);
-        }
-        unavailable.delete(path);
-        this.requireScope();
-        blocks += mixedBlockCount(doc);
-        if (blocks > (this.attachments ? BOUNDS.practicalBlocks : BOUNDS.markdownBlocks))
-          throw new StandaloneError('INDEX_LIMIT');
-        prior.set(path, doc);
-        reverify.add(path);
-        await this.yieldJob(); // bounded per-source cooperative scheduling
-        this.requireScope();
-      }
+      if (
+        !(await extractReconciliationTargets(targets, draft, unavailable, run, authority, active, {
+          provider: this.provider,
+          parser: this.parser,
+          attachments: this.attachments,
+          segmentedStore: () => this.segmentedStore,
+          requireScope: () => this.requireScope(),
+          retired: () => this.reconciliationRetired(revision),
+          yieldJob: () => this.yieldJob(),
+        }))
+      )
+        return;
+      this.requireScope();
+      if (this.reconciliationRetired(revision)) return;
       // Preserve the established physical cancellation/revocation checkpoints
       // for every unchanged source. Reads are concurrent, but lifecycle yields
       // remain source-count equivalent to the serial audit they replace.
-      if (fullChanged)
-        for (let i = 0; i < fullUnchanged; i++) {
+      if (audit)
+        for (let i = 0; i < audit.unchanged; i++) {
           await this.yieldJob();
           this.requireScope();
           if (this.reconciliationRetired(revision)) return;
@@ -1301,8 +1154,8 @@ export class StandaloneEngine {
       // documents were authenticated by the target read (full audit) or by the
       // previous generation (incremental update); the global hint fence below
       // covers detectable drift in every participating source.
-      for (const path of reverify) {
-        const doc = prior.get(path);
+      for (const path of draft.reverify) {
+        const doc = draft.previous(path);
         if (!doc) throw new StandaloneError('SOURCE_CHANGED');
         this.requireScope();
         const bytes = await this.provider.read(path);
@@ -1328,27 +1181,13 @@ export class StandaloneEngine {
       await this.yieldJob();
       this.requireScope();
       if (this.reconciliationRetired(revision)) return;
-      const next = this.segmentedStore
-        ? null
-        : makeGeneration(this.provider.rootId, [...prior.values()] as SourceVersion[]);
-      const allowedDocuments = [...prior.values()];
-      if (
-        this.hardSearchScope &&
-        allowedDocuments.some((doc) => !this.hardSearchScope!.allows(doc.sourceId))
-      )
-        throw new StandaloneError('SEARCH_SCOPE_RESTRICTED');
-      if (next && !this.generationAllowed(next))
-        throw new StandaloneError('SEARCH_SCOPE_RESTRICTED');
-      // Repair a corrupt CURRENT recovered from PREVIOUS even when the source
-      // content is unchanged, without risking deletion of the fallback snapshot.
-      const reusableMixed = allowedDocuments.every(
-        (doc) => doc.sourceType === 'markdown' || segmentedAttachment(doc),
+      const { next, allowedDocuments, candidateId } = planReconciliationPublication(
+        this.provider.rootId,
+        draft,
+        !!this.segmentedStore,
+        this.hardSearchScope,
+        (generation) => this.generationAllowed(generation),
       );
-      const candidateId =
-        next?.generationId ??
-        (reusableMixed
-          ? segmentedGenerationId(this.provider.rootId, allowedDocuments as MixedDocument[])
-          : null);
       const publish =
         this.recoveryNeedsPublication ||
         candidateId === null ||
@@ -1430,131 +1269,35 @@ export class StandaloneEngine {
     signal: AbortSignal,
   ): Promise<SelectedCorpus> {
     this.scopeCurrent();
-    if (
-      !Array.isArray(paths) ||
-      !paths.length ||
-      paths.length > BOUNDS.sources ||
-      paths.some((path) => !validPath(path)) ||
-      new Set(paths).size !== paths.length ||
-      !Number.isSafeInteger(limit) ||
-      limit < 1 ||
-      limit > BOUNDS.blocks
-    )
-      throw new StandaloneError('INVALID_REQUEST');
-    const selected = new Set(paths);
-    const gen = this.generation,
-      revision = this.revision;
-    if (this.attachments || (gen && !markdownGeneration(gen)))
-      throw new StandaloneError('CAPABILITY_UNAVAILABLE');
-    const current = (): boolean =>
-      this.scopeCurrent() &&
-      !signal.aborted &&
-      !this.stopped &&
-      !this.paused &&
-      this.revision === revision &&
-      this.generation === gen &&
-      gen !== null &&
-      this.state.status === 'ready' &&
-      !this.work &&
-      !this.publicationUncertain();
-    const check = (): void => {
-      if (!current()) throw new StandaloneError(signal.aborted ? 'CANCELLED' : 'SOURCE_STALE');
-    };
-    check();
-    const evidence: EvidenceHit[] = [];
-    const docs = gen!.documents.filter((doc) => selected.has(doc.sourceId));
-    if (docs.length !== selected.size) throw new StandaloneError('INVALID_REQUEST');
-    for (const doc of docs) {
-      if (doc.extractionStatus !== 'ok') throw new StandaloneError('EVIDENCE_INCOMPLETE');
-      const before = evidence.length;
-      for (const block of doc.blocks) {
-        if (block.kind === 'property' || block.kind === 'blank' || !block.originalText.trim())
-          continue;
-        if (evidence.length >= limit) throw new StandaloneError('INDEX_LIMIT');
-        // The internal EvidenceHit carrier uses enumeration ordinals, not query ranks.
-        // A consumer must use the retrieval envelope for actual ranking.
-        const rank = evidence.length + 1;
-        evidence.push({
-          sourceId: doc.sourceId,
-          sourceSha256: doc.sha256,
-          originalExcerpt: block.originalText,
-          sourceLocators: [block.locator],
-          rank,
-          lexicalRank: rank,
-          retrievalMode: 'lexical',
-          indexGenerationId: gen!.generationId,
-          score: 0,
-          headings: block.headings,
-          wikiLinks: block.wikiLinks,
-          properties: doc.properties,
-        });
-      }
-      if (evidence.length === before) throw new StandaloneError('EVIDENCE_INCOMPLETE');
-    }
-    try {
-      const live = await this.provider.list();
-      check();
-      if (
-        live.length !== gen!.documents.length ||
-        live.some((path, i) => path !== gen!.documents[i]?.sourceId)
-      )
-        throw new StandaloneError('SOURCE_STALE');
-      for (const doc of docs) {
-        const bytes = await this.provider.read(doc.sourceId);
-        check();
-        for (const hit of evidence) if (hit.sourceId === doc.sourceId) verifySpan(hit, bytes);
-      }
-    } catch (error) {
-      if (!this.scopeCurrent()) check();
-      throw error;
-    }
-    const verify = async (hit: EvidenceHit): Promise<void> => {
-      check();
-      if (!selected.has(hit.sourceId) || hit.indexGenerationId !== gen!.generationId)
-        throw new StandaloneError('EVIDENCE_INCOMPLETE');
-      try {
-        const bytes = await this.provider.read(hit.sourceId);
-        check();
-        verifySpan(hit, bytes);
-        check();
-      } catch (error) {
-        if (!this.scopeCurrent()) check();
-        throw error;
-      }
-    };
-    const metadataPaths = (
-      request: SearchRequest,
-      lexicalGenerationId: string,
-      selectedPaths: readonly string[],
-    ): readonly string[] => {
-      check();
-      validateRequest(request);
-      if (
-        !request.metadata ||
-        lexicalGenerationId !== gen!.generationId ||
-        !Array.isArray(selectedPaths) ||
-        selectedPaths.length !== selected.size ||
-        new Set(selectedPaths).size !== selected.size ||
-        selectedPaths.some((path) => !selected.has(path))
-      )
-        throw new StandaloneError('INVALID_REQUEST');
-      // Use the authoritative parsed document, including frontmatter and fence
-      // semantics; the selected body evidence alone cannot establish eligibility.
-      const paths = docs
-        .filter((doc) => metadataAnchor(doc, request.metadata, []))
-        .map((doc) => doc.sourceId);
-      check();
-      return paths;
-    };
-    check();
-    return {
-      rootId: gen!.rootId,
-      lexicalGenerationId: gen!.generationId,
-      evidence: structuredClone(evidence),
-      current,
-      verify,
-      metadataPaths,
-    };
+    return captureDenseCorpusLease(
+      {
+        provider: this.provider,
+        scopeCurrent: () => this.scopeCurrent(),
+        capture: () => {
+          const gen = this.generation,
+            revision = this.revision;
+          if (this.attachments || (gen && !markdownGeneration(gen)))
+            throw new StandaloneError('CAPABILITY_UNAVAILABLE');
+          return {
+            generation: gen,
+            current: () =>
+              this.scopeCurrent() &&
+              !signal.aborted &&
+              !this.stopped &&
+              !this.paused &&
+              this.revision === revision &&
+              this.generation === gen &&
+              gen !== null &&
+              this.state.status === 'ready' &&
+              !this.work &&
+              !this.publicationUncertain(),
+          };
+        },
+      },
+      paths,
+      limit,
+      signal,
+    );
   }
   /** Capture explicit membership on the same authenticated lexical generation. */
   async captureChatScope(input: unknown, signal: AbortSignal): Promise<ChatScopeLease> {
@@ -1741,27 +1484,7 @@ export class StandaloneEngine {
       hits: EvidenceHit[],
       stale: number,
       snapshot: IndexGeneration | SegmentedGeneration | null = gen,
-    ): SearchResponse => ({
-      protocolVersion: PROTOCOL,
-      requestId: req.requestId,
-      requestedMode: req.requestedMode,
-      executedMode: status === 'failed' ? 'none' : 'lexical',
-      status,
-      error,
-      indexGenerationId: snapshot?.generationId ?? null,
-      hits,
-      capabilityReadiness: {
-        lexical: !snapshot
-          ? 'unavailable'
-          : status === 'ok'
-            ? 'ready'
-            : status === 'failed'
-              ? 'failed'
-              : 'degraded',
-        dense: 'unavailable',
-      },
-      staleSourceCount: stale,
-    });
+    ): SearchResponse => projectLexicalResponse(req, status, error, hits, stale, snapshot);
     // Snapshot pinning is valid for an ordinary A->B publication, but an
     // unauthenticated CURRENT or unload irrevocably revokes ALL in-flight hits.
     // Recheck after asynchronous reads and immediately before returning evidence.
@@ -1796,16 +1519,13 @@ export class StandaloneEngine {
       this.requireScope();
       const hints = await this.provider.versionHints(paths);
       this.requireScope();
-      const indexedPaths = [
-        ...gen.documents.map((doc) => doc.sourceId),
-        ...this.unavailableAttachments,
-      ].sort();
-      const drift =
-        this.versionHints === null ||
-        paths.length !== indexedPaths.length ||
-        paths.some((path, i) => path !== indexedPaths[i]) ||
-        hints.length !== this.versionHints.length ||
-        hints.some((hint, i) => hint !== this.versionHints![i]);
+      const drift = searchInventoryDrift(
+        gen.documents,
+        this.unavailableAttachments,
+        paths,
+        hints,
+        this.versionHints,
+      );
       const age = this.now() - this.verifiedAt;
       const due = age < 0 || age >= SOURCE_FULL_AUDIT_INTERVAL_MS;
       if ((drift || due) && !this.stopped && !this.paused && !this.work) this.reconcile();
@@ -1870,139 +1590,22 @@ export class StandaloneEngine {
         for (const row of materialized) candidates.push(row);
       }
       orderLexicalCandidates(candidates);
-      const freshness = new Map<string, Uint8Array | null>();
-      let stale = 0;
-      const nativeVerified = new Set<string>();
-      const cardRefs = new Map<string, { refs: AttachmentCardRef[]; omitted: number }>();
-      const hits: EvidenceHit[] = [];
-      // Filters, source rehash and full locator validation run before Top-K.
-      // Rechecking bytes prevents stale evidence even for missed filesystem events.
-      for (const row of candidates) {
-        let bytes = freshness.get(row.doc.sourceId);
-        if (bytes === undefined) {
-          this.requireScope();
-          try {
-            const candidate = await this.provider.read(row.doc.sourceId);
-            this.requireScope();
-            bytes = hash(candidate) === row.doc.sha256 ? candidate : null;
-          } catch {
-            bytes = null;
-          }
-          this.requireScope();
-          freshness.set(row.doc.sourceId, bytes);
-          if (!bytes) stale++;
-        }
-        if (!bytes) continue;
-        const loc = row.block.locator;
-        if (loc.locatorKind !== 'markdown') {
-          if (row.doc.sourceType === 'markdown' || !this.attachments || range) continue;
-          if (!nativeVerified.has(row.doc.sourceId)) {
-            try {
-              await this.attachments.verify(row.doc, bytes, nativeAuthority);
-            } catch {
-              freshness.set(row.doc.sourceId, null);
-              stale++;
-              continue;
-            }
-            if (!nativeCurrent()) {
-              freshness.set(row.doc.sourceId, null);
-              stale++;
-              continue;
-            }
-            nativeVerified.add(row.doc.sourceId);
-          }
-          let cards = cardRefs.get(row.doc.sourceId);
-          if (!cards) {
-            const selected = filterAttachmentCards(
-              cardIndex.get(row.doc.sourceId) ?? [],
-              predicates,
-              req.metadata,
-            );
-            const refs: AttachmentCardRef[] = [];
-            let omitted = 0;
-            for (const candidate of selected) {
-              if (refs.length >= MAX_LINKED_CARDS) {
-                omitted++;
-                continue;
-              }
-              try {
-                await verifyAttachmentCard(
-                  this.provider,
-                  candidate.ref,
-                  row.doc.sourceId,
-                  this.resolveAttachmentLink!,
-                  nativeCurrent,
-                  nativeAuthority.allows,
-                );
-                refs.push(candidate.ref);
-              } catch {
-                stale++;
-              }
-            }
-            cards = { refs, omitted };
-            cardRefs.set(row.doc.sourceId, cards);
-          }
-          if (cardFilter && !cards.refs.length) continue;
-          hits.push({
-            sourceId: row.doc.sourceId,
-            sourceSha256: row.doc.sha256,
-            originalExcerpt: row.block.originalText,
-            sourceLocators: [structuredClone(loc)],
-            rank: hits.length + 1,
-            lexicalRank: hits.length + 1,
-            retrievalMode: 'lexical',
-            indexGenerationId: gen.generationId,
-            score: row.score,
-            headings: [...row.block.headings],
-            wikiLinks: [],
-            properties: [],
-            attachmentStatus: row.doc.extractionStatus,
-            sourceFormat: row.doc.sourceType,
-            linkedCards: structuredClone(cards.refs),
-            linkedCardsOmitted: cards.omitted,
-          });
-          if (hits.length >= req.limit) break;
-          continue;
-        }
-        const excerptBytes = bytes.subarray(loc.byteStart, loc.byteEnd);
-        const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-        const original = new TextDecoder('utf-8', { fatal: true }).decode(excerptBytes);
-        const prefix = text.slice(
-          0,
-          Buffer.from(bytes).subarray(0, loc.byteStart).toString('utf8').length,
-        );
-        const line = prefix.split(/\r\n|\r|\n/).length;
-        if (
-          original !== row.block.originalText ||
-          line !== loc.lineStart ||
-          [...prefix].length !== loc.charStart ||
-          [...original].length !== loc.charEnd - loc.charStart ||
-          loc.lineEnd !== loc.lineStart
-        ) {
-          throw new StandaloneError('EVIDENCE_INCOMPLETE');
-        }
-        const hit: EvidenceHit = {
-          sourceId: row.doc.sourceId,
-          sourceSha256: row.doc.sha256,
-          originalExcerpt: original,
-          sourceLocators: [{ ...loc }],
-          rank: hits.length + 1,
-          lexicalRank: hits.length + 1,
-          retrievalMode: 'lexical',
-          indexGenerationId: gen.generationId,
-          score: row.score,
-          headings: range ? [] : [...row.block.headings],
-          wikiLinks: [...row.block.wikiLinks],
-          properties: range ? [] : structuredClone(row.doc.properties),
-        };
-        if (range) {
-          if (hit.sourceId !== range.sourceId || !containsLocator(range, loc))
-            throw new StandaloneError('EVIDENCE_INCOMPLETE');
-          verifySpan(hit, bytes);
-        }
-        hits.push(hit);
-        if (hits.length >= req.limit) break;
-      }
+      const { hits, stale, nativeVerified } = await collectVerifiedEvidence({
+        candidates,
+        documents: gen.documents,
+        provider: this.provider,
+        attachments: this.attachments,
+        resolveAttachmentLink: this.resolveAttachmentLink,
+        authority: nativeAuthority,
+        current: nativeCurrent,
+        requireCurrent: () => this.requireScope(),
+        generationId: gen.generationId,
+        request: req,
+        range,
+        predicates,
+        cardFilter,
+        cardIndex,
+      });
       if (range) {
         // Even a zero-hit answer must authenticate the selected source before publication.
         this.requireScope();
@@ -2019,84 +1622,23 @@ export class StandaloneEngine {
         )
           throw new StandaloneError('SOURCE_STALE');
       }
-      // Re-read each returned native original after all asynchronous candidate
-      // work. The exact cache/projection was authenticated once above using the
-      // already freshly read bytes; repeating that corpus-sized canonicalization
-      // here adds no authority. This is the final current-original publication cut.
-      for (const path of nativeVerified) {
-        const doc = gen.documents.find((value) => value.sourceId === path);
-        if (!doc || doc.sourceType === 'markdown') continue;
-        try {
-          if (!nativeCurrent()) throw new StandaloneError('SOURCE_CHANGED');
-          const bytes = await this.provider.read(path);
-          if (!nativeCurrent() || hash(bytes) !== doc.sha256)
-            throw new StandaloneError('SOURCE_CHANGED');
-          if (!nativeCurrent()) throw new StandaloneError('SOURCE_CHANGED');
-        } catch {
-          stale++;
-          for (let i = hits.length - 1; i >= 0; i--)
-            if (hits[i]!.sourceId === path) hits.splice(i, 1);
-        }
-      }
-      // A linked-card filter is not authorization. Reauthenticate every
-      // published reference after the native evidence reads, suppress stale
-      // context, and suppress the attachment itself when the filter loses proof.
-      for (const [path, cards] of cardRefs) {
-        const verified: AttachmentCardRef[] = [];
-        for (const ref of cards.refs) {
-          try {
-            await verifyAttachmentCard(
-              this.provider,
-              ref,
-              path,
-              this.resolveAttachmentLink!,
-              nativeCurrent,
-              nativeAuthority.allows,
-            );
-            verified.push(ref);
-          } catch {
-            stale++;
-          }
-        }
-        for (let i = hits.length - 1; i >= 0; i--) {
-          const hit = hits[i]!;
-          if (hit.sourceId !== path) continue;
-          if (cardFilter && !verified.length) hits.splice(i, 1);
-          else hit.linkedCards = structuredClone(verified);
-        }
-      }
-      if (nativeVerified.size && !nativeCurrent()) {
-        for (let i = hits.length - 1; i >= 0; i--) if (hits[i]!.sourceFormat) hits.splice(i, 1);
-      }
-      for (const [i, hit] of hits.entries()) {
-        hit.rank = i + 1;
-        hit.lexicalRank = i + 1;
-      }
+      finalizeEvidenceHits(hits, nativeVerified && !nativeCurrent());
       // A missed event never defeats live hash suppression; queue reconciliation for recovery.
       if (stale && !this.stopped && !this.paused && !this.work) this.reconcile();
       const revoked = visibilityFailure();
       if (revoked) return denied(revoked);
       const switched = this.generation !== gen;
-      const degraded =
-        unavailableFormats ||
-        drift ||
-        due ||
-        switched ||
-        this.state.status !== 'ready' ||
-        this.work !== null ||
-        stale > 0;
-      return response(
-        degraded ? 'degraded' : 'ok',
-        degraded
-          ? unavailableFormats
-            ? 'CAPABILITY_UNAVAILABLE'
-            : drift || due || switched
-              ? 'RECONCILING'
-              : (this.state.error ?? (stale ? 'SOURCE_STALE' : 'RECONCILING'))
-          : null,
-        hits,
+      const outcome = lexicalCompletion({
+        unavailableFormats,
+        drift,
+        due,
+        switched,
+        status: this.state.status,
+        busy: this.work !== null,
         stale,
-      );
+        error: this.state.error,
+      });
+      return response(outcome.status, outcome.error, hits, stale);
     } catch (error) {
       if (!this.stopped && !this.paused && !this.work) this.reconcile();
       const revoked = visibilityFailure();

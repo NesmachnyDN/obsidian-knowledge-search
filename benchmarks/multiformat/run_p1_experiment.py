@@ -3,22 +3,31 @@
 The committed fixture freeze is a mandatory entry condition. Independent
 approval, publication compliance and host admission are operator gates.
 """
+
 import argparse
-from contextlib import redirect_stdout
-from hashlib import sha256
 import json
-from pathlib import Path
-import resource
 import os
+import resource
 import socket
 import subprocess
 import sys
 import time
+from contextlib import redirect_stdout
+from hashlib import sha256
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from benchmarks.extraction.run_structured import runtime_cgroup
 from benchmarks.multiformat.p1_profile_oracle import score_document
-from engine.extraction import DOCX, OCR, OCR_RUS_FIRST, PDF, STRUCTURED_PDF, STRUCTURED_SCAN, extract
+from engine.extraction import (
+    DOCX,
+    OCR,
+    OCR_RUS_FIRST,
+    PDF,
+    STRUCTURED_PDF,
+    STRUCTURED_SCAN,
+    extract,
+)
 from engine.markdown import parse_markdown
 from engine.scope import ScopedReader
 
@@ -31,8 +40,9 @@ MAX_RESPONSE = 8 * 1024 * 1024
 
 def committed_bytes(path):
     relative = path.relative_to(REPO).as_posix()
-    result = subprocess.run(["git", "show", "HEAD:" + relative], cwd=REPO,
-                            capture_output=True, timeout=5)
+    result = subprocess.run(
+        ["git", "show", "HEAD:" + relative], cwd=REPO, capture_output=True, timeout=5
+    )
     if result.returncode or result.stdout != path.read_bytes():
         raise ValueError("fixture freeze is not committed at current HEAD")
     return result.stdout
@@ -88,14 +98,20 @@ def run(name, profile, tessdata=None, artifacts=None, *, trial):
     if {n for _, n in socket.if_nameindex()} - {"lo"}:
         raise ValueError("offline namespace required")
     cgroup = runtime_cgroup()
-    if any(os.environ.get(key) != "1" for key in
-           ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE")):
+    if any(
+        os.environ.get(key) != "1"
+        for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE")
+    ):
         raise ValueError("offline library environment required")
     if not 0 < int((cgroup / "pids.max").read_text()) <= 64:
         raise ValueError("ineffective P1 PID bound")
-    if profile in (OCR, OCR_RUS_FIRST, STRUCTURED_SCAN) and (tessdata is None or not tessdata.is_absolute()):
+    if profile in (OCR, OCR_RUS_FIRST, STRUCTURED_SCAN) and (
+        tessdata is None or not tessdata.is_absolute()
+    ):
         raise ValueError("explicit verified local tessdata required")
-    if profile in (STRUCTURED_PDF, STRUCTURED_SCAN) and (artifacts is None or not artifacts.is_absolute()):
+    if profile in (STRUCTURED_PDF, STRUCTURED_SCAN) and (
+        artifacts is None or not artifacts.is_absolute()
+    ):
         raise ValueError("explicit verified local artifacts required")
     reader = ScopedReader(ROOT / "fixtures-p1-documents")
     try:
@@ -113,11 +129,18 @@ def run(name, profile, tessdata=None, artifacts=None, *, trial):
         if reader.read(name, 65536).digest != source.digest:
             raise ValueError("source changed during measurement")
         evidence = score_document(document, row, source.digest, queries, source.data)
-        evidence.update(profile=profile, trial=trial, seconds=elapsed, processCpuSeconds=cpu,
-                        chargedPeakBytes=int((cgroup / "memory.peak").read_text()),
-                        processPeakRssKib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-                        childPeakRssKib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
-                        chargedCpu=dict(line.split() for line in (cgroup / "cpu.stat").read_text().splitlines()))
+        evidence.update(
+            profile=profile,
+            trial=trial,
+            seconds=elapsed,
+            processCpuSeconds=cpu,
+            chargedPeakBytes=int((cgroup / "memory.peak").read_text()),
+            processPeakRssKib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            childPeakRssKib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
+            chargedCpu=dict(
+                line.split() for line in (cgroup / "cpu.stat").read_text().splitlines()
+            ),
+        )
         return evidence
     finally:
         reader.close()

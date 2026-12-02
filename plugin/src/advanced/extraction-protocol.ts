@@ -2,7 +2,6 @@
 import {
   IngestError,
   MAX_REQUEST,
-  MAX_RESPONSE,
   canonicalFrame,
   decodeFrame,
   validRelative,

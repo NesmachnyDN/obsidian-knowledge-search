@@ -4,6 +4,7 @@ The three approved 02C canonical policies use exactly the same extraction,
 BGE-M3 weights, tokenizer, query judgments, source span validation and budget.
 The known-unaligned native projection remains excluded from ranked acceptance.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -40,12 +41,18 @@ def line_anchors(doc, chunk):
     result = []
     for fragment, locator in zip(chunk.slices, chunk.locators, strict=True):
         block = doc.blocks[fragment.block_order]
-        if (block.span is None or locator.file_bytes is None or
-                fragment.start < 0 or fragment.end > len(block.text)
-                or fragment.start >= fragment.end or
-                (locator.file_bytes.start, locator.file_bytes.end) != (
-                    block.span.start + len(block.text[:fragment.start].encode("utf-8")),
-                    block.span.start + len(block.text[:fragment.end].encode("utf-8")))):
+        if (
+            block.span is None
+            or locator.file_bytes is None
+            or fragment.start < 0
+            or fragment.end > len(block.text)
+            or fragment.start >= fragment.end
+            or (locator.file_bytes.start, locator.file_bytes.end)
+            != (
+                block.span.start + len(block.text[: fragment.start].encode("utf-8")),
+                block.span.start + len(block.text[: fragment.end].encode("utf-8")),
+            )
+        ):
             raise ValueError("unverifiable source slice: cannot claim evidence")
         anchor = (doc.path, block.span.line_start)
         if anchor not in seen:
@@ -102,8 +109,11 @@ def run(snapshot: Path) -> dict:
                     records.append((chunk.id, anchors, vector))
             if coverage_errors or budget_errors:
                 raise ValueError("source coverage or token budget violated")
-            if not all(reader.fresh(doc.path, doc.digest) for doc in docs
-                       if doc.status in ("ok", "partial")):
+            if not all(
+                reader.fresh(doc.path, doc.digest)
+                for doc in docs
+                if doc.status in ("ok", "partial")
+            ):
                 raise ValueError("source changed during model indexing")
             candidates[name] = records
             build_seconds[name] = time.perf_counter() - started
@@ -126,42 +136,57 @@ def run(snapshot: Path) -> dict:
                     started = time.perf_counter()
                     query_vector = model.embed(item["query"])
                     scored = sorted(
-                        ((math.fsum(a*b for a, b in zip(vector, query_vector)), cid, anchors)
-                         for cid, anchors, vector in records),
-                        key=lambda x: (-x[0], x[1]))
-                    dense_lines = list(dict.fromkeys(
-                        line_key(anchor) for _, _, anchors in scored for anchor in anchors))
-                    lexical_lines = list(dict.fromkeys(
-                        line_key((block.path, block.span.line_start))
-                        for block in lexical.search(item["query"], 50)))
-                    fusion_lines = [row[0] for row in rrf_fusion(
-                        tuple(lexical_lines), tuple(dense_lines))]
-                    modes = {"lexical": lexical_lines, "dense": dense_lines,
-                             "hybrid": fusion_lines}
+                        (
+                            (math.fsum(a * b for a, b in zip(vector, query_vector)), cid, anchors)
+                            for cid, anchors, vector in records
+                        ),
+                        key=lambda x: (-x[0], x[1]),
+                    )
+                    dense_lines = list(
+                        dict.fromkeys(
+                            line_key(anchor) for _, _, anchors in scored for anchor in anchors
+                        )
+                    )
+                    lexical_lines = list(
+                        dict.fromkeys(
+                            line_key((block.path, block.span.line_start))
+                            for block in lexical.search(item["query"], 50)
+                        )
+                    )
+                    fusion_lines = [
+                        row[0] for row in rrf_fusion(tuple(lexical_lines), tuple(dense_lines))
+                    ]
+                    modes = {"lexical": lexical_lines, "dense": dense_lines, "hybrid": fusion_lines}
                     graded = {(r["path"], r["line"]): r["grade"] for r in item["labels"]}
-                    timings = (time.perf_counter() - started)*1000
+                    timings = (time.perf_counter() - started) * 1000
                     durations.append(timings)
-                    rows.append({
-                        "id": item["id"],
-                        "exact": item["exact"],
-                        "unanswerable": item["unanswerable"],
-                        "ranked": {
-                            mode: [decode_line_key(key) for key in ranked[:10]]
-                            for mode, ranked in modes.items()
-                        },
-                        "metrics": {
-                            mode: score([decode_line_key(key) for key in ranked[:10]], graded)
-                            for mode, ranked in modes.items()
-                        },
-                    })
+                    rows.append(
+                        {
+                            "id": item["id"],
+                            "exact": item["exact"],
+                            "unanswerable": item["unanswerable"],
+                            "ranked": {
+                                mode: [decode_line_key(key) for key in ranked[:10]]
+                                for mode, ranked in modes.items()
+                            },
+                            "metrics": {
+                                mode: score([decode_line_key(key) for key in ranked[:10]], graded)
+                                for mode, ranked in modes.items()
+                            },
+                        }
+                    )
                 results[split][name] = {}
                 for mode in ("lexical", "dense", "hybrid"):
-                    mode_rows = [{
-                        "id": row["id"], "exact": row["exact"],
-                        "unanswerable": row["unanswerable"],
-                        "ranked": row["ranked"][mode],
-                        "metrics": row["metrics"][mode],
-                    } for row in rows]
+                    mode_rows = [
+                        {
+                            "id": row["id"],
+                            "exact": row["exact"],
+                            "unanswerable": row["unanswerable"],
+                            "ranked": row["ranked"][mode],
+                            "metrics": row["metrics"][mode],
+                        }
+                        for row in rows
+                    ]
                     results[split][name][mode] = summarize(mode_rows)
                 times[split][name] = {
                     "query_count": len(durations),
@@ -169,9 +194,10 @@ def run(snapshot: Path) -> dict:
                     "max_ms": max(durations),
                 }
         resource_counters = _resource_evidence()
-        if (resource_counters["memory_peak_bytes"] > resource_counters["memory_max_bytes"]
-                or any(resource_counters["memory_events"].get(name, 0)
-                       for name in ("high", "max", "oom", "oom_kill"))):
+        if resource_counters["memory_peak_bytes"] > resource_counters["memory_max_bytes"] or any(
+            resource_counters["memory_events"].get(name, 0)
+            for name in ("high", "max", "oom", "oom_kill")
+        ):
             raise ValueError("cgroup memory bound violated")
         return {
             "protocol_version": 1,
@@ -196,8 +222,12 @@ def run(snapshot: Path) -> dict:
             "latency": times,
             "process_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             "resource_evidence": resource_counters,
-            "limitations": ["small-synthetic-corpus", "chunk-to-line-anchor-projection",
-                            "not-a-production-policy-adoption", "no-native-pdf-docx-quality-judgments"],
+            "limitations": [
+                "small-synthetic-corpus",
+                "chunk-to-line-anchor-projection",
+                "not-a-production-policy-adoption",
+                "no-native-pdf-docx-quality-judgments",
+            ],
         }
     finally:
         if lexical is not None:
@@ -209,5 +239,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--snapshot", type=Path, required=True)
     args = parser.parse_args()
-    print(json.dumps(run(args.snapshot), sort_keys=True, ensure_ascii=False,
-                     separators=(",", ":")))
+    print(json.dumps(run(args.snapshot), sort_keys=True, ensure_ascii=False, separators=(",", ":")))

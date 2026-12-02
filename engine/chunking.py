@@ -1,13 +1,19 @@
 """Deterministic canonical source spans and exact-token structural planners."""
+
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
+from dataclasses import dataclass
 from typing import Literal
 
 from engine.document import Cell, NativeAnchor, ParsedBlock, ParsedDocument, Span
-from engine.token_budget import TokenBudgetError, TokenCounter, SERIALIZATION_VERSION, serialize_text
+from engine.token_budget import (
+    SERIALIZATION_VERSION,
+    TokenBudgetError,
+    TokenCounter,
+    serialize_text,
+)
 
 CHUNKING_VERSION = "oks-02c-v1"
 PolicyName = Literal["fixed-window", "paragraph", "structure", "native-hybrid"]
@@ -94,9 +100,12 @@ def _locator(block: ParsedBlock, fragment: SourceSlice) -> SourceLocator:
         if block.span.end - block.span.start != len(block.text.encode("utf-8")):
             issues.append("source-file-span-unverifiable")
         else:
-            file_span = Span(block.span.start + len(block.text[:start].encode("utf-8")),
-                             block.span.start + len(block.text[:end].encode("utf-8")),
-                             block.span.line_start, block.span.line_end)
+            file_span = Span(
+                block.span.start + len(block.text[:start].encode("utf-8")),
+                block.span.start + len(block.text[:end].encode("utf-8")),
+                block.span.line_start,
+                block.span.line_end,
+            )
     elif block.native is None:
         issues.append("source-locator-missing")
     item_char = None
@@ -114,13 +123,22 @@ def _locator(block: ParsedBlock, fragment: SourceSlice) -> SourceLocator:
         # Native table row is a derived cell serialization. Do not assign partial
         # string positions to native PDF cell text or invent a PDF byte offset.
         issues.append("partial-table-row-serialization")
-    return SourceLocator(block.order, (start, end), file_span,
-                         block.native.item_ref if block.native else None, item_char,
-                         block.native, block.table, block.row, cells, tuple(issues))
+    return SourceLocator(
+        block.order,
+        (start, end),
+        file_span,
+        block.native.item_ref if block.native else None,
+        item_char,
+        block.native,
+        block.table,
+        block.row,
+        cells,
+        tuple(issues),
+    )
 
 
 def _original(doc: ParsedDocument, slices: tuple[SourceSlice, ...]) -> str:
-    return "\n".join(doc.blocks[s.block_order].text[s.start:s.end] for s in slices)
+    return "\n".join(doc.blocks[s.block_order].text[s.start : s.end] for s in slices)
 
 
 def _headings(doc: ParsedDocument, slices: tuple[SourceSlice, ...]) -> tuple[str, ...]:
@@ -128,10 +146,16 @@ def _headings(doc: ParsedDocument, slices: tuple[SourceSlice, ...]) -> tuple[str
     return headings.pop() if len(headings) == 1 else ()
 
 
-def make_chunk(doc: ParsedDocument, slices: tuple[SourceSlice, ...], policy: ChunkPolicy,
-               tokenizer: TokenCounter, *, embedding_override: str | None = None,
-               diagnostics: tuple[str, ...] = (),
-               prefix_override: str | None = None) -> Chunk:
+def make_chunk(
+    doc: ParsedDocument,
+    slices: tuple[SourceSlice, ...],
+    policy: ChunkPolicy,
+    tokenizer: TokenCounter,
+    *,
+    embedding_override: str | None = None,
+    diagnostics: tuple[str, ...] = (),
+    prefix_override: str | None = None,
+) -> Chunk:
     _validate_document(doc)
     if not slices:
         raise ValueError("empty chunk")
@@ -141,13 +165,19 @@ def make_chunk(doc: ParsedDocument, slices: tuple[SourceSlice, ...], policy: Chu
     original = _original(doc, slices)
     headings = _headings(doc, slices)
     contextual_headings = headings if policy.name != "fixed-window" else ()
-    contextual, prefix = serialize_text(contextual_headings, original,
-                                        literal_prefix=policy.literal_prefix)
+    contextual, prefix = serialize_text(
+        contextual_headings, original, literal_prefix=policy.literal_prefix
+    )
     if embedding_override is not None:
         contextual = embedding_override
         # Native contextualization may use its own headings/table serialization.
-        prefix = (prefix_override if prefix_override is not None else
-                  contextual[:-len(original)] if original and contextual.endswith(original) else "")
+        prefix = (
+            prefix_override
+            if prefix_override is not None
+            else contextual[: -len(original)]
+            if original and contextual.endswith(original)
+            else ""
+        )
     tokens = tokenizer.count(contextual)
     issues = set(diagnostics)
     if len({doc.blocks[s.block_order].headings for s in slices}) > 1:
@@ -161,27 +191,59 @@ def make_chunk(doc: ParsedDocument, slices: tuple[SourceSlice, ...], policy: Chu
     if tokens > policy.max_tokens:
         issues.add("token-budget-violation")
     # The tokenizer artifact/runtime is part of the immutable chunk identity.
-    tokenizer_signature = getattr(tokenizer, "identity", {
-        "counter_class": type(tokenizer).__module__ + "." + type(tokenizer).__qualname__
-    })
-    tokenizer_fingerprint = hashlib.sha256(json.dumps(
-        tokenizer_signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    payload = [CHUNKING_VERSION, SERIALIZATION_VERSION, tokenizer_fingerprint,
-               doc.path, doc.digest,
-               doc.extraction_profile, policy.name, policy.max_tokens,
-               policy.overlap_tokens, policy.literal_prefix,
-               [(s.block_order, s.start, s.end) for s in slices],
-               contextual if embedding_override is not None else None]
-    identity = hashlib.sha256(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-    return Chunk(identity, doc.path, doc.digest, doc.extraction_profile, doc.status,
-                 policy, CHUNKING_VERSION, tokenizer_fingerprint,
-                 slices, locators, headings, original,
-                 contextual, tokenizer.count(prefix) - tokenizer.count("") if prefix else 0,
-                 tokens, tuple(sorted(issues)))
+    tokenizer_signature = getattr(
+        tokenizer,
+        "identity",
+        {"counter_class": type(tokenizer).__module__ + "." + type(tokenizer).__qualname__},
+    )
+    tokenizer_fingerprint = hashlib.sha256(
+        json.dumps(tokenizer_signature, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    payload = [
+        CHUNKING_VERSION,
+        SERIALIZATION_VERSION,
+        tokenizer_fingerprint,
+        doc.path,
+        doc.digest,
+        doc.extraction_profile,
+        policy.name,
+        policy.max_tokens,
+        policy.overlap_tokens,
+        policy.literal_prefix,
+        [(s.block_order, s.start, s.end) for s in slices],
+        contextual if embedding_override is not None else None,
+    ]
+    identity = hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+    return Chunk(
+        identity,
+        doc.path,
+        doc.digest,
+        doc.extraction_profile,
+        doc.status,
+        policy,
+        CHUNKING_VERSION,
+        tokenizer_fingerprint,
+        slices,
+        locators,
+        headings,
+        original,
+        contextual,
+        tokenizer.count(prefix) - tokenizer.count("") if prefix else 0,
+        tokens,
+        tuple(sorted(issues)),
+    )
 
 
-def _fit(doc: ParsedDocument, block: ParsedBlock, start: int, policy: ChunkPolicy,
-         tokenizer: TokenCounter, headings: tuple[str, ...]) -> SourceSlice:
+def _fit(
+    doc: ParsedDocument,
+    block: ParsedBlock,
+    start: int,
+    policy: ChunkPolicy,
+    tokenizer: TokenCounter,
+    headings: tuple[str, ...],
+) -> SourceSlice:
     """Find the longest fitting original-character prefix without monotonicity assumptions.
 
     Subword token counts can *decrease* after adding a character: a tokenizer
@@ -190,15 +252,17 @@ def _fit(doc: ParsedDocument, block: ParsedBlock, start: int, policy: ChunkPolic
     longest to shortest and fail only when no nonempty candidate fits.
     """
     for end in range(len(block.text), start, -1):
-        contextual, _ = serialize_text(headings, block.text[start:end],
-                                       literal_prefix=policy.literal_prefix)
+        contextual, _ = serialize_text(
+            headings, block.text[start:end], literal_prefix=policy.literal_prefix
+        )
         if tokenizer.count(contextual) <= policy.max_tokens:
             return SourceSlice(block.order, start, end)
     raise TokenBudgetError("prefix and every nonempty source fragment exceed token budget")
 
 
-def _tail_overlap(doc: ParsedDocument, chunk: Chunk, policy: ChunkPolicy,
-                  tokenizer: TokenCounter) -> SourceSlice | None:
+def _tail_overlap(
+    doc: ParsedDocument, chunk: Chunk, policy: ChunkPolicy, tokenizer: TokenCounter
+) -> SourceSlice | None:
     if not policy.overlap_tokens:
         return None
     last = chunk.slices[-1]
@@ -207,13 +271,14 @@ def _tail_overlap(doc: ParsedDocument, chunk: Chunk, policy: ChunkPolicy,
     # Inspect longest first; never derive byte or native-cell offsets here.
     base_tokens = tokenizer.count("")
     for start in range(last.start, last.end):
-        if tokenizer.count(value[start:last.end]) - base_tokens <= policy.overlap_tokens:
+        if tokenizer.count(value[start : last.end]) - base_tokens <= policy.overlap_tokens:
             return SourceSlice(last.block_order, start, last.end)
     return None
 
 
-def _overlap(doc: ParsedDocument, chunks: list[Chunk], policy: ChunkPolicy,
-             tokenizer: TokenCounter) -> list[Chunk]:
+def _overlap(
+    doc: ParsedDocument, chunks: list[Chunk], policy: ChunkPolicy, tokenizer: TokenCounter
+) -> list[Chunk]:
     if not policy.overlap_tokens:
         return chunks
     result = [chunks[0]] if chunks else []
@@ -222,10 +287,17 @@ def _overlap(doc: ParsedDocument, chunks: list[Chunk], policy: ChunkPolicy,
         tail = _tail_overlap(doc, prior, policy, tokenizer)
         if tail is not None:
             # Structural and paragraph policies never overlap across section boundaries.
-            if (policy.name == "fixed-window"
-                    or doc.blocks[tail.block_order].headings == current.headings):
-                candidate = make_chunk(doc, (tail,) + current.slices, policy, tokenizer,
-                                       diagnostics=("intentional-overlap",))
+            if (
+                policy.name == "fixed-window"
+                or doc.blocks[tail.block_order].headings == current.headings
+            ):
+                candidate = make_chunk(
+                    doc,
+                    (tail,) + current.slices,
+                    policy,
+                    tokenizer,
+                    diagnostics=("intentional-overlap",),
+                )
                 if candidate.token_count <= policy.max_tokens:
                     result.append(candidate)
                     continue
@@ -233,7 +305,9 @@ def _overlap(doc: ParsedDocument, chunks: list[Chunk], policy: ChunkPolicy,
     return result
 
 
-def plan_chunks(doc: ParsedDocument, policy: ChunkPolicy, tokenizer: TokenCounter) -> tuple[Chunk, ...]:
+def plan_chunks(
+    doc: ParsedDocument, policy: ChunkPolicy, tokenizer: TokenCounter
+) -> tuple[Chunk, ...]:
     """Three independent, exact-token counted baselines/planners on the same blocks."""
     if policy.name == "native-hybrid":
         raise ValueError("native HybridChunker has a separate audited adapter")
@@ -256,13 +330,18 @@ def plan_chunks(doc: ParsedDocument, policy: ChunkPolicy, tokenizer: TokenCounte
         # A new heading is a hard boundary in structural and paragraph strategies.
         if current and policy.name != "fixed-window":
             previous = doc.blocks[current[0].block_order]
-            if (block.headings != previous.headings
-                    or block.kind == "heading"
-                    or block.kind in ("page_header", "page_footer")
-                    or previous.kind in ("page_header", "page_footer")
-                    or policy.name == "structure" and (
-                        (block.table is not None) != (previous.table is not None)
-                        or block.kind == "clause" and previous.kind == "clause")):
+            if (
+                block.headings != previous.headings
+                or block.kind == "heading"
+                or block.kind in ("page_header", "page_footer")
+                or previous.kind in ("page_header", "page_footer")
+                or policy.name == "structure"
+                and (
+                    (block.table is not None) != (previous.table is not None)
+                    or block.kind == "clause"
+                    and previous.kind == "clause"
+                )
+            ):
                 flush()
         while start < len(block.text):
             if len(output) >= MAX_OUTPUT_CHUNKS:
@@ -288,8 +367,9 @@ def plan_chunks(doc: ParsedDocument, policy: ChunkPolicy, tokenizer: TokenCounte
     return tuple(_overlap(doc, output, policy, tokenizer))
 
 
-def coverage_report(doc: ParsedDocument, chunks: tuple[Chunk, ...] | list[Chunk],
-                    tokenizer: TokenCounter) -> dict:
+def coverage_report(
+    doc: ParsedDocument, chunks: tuple[Chunk, ...] | list[Chunk], tokenizer: TokenCounter
+) -> dict:
     """Audit exact source characters, duplicated chars and carried locators."""
     _validate_document(doc)
     covered = [[0] * len(block.text) for block in doc.blocks]
@@ -300,11 +380,14 @@ def coverage_report(doc: ParsedDocument, chunks: tuple[Chunk, ...] | list[Chunk]
     locator_missing = 0
     locator_incorrect = 0
     locator_incomplete = 0
-    tokenizer_signature = getattr(tokenizer, "identity", {
-        "counter_class": type(tokenizer).__module__ + "." + type(tokenizer).__qualname__
-    })
-    actual_fingerprint = hashlib.sha256(json.dumps(
-        tokenizer_signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    tokenizer_signature = getattr(
+        tokenizer,
+        "identity",
+        {"counter_class": type(tokenizer).__module__ + "." + type(tokenizer).__qualname__},
+    )
+    actual_fingerprint = hashlib.sha256(
+        json.dumps(tokenizer_signature, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     for chunk in chunks:
         if chunk.tokenizer_fingerprint != actual_fingerprint:
             raise ValueError("chunk bound to a different tokenizer identity")
@@ -317,41 +400,60 @@ def coverage_report(doc: ParsedDocument, chunks: tuple[Chunk, ...] | list[Chunk]
         if _original(doc, chunk.slices) != chunk.original_text:
             inconsistent += 1
         for span, loc in zip(chunk.slices, chunk.locators, strict=True):
-            if loc.source_char_span != (span.start, span.end) or loc.block_order != span.block_order:
+            if (
+                loc.source_char_span != (span.start, span.end)
+                or loc.block_order != span.block_order
+            ):
                 locator_incorrect += 1
             block = doc.blocks[span.block_order]
             if not (loc.file_bytes or loc.native_item_ref):
                 locator_missing += 1
-            if (block.native and block.native.content_layer == "body"
-                    and doc.extraction_profile and "pdf" in doc.extraction_profile
-                    and not block.native.locations):
+            if (
+                block.native
+                and block.native.content_layer == "body"
+                and doc.extraction_profile
+                and "pdf" in doc.extraction_profile
+                and not block.native.locations
+            ):
                 locator_incomplete += 1
             if block.native and loc.native_item_ref != block.native.item_ref:
                 locator_incorrect += 1
-            if loc.file_bytes and (block.span is None
-                                   or loc.file_bytes.start < block.span.start
-                                   or loc.file_bytes.end > block.span.end):
+            if loc.file_bytes and (
+                block.span is None
+                or loc.file_bytes.start < block.span.start
+                or loc.file_bytes.end > block.span.end
+            ):
                 locator_incorrect += 1
             for k in range(span.start, span.end):
                 covered[span.block_order][k] += 1
-    cells_present = {(b.order, i) for b in doc.blocks
-                     if b.cells and all(x > 0 for x in covered[b.order])
-                     for i, _ in enumerate(b.cells)}
+    cells_present = {
+        (b.order, i)
+        for b in doc.blocks
+        if b.cells and all(x > 0 for x in covered[b.order])
+        for i, _ in enumerate(b.cells)
+    }
     total = sum(map(len, covered))
     retained = sum(sum(x > 0 for x in flags) for flags in covered)
     duplicate = sum(sum(max(0, x - 1) for x in flags) for flags in covered)
-    missing = [{"block": i, "start": start, "end": end} for i, flags in enumerate(covered)
-               for start, end in _gaps(flags)]
+    missing = [
+        {"block": i, "start": start, "end": end}
+        for i, flags in enumerate(covered)
+        for start, end in _gaps(flags)
+    ]
     unique_original = "\n".join(b.text for b in doc.blocks if b.text)
     unique_tokens = tokenizer.count(unique_original)
     all_tokens = sum(chunk.token_count for chunk in chunks)
     return {
-        "source_characters": total, "covered_source_characters": retained,
+        "source_characters": total,
+        "covered_source_characters": retained,
         "source_coverage": retained / total if total else 1.0,
-        "lost_spans": missing, "duplicated_source_characters": duplicate,
+        "lost_spans": missing,
+        "duplicated_source_characters": duplicate,
         "token_duplication_ratio": all_tokens / unique_tokens if unique_tokens else 0.0,
-        "total_tokens_in_chunks": all_tokens, "unique_source_tokens": unique_tokens,
-        "chunks": len(chunks), "tokens_min": min((c.token_count for c in chunks), default=0),
+        "total_tokens_in_chunks": all_tokens,
+        "unique_source_tokens": unique_tokens,
+        "chunks": len(chunks),
+        "tokens_min": min((c.token_count for c in chunks), default=0),
         "tokens_max": max((c.token_count for c in chunks), default=0),
         "tokens_mean": all_tokens / len(chunks) if chunks else 0.0,
         "prefix_tokens_total": sum(c.prefix_tokens for c in chunks),
@@ -362,11 +464,13 @@ def coverage_report(doc: ParsedDocument, chunks: tuple[Chunk, ...] | list[Chunk]
         "table_cells_covered": len(cells_present),
         "table_cells_total": len(cells_total),
         "table_cells_preserved": len(cells_present) == len(cells_total),
-        "locator_missing": locator_missing, "locator_incomplete": locator_incomplete,
+        "locator_missing": locator_missing,
+        "locator_incomplete": locator_incomplete,
         "locator_incorrect": locator_incorrect,
         "canonical_content_mismatch_chunks": inconsistent,
         "deterministic_ids_unique": len({c.id for c in chunks}) == len(chunks),
-        "extraction_status": doc.status, "source_diagnostics": list(doc.diagnostics),
+        "extraction_status": doc.status,
+        "source_diagnostics": list(doc.diagnostics),
     }
 
 

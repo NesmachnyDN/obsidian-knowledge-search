@@ -3,11 +3,12 @@
 No model import, download, inference, source indexing or process spawn on import.
 Actual inference requires a separately authorized cgroup-scoped experiment.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
-from importlib.metadata import version, PackageNotFoundError
+from importlib.metadata import version
 import json
 import math
 import os
@@ -61,11 +62,15 @@ def verify_model_snapshot(snapshot: Path, *, manifest_path: Path = MANIFEST) -> 
     """Verify exact cached revision, source license and weight bytes; no model loading."""
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if (manifest["schema_version"] != 1 or snapshot.name != manifest["revision"]
-                or not snapshot.is_dir() or manifest["hidden_size"] != 1024
-                or manifest["model_type"] != "xlm-roberta"
-                or manifest["serialization_version"] != SERIALIZATION_VERSION
-                or manifest["license"] != "MIT"):
+        if (
+            manifest["schema_version"] != 1
+            or snapshot.name != manifest["revision"]
+            or not snapshot.is_dir()
+            or manifest["hidden_size"] != 1024
+            or manifest["model_type"] != "xlm-roberta"
+            or manifest["serialization_version"] != SERIALIZATION_VERSION
+            or manifest["license"] != "MIT"
+        ):
             raise EmbeddingUnavailable("MODEL_INCOMPATIBLE")
         for name, record in manifest["files"].items():
             if name not in ("README.md", "config.json", "pytorch_model.bin"):
@@ -79,10 +84,12 @@ def verify_model_snapshot(snapshot: Path, *, manifest_path: Path = MANIFEST) -> 
         if "license: mit" not in card.lower().split("---", 2)[1]:
             raise EmbeddingUnavailable("MODEL_INCOMPATIBLE")
         config = json.loads((snapshot / "config.json").read_text(encoding="utf-8"))
-        if (config.get("model_type") != "xlm-roberta"
-                or config.get("hidden_size") != manifest["hidden_size"]
-                or config.get("architectures") != ["XLMRobertaModel"]
-                or config.get("max_position_embeddings", 0) < EXPERIMENT_MAX_TOKENS + 2):
+        if (
+            config.get("model_type") != "xlm-roberta"
+            or config.get("hidden_size") != manifest["hidden_size"]
+            or config.get("architectures") != ["XLMRobertaModel"]
+            or config.get("max_position_embeddings", 0) < EXPERIMENT_MAX_TOKENS + 2
+        ):
             raise EmbeddingUnavailable("MODEL_INCOMPATIBLE")
         return manifest
     except EmbeddingUnavailable:
@@ -92,8 +99,11 @@ def verify_model_snapshot(snapshot: Path, *, manifest_path: Path = MANIFEST) -> 
 
 
 def validate_dense_vector(values: list[float], expected_dimension: int = 1024) -> tuple[float, ...]:
-    if (not isinstance(values, list) or len(values) != expected_dimension
-            or any(type(value) not in (float, int) or not math.isfinite(value) for value in values)):
+    if (
+        not isinstance(values, list)
+        or len(values) != expected_dimension
+        or any(type(value) not in (float, int) or not math.isfinite(value) for value in values)
+    ):
         raise EmbeddingUnavailable("VECTOR_INVALID")
     norm = math.hypot(*(float(value) for value in values))
     if not math.isfinite(norm) or norm < 1e-12:
@@ -115,7 +125,8 @@ def _strict_cgroup_limit(path: Path, maximum: int) -> int:
 
 
 def verify_active_experiment_guard(
-    *, cgroup_root: Path = Path("/sys/fs/cgroup"),
+    *,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
     cgroup_file: Path = Path("/proc/self/cgroup"),
     network_file: Path = Path("/proc/net/dev"),
 ) -> None:
@@ -123,9 +134,11 @@ def verify_active_experiment_guard(
     if os.environ.get("OKS_03A_EXPLICIT_MODEL_APPROVAL") != "1":
         raise EmbeddingUnavailable("APPROVAL_REQUIRED")
     try:
-        entries = [line.split("::", 1)[1].strip()
-                   for line in cgroup_file.read_text(encoding="ascii").splitlines()
-                   if line.startswith("0::")]
+        entries = [
+            line.split("::", 1)[1].strip()
+            for line in cgroup_file.read_text(encoding="ascii").splitlines()
+            if line.startswith("0::")
+        ]
         if len(entries) != 1 or EXPECTED_SCOPE not in entries[0].split("/"):
             raise EmbeddingUnavailable("RESOURCE_GUARD_UNAVAILABLE")
         directory = cgroup_root / entries[0].lstrip("/")
@@ -138,9 +151,11 @@ def verify_active_experiment_guard(
             raise EmbeddingUnavailable("RESOURCE_GUARD_UNAVAILABLE")
         if len(os.sched_getaffinity(0)) > 2:
             raise EmbeddingUnavailable("RESOURCE_GUARD_UNAVAILABLE")
-        interfaces = {line.split(":", 1)[0].strip()
-                      for line in network_file.read_text(encoding="ascii").splitlines()
-                      if ":" in line}
+        interfaces = {
+            line.split(":", 1)[0].strip()
+            for line in network_file.read_text(encoding="ascii").splitlines()
+            if ":" in line
+        }
         if interfaces != {"lo"}:
             raise EmbeddingUnavailable("OFFLINE_GUARD_UNAVAILABLE")
     except EmbeddingUnavailable:
@@ -165,9 +180,14 @@ def validate_input(text: str, *, max_tokens: int, ceiling: int = EXPERIMENT_MAX_
 class OfflineDenseReference:
     """Model-backed dense embeddings. Instantiate only inside authorized, guarded scope."""
 
-    def __init__(self, snapshot: Path, *, max_tokens: int = EXPERIMENT_MAX_TOKENS,
-                 admission: Callable[[], None] = verify_active_experiment_guard,
-                 ceiling: int = EXPERIMENT_MAX_TOKENS):
+    def __init__(
+        self,
+        snapshot: Path,
+        *,
+        max_tokens: int = EXPERIMENT_MAX_TOKENS,
+        admission: Callable[[], None] = verify_active_experiment_guard,
+        ceiling: int = EXPERIMENT_MAX_TOKENS,
+    ):
         admission()
         if ceiling not in (EXPERIMENT_MAX_TOKENS, ADVANCED_MAX_TOKENS):
             raise EmbeddingUnavailable("INPUT_INVALID")
@@ -188,12 +208,17 @@ class OfflineDenseReference:
         # Verify that the 02C exact-token contract is also the actual model-runtime input.
         try:
             runtime_tokenizer = AutoTokenizer.from_pretrained(
-                str(snapshot), local_files_only=True, trust_remote_code=False,
+                str(snapshot),
+                local_files_only=True,
+                trust_remote_code=False,
                 use_fast=True,
             )
             for sample in ("ID-42 / RFC 9110", "Раздел: договор № АБ-17", "emoji 🚀 CRLF\\r\\n"):
                 actual = runtime_tokenizer(
-                    sample, add_special_tokens=True, truncation=False, padding=False,
+                    sample,
+                    add_special_tokens=True,
+                    truncation=False,
+                    padding=False,
                 )["input_ids"]
                 expected = counter._raw.encode(sample, add_special_tokens=True).ids
                 if actual != expected:
@@ -204,7 +229,9 @@ class OfflineDenseReference:
             raise EmbeddingUnavailable("TOKENIZER_INCOMPATIBLE") from exc
         try:
             model = AutoModel.from_pretrained(
-                str(snapshot), local_files_only=True, trust_remote_code=False,
+                str(snapshot),
+                local_files_only=True,
+                trust_remote_code=False,
                 use_safetensors=False,
             )
             model.eval()

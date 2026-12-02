@@ -1,5 +1,6 @@
 import { reloadBarrierMap, publishDrain, trackReloadDrain } from './reload-barrier';
 import { randomUUID } from 'node:crypto';
+import { join, resolve } from 'node:path';
 import {
   GenerationPolicyHost,
   ProcessingPolicyHost,
@@ -49,15 +50,14 @@ import {
   FileSystemAdapter,
   getLanguage,
   MarkdownView,
-  Modal,
   Notice,
   Plugin,
   TFile,
-  type App,
   type TAbstractFile,
 } from 'obsidian';
 import { ProbeController } from './controller';
-import { FIXTURE_PATH, type Response } from './protocol';
+import { ResultModal } from './search/probe-result-modal';
+import { FIXTURE_PATH } from './protocol';
 import { Supervisor } from './supervisor';
 import { StandaloneEngine } from './standalone/engine';
 import { createVerifiedAttachmentPort, type AttachmentPort } from './standalone/attachment-port';
@@ -65,7 +65,6 @@ import { BoundedVaultReader, privateIndexPath } from './standalone/source';
 import { GenerationStore } from './standalone/storage';
 import { WorkerMarkdownParser } from './standalone/worker';
 import { hash, StandaloneError, validDocumentPath, type EvidenceHit } from './standalone/contracts';
-import { join, resolve } from 'node:path';
 import { SearchController, StandaloneApi } from './search/controller';
 import { purgeDerivedIndex } from './search/purge';
 import { defaultSettings, parseSettings, type SearchSettings } from './search/settings';
@@ -73,10 +72,11 @@ import { configuredGraph } from './search/graph-settings';
 import { SearchSettingsTab } from './search/settings-tab';
 import { SearchView, SEARCH_VIEW } from './search/view';
 import { ChatView, CHAT_VIEW } from './search/chat-view';
+import { ChatSettingsModal } from './search/chat-settings-modal';
 import { editorChatScope } from './search/chat-native-scope';
 import { settingsLocale } from './search/settings-i18n';
-import { renderProviderSettings, type AiDrafts } from './ai/settings-ui';
-import { applySettingsLayout } from './search/settings-layout';
+import { registerCoreCommands, registerAdvancedCommands } from './search/host-commands';
+import { nativeSourceObligations, registerNativeSourceEvents } from './search/host-source-events';
 import { obsidianNavigator, obsidianAttachmentLinks } from './search/obsidian-navigation';
 import { verifySpan, type SourceNavigator } from './search/navigation';
 import {
@@ -93,31 +93,10 @@ const ingestionBarriers = reloadBarrierMap('oks.ingestion.close-barriers.v1');
 const lifecycleBarriers = reloadBarrierMap('oks.policy.lifecycle-owner.close-barriers.v1');
 const settingsBarriers = reloadBarrierMap('oks.settings.close-barriers.v1');
 
-class ResultModal extends Modal {
-  constructor(
-    app: App,
-    private readonly response: Response,
-  ) {
-    super(app);
-  }
-  onOpen(): void {
-    const node = document.createElement('pre');
-    const r = this.response;
-    node.textContent = !r.ok
-      ? `Probe error: ${r.error.code}`
-      : r.evidence === null
-        ? 'No matching evidence.'
-        : `${r.evidence.excerpt}\n\n${FIXTURE_PATH}:${r.evidence.line}\nSHA-256: ${r.evidence.digest}\nRequest: ${r.id}`;
-    this.contentEl.appendChild(node);
-  }
-  onClose(): void {
-    this.contentEl.replaceChildren();
-  }
-}
 export default class SyntheticEvidencePlugin extends Plugin {
   settings: SearchSettings = defaultSettings();
   private navigator?: SourceNavigator<TFile>;
-  private chatSettings?: Modal;
+  private chatSettings?: ChatSettingsModal;
   private settingsTab?: SearchSettingsTab;
   private chatOpenEpoch = 0;
   private retiringNavigator?: SourceNavigator<TFile>;
@@ -446,57 +425,12 @@ export default class SyntheticEvidencePlugin extends Plugin {
           () => this.openChatSettings(),
         ),
     );
-    const chatLabel = (en: string, ru: string) =>
-      settingsLocale(getLanguage()) === 'ru' ? ru : en;
-    const chat = (kind?: 'active-note' | 'editor-selection') => {
-      void this.openChat(kind).catch(
-        (error) =>
-          new Notice('OKS Chat: ' + (error instanceof StandaloneError ? error.code : 'NOT_READY')),
-      );
-    };
-    this.addRibbonIcon('messages-square', chatLabel('Open OKS chat', 'Открыть чат OKS'), () =>
-      chat(),
-    );
-    this.addCommand({
-      id: 'open-chat',
-      name: chatLabel('Open OKS chat', 'Открыть чат OKS'),
-      callback: () => chat(),
+    registerCoreCommands(this, {
+      openChat: (kind) => this.openChat(kind),
+      openFirstSource: () => this.searchController.open(0),
+      openBaselinePreview: () => this.openInitialBaselinePreview(),
+      controlSearch: (action) => this.controlSearch(action),
     });
-    this.addCommand({
-      id: 'open-chat-active-note',
-      name: chatLabel('Chat with active note', 'Чат по активной заметке'),
-      callback: () => chat('active-note'),
-    });
-    this.addCommand({
-      id: 'open-chat-editor-selection',
-      name: chatLabel('Chat with editor selection', 'Чат по выделенному фрагменту'),
-      callback: () => chat('editor-selection'),
-    });
-    this.addCommand({
-      id: 'open-first-search-source',
-      name: 'Verify and open first search source',
-      callback: () => {
-        void this.searchController.open(0);
-      },
-    });
-    this.addCommand({
-      id: 'confirm-initial-lifecycle-baseline',
-      name: chatLabel(
-        'Preview initial existing-material baseline',
-        'Просмотреть исходный набор существующих материалов',
-      ),
-      callback: () => {
-        void this.openInitialBaselinePreview();
-      },
-    });
-    for (const action of ['pause', 'resume', 'cancel', 'rebuild'] as const)
-      this.addCommand({
-        id: `${action}-standalone`,
-        name: `${action[0]!.toUpperCase() + action.slice(1)} Standalone indexing`,
-        callback: () => {
-          void this.controlSearch(action);
-        },
-      });
     this.controller = new ProbeController(new Supervisor(), {
       status: (value) => {
         if (this.unloaded) return;
@@ -544,68 +478,14 @@ export default class SyntheticEvidencePlugin extends Plugin {
     };
     this.registerEvent(this.app.workspace.on('file-open', retirePreview));
     this.registerEvent(this.app.workspace.on('active-leaf-change', retirePreview));
-    this.addCommand({
-      id: 'ingest-active-advanced-source',
-      name: 'Ingest active Vault document (Advanced opt-in)',
-      callback: () => {
-        void this.ingestAdvancedActiveFile().catch(
-          (error) =>
-            new Notice(
-              'OKS Advanced: ' +
-                (error instanceof IngestError ? error.code : 'ADVANCED_UNAVAILABLE'),
-            ),
-        );
-      },
-    });
-    this.addCommand({
-      id: 'index-active-advanced-source',
-      name: 'Build BGE-M3 index for active Vault document (Advanced)',
-      callback: () => {
-        void this.indexAdvancedActiveFile().catch(
-          (error) =>
-            new Notice(
-              'OKS Advanced: ' + (error instanceof Error ? error.message : 'INDEX_FAILED'),
-            ),
-        );
-      },
-    });
-    this.addCommand({
-      id: 'rebuild-active-advanced-source',
-      name: 'Rebuild model index for active Vault document (Advanced)',
-      callback: () => {
-        void this.indexAdvancedActiveFile(true).catch(
-          (error) =>
-            new Notice(
-              'OKS Advanced: ' + (error instanceof Error ? error.message : 'INDEX_FAILED'),
-            ),
-        );
-      },
-    });
-    this.addCommand({
-      id: 'open-advanced-search',
-      name: 'Open Advanced lexical/dense/hybrid search',
-      callback: () => {
-        this.openAdvancedSearch();
-      },
-    });
-    this.addCommand({
-      id: 'cancel-advanced-work',
-      name: 'Cancel Advanced indexing / retrieval',
-      callback: () => {
-        void this.cancelAdvancedWork().catch(() => new Notice('OKS Advanced: cancel failed'));
-      },
-    });
-    this.addCommand({
-      id: 'run-synthetic-evidence-probe',
-      name: 'Run synthetic evidence probe',
-      callback: () => {
-        void this.runProbe();
-      },
-    });
-    this.addCommand({
-      id: 'cancel-synthetic-evidence-probe',
-      name: 'Cancel synthetic evidence probe',
-      callback: () => this.controller?.cancel(),
+    registerAdvancedCommands(this, {
+      ingest: () => this.ingestAdvancedActiveFile(),
+      index: (rebuild) =>
+        rebuild ? this.indexAdvancedActiveFile(true) : this.indexAdvancedActiveFile(),
+      openSearch: () => this.openAdvancedSearch(),
+      cancel: () => this.cancelAdvancedWork(),
+      runProbe: () => this.runProbe(),
+      cancelProbe: () => this.controller?.cancel(),
     });
     // Changes can arrive before the asynchronous core has opened; startup does
     // a full authoritative reconciliation after the event handlers are registered.
@@ -640,15 +520,13 @@ export default class SyntheticEvidencePlugin extends Plugin {
         dense = this.denseHost;
       const ingestion = this.advancedIngestion,
         retrieval = this.advancedRetrieval;
-      const obligations: (() => void)[] = [
-        () => navigator?.invalidate(),
-        ...paths.map((path) => () => engine?.changed(path)),
-        () => dense?.invalidateSources(paths),
-        ...paths.flatMap((path) => [
-          () => ingestion.invalidate(path),
-          () => retrieval.invalidate(path),
-        ]),
-      ];
+      const obligations = nativeSourceObligations(paths, {
+        navigator,
+        engine,
+        dense,
+        ingestion,
+        retrieval,
+      });
       if (fixtureChange) {
         const affectsFixture = paths.some(
           (path) => path === FIXTURE_PATH || FIXTURE_PATH.startsWith(path + '/'),
@@ -664,19 +542,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
       this.searchController.invalidateSource(obligations);
       this.settingsTab?.invalidateEffectivePreview();
     };
-    this.registerEvent(
-      this.app.vault.on('create', (file) => nativeChange(file, undefined, false, 'create')),
-    );
-    this.registerEvent(
-      this.app.vault.on('modify', (file) => nativeChange(file, undefined, true, 'modify')),
-    );
-    this.registerEvent(
-      this.app.vault.on('delete', (file) => nativeChange(file, undefined, true, 'delete')),
-    );
-    this.registerEvent(
-      this.app.vault.on('rename', (file, oldPath) => nativeChange(file, oldPath, true, 'rename')),
-    );
-    this.registerEvent(this.app.metadataCache.on('changed', (file) => nativeChange(file)));
+    registerNativeSourceEvents(this, nativeChange);
     // The renderer remains responsive during Obsidian's initial layout/mount.
     // A full reconciliation covers all source changes before layout readiness.
     this.app.workspace.onLayoutReady(() => {
@@ -853,47 +719,16 @@ export default class SyntheticEvidencePlugin extends Plugin {
   private openChatSettings(): void {
     if (this.unloaded) return;
     this.chatSettings?.close();
-    const plugin = this,
-      drafts: AiDrafts = {},
-      openEditors = new Set<string>(['ai-generation']);
-    const modal = new (class extends Modal {
-      private active = false;
-      private release?: () => void;
-      onOpen(): void {
-        this.active = true;
-        this.render();
-      }
-      private render(): void {
-        if (!this.active || plugin.unloaded) return;
-        this.release?.();
-        this.contentEl.replaceChildren();
-        applySettingsLayout(this.contentEl);
-        this.release = renderProviderSettings(
-          this.contentEl,
-          plugin.app,
-          plugin.settings.ai,
-          drafts,
-          openEditors,
-          plugin.settings.presentationMode === 'expert',
-          async (role, pref) => {
-            if (!this.active || plugin.unloaded || role !== 'generation')
-              throw new StandaloneError('CANCELLED');
-            await plugin.patchSettings((settings) => {
-              settings.ai[role] = pref;
-            });
-          },
-          () => this.render(),
-          undefined,
-          ['generation'],
-        );
-      }
-      onClose(): void {
-        this.active = false;
-        this.release?.();
-        this.release = undefined;
-        this.contentEl.replaceChildren();
-      }
-    })(this.app);
+    const modal = new ChatSettingsModal(
+      this.app,
+      () => this.settings,
+      () => this.unloaded,
+      async (pref) => {
+        await this.patchSettings((settings) => {
+          settings.ai.generation = pref;
+        });
+      },
+    );
     this.chatSettings = modal;
     modal.open();
   }
@@ -1147,6 +982,30 @@ export default class SyntheticEvidencePlugin extends Plugin {
   private legacySourceRouteAdmitted(): boolean {
     return false;
   }
+  /** Snapshot the existing revision; no legacy route can admit itself. */
+  private captureLegacySourceCurrent(): () => boolean {
+    const revision = this.searchController.sourceAuthorityRevision();
+    return () =>
+      !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(revision);
+  }
+  private admitLegacyDocument(
+    path: string,
+    rejected: () => Error,
+  ): { adapter: FileSystemAdapter; file: TFile; root: string; sourceCurrent: () => boolean } {
+    const sourceCurrent = this.captureLegacySourceCurrent();
+    const adapter = this.app.vault.adapter;
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (
+      !sourceCurrent() ||
+      !this.layoutReady ||
+      !this.settings.ingestion.enabled ||
+      !(adapter instanceof FileSystemAdapter) ||
+      !(file instanceof TFile) ||
+      file.path !== path
+    )
+      throw rejected();
+    return { adapter, file, root: resolve(adapter.getBasePath()), sourceCurrent };
+  }
   async ingestAdvancedActiveFile(): Promise<void> {
     const file = this.app.workspace.getActiveFile();
     if (!(file instanceof TFile)) throw new IngestError('SOURCE_REJECTED');
@@ -1163,21 +1022,10 @@ export default class SyntheticEvidencePlugin extends Plugin {
   /** Public opt-in action: only existing Obsidian TFile, never arbitrary host path. */
   async ingestAdvancedPath(path: string): Promise<IngestResponse> {
     if (!this.legacySourceRouteAdmitted()) throw new IngestError('ADVANCED_UNAVAILABLE');
-    const sourceRevision = this.searchController.sourceAuthorityRevision();
-    const sourceCurrent = () =>
-      !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(sourceRevision);
-    const adapter = this.app.vault.adapter;
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (
-      !sourceCurrent() ||
-      !this.layoutReady ||
-      !this.settings.ingestion.enabled ||
-      !(adapter instanceof FileSystemAdapter) ||
-      !(file instanceof TFile) ||
-      file.path !== path
-    )
-      throw new IngestError('SOURCE_REJECTED');
-    const root = resolve(adapter.getBasePath());
+    const { adapter, file, root, sourceCurrent } = this.admitLegacyDocument(
+      path,
+      () => new IngestError('SOURCE_REJECTED'),
+    );
     try {
       await ingestionBarriers.get(root);
     } catch {
@@ -1200,9 +1048,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
   /** Re-reads source bytes before returning any Advanced evidence to a caller. */
   async verifiedAdvancedResult(path: string): Promise<IngestResponse | null> {
     if (!this.legacySourceRouteAdmitted()) return null;
-    const sourceRevision = this.searchController.sourceAuthorityRevision();
-    const sourceCurrent = () =>
-      !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(sourceRevision);
+    const sourceCurrent = this.captureLegacySourceCurrent();
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!this.settings.ingestion.enabled || !sourceCurrent() || !(file instanceof TFile))
       return null;
@@ -1238,21 +1084,10 @@ export default class SyntheticEvidencePlugin extends Plugin {
   }
   async indexAdvancedPath(path: string, rebuild = false): Promise<void> {
     if (!this.legacySourceRouteAdmitted()) throw new ModelError('MODEL_UNAVAILABLE');
-    const sourceRevision = this.searchController.sourceAuthorityRevision();
-    const sourceCurrent = () =>
-      !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(sourceRevision);
-    const adapter = this.app.vault.adapter;
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (
-      !sourceCurrent() ||
-      !this.layoutReady ||
-      !this.settings.ingestion.enabled ||
-      !(adapter instanceof FileSystemAdapter) ||
-      !(file instanceof TFile) ||
-      file.path !== path
-    )
-      throw new ModelError('SOURCE_REJECTED');
-    const root = resolve(adapter.getBasePath());
+    const { adapter, file, root, sourceCurrent } = this.admitLegacyDocument(
+      path,
+      () => new ModelError('SOURCE_REJECTED'),
+    );
     try {
       await ingestionBarriers.get(root);
     } catch {
@@ -1282,9 +1117,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
   }
   async searchAdvanced(request: RetrievalRequest): Promise<RetrievalResponse> {
     if (!this.legacySourceRouteAdmitted()) throw new ModelError('MODEL_UNAVAILABLE');
-    const sourceRevision = this.searchController.sourceAuthorityRevision();
-    const sourceCurrent = () =>
-      !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(sourceRevision);
+    const sourceCurrent = this.captureLegacySourceCurrent();
     const adapter = this.app.vault.adapter;
     if (
       !sourceCurrent() ||
@@ -1338,9 +1171,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
   }
   async openAdvancedHit(hit: AdvancedEvidenceHit): Promise<void> {
     if (!this.legacySourceRouteAdmitted()) throw new ModelError('MODEL_UNAVAILABLE');
-    const sourceRevision = this.searchController.sourceAuthorityRevision();
-    const sourceCurrent = () =>
-      !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(sourceRevision);
+    const sourceCurrent = this.captureLegacySourceCurrent();
     const path = hit.vaultRelativeReference,
       file = this.app.vault.getAbstractFileByPath(path);
     const adapter = this.app.vault.adapter;

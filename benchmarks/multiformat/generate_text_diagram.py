@@ -3,14 +3,15 @@
 No third-party packages, network, real source data or Office/diagram rendering.
 The raw-DEFLATE stored block is intentionally deterministic across zlib versions.
 """
+
 from __future__ import annotations
 
 import argparse
 import base64
-from hashlib import sha256
 import json
-from pathlib import Path
 import struct
+from hashlib import sha256
+from pathlib import Path
 from urllib.parse import quote
 from xml.sax.saxutils import quoteattr
 
@@ -65,12 +66,24 @@ def fixtures() -> dict[str, bytes]:
         "d02.mermaid": _text('flowchart LR\r\n A["REQ-DA-102"] --> B["СХЕМА-ДА-102"]\r\n'),
         "d03.mmd": _text('flowchart TD\n A["REQ-DA-103"] --> B["СХЕМА-ДА-103"]\n'),
         "d04.mmd": _text('flowchart TD\r\n A["REQ-DA-104"] --> B["СХЕМА-ДА-104"]\r\n'),
-        "d05.uml": _text('@startuml\n component "REQ-DA-105" as A\n component "СХЕМА-ДА-105" as B\n A --> B\n@enduml\n'),
-        "d06.uml": _text('@startuml\r\n component "REQ-DA-106" as A\r\n component "СХЕМА-ДА-106" as B\r\n A --> B\r\n@enduml\r\n'),
-        "d07.puml": _text('@startuml\n component "REQ-DA-107" as A\n component "СХЕМА-ДА-107" as B\n A --> B\n@enduml\n'),
-        "d08.puml": _text('@startuml\r\n component "REQ-DA-108" as A\r\n component "СХЕМА-ДА-108" as B\r\n A --> B\r\n@enduml\r\n'),
-        "d09.plantuml": _text('@startuml\n component "REQ-DA-109" as A\n component "СХЕМА-ДА-109" as B\n A --> B\n@enduml\n'),
-        "d10.plantuml": _text('@startuml\r\n component "REQ-DA-110" as A\r\n component "СХЕМА-ДА-110" as B\r\n A --> B\r\n@enduml\r\n'),
+        "d05.uml": _text(
+            '@startuml\n component "REQ-DA-105" as A\n component "СХЕМА-ДА-105" as B\n A --> B\n@enduml\n'
+        ),
+        "d06.uml": _text(
+            '@startuml\r\n component "REQ-DA-106" as A\r\n component "СХЕМА-ДА-106" as B\r\n A --> B\r\n@enduml\r\n'
+        ),
+        "d07.puml": _text(
+            '@startuml\n component "REQ-DA-107" as A\n component "СХЕМА-ДА-107" as B\n A --> B\n@enduml\n'
+        ),
+        "d08.puml": _text(
+            '@startuml\r\n component "REQ-DA-108" as A\r\n component "СХЕМА-ДА-108" as B\r\n A --> B\r\n@enduml\r\n'
+        ),
+        "d09.plantuml": _text(
+            '@startuml\n component "REQ-DA-109" as A\n component "СХЕМА-ДА-109" as B\n A --> B\n@enduml\n'
+        ),
+        "d10.plantuml": _text(
+            '@startuml\r\n component "REQ-DA-110" as A\r\n component "СХЕМА-ДА-110" as B\r\n A --> B\r\n@enduml\r\n'
+        ),
         "x01.drawio": _drawio("REQ-XA-101", "REQ-XA-102", "СХЕМА-ХА-102", False),
         "x02.drawio": _drawio("REQ-XA-103", "REQ-XA-104", "СХЕМА-ХА-104", False),
         "x03.drawio": _drawio("REQ-XA-105", "REQ-XA-106", "СХЕМА-ХА-106", True),
@@ -79,14 +92,22 @@ def fixtures() -> dict[str, bytes]:
         "n01.txt": b"invalid \xff\x00\n",
         "n02.txt": b"\x98\n",  # undefined CP1251 byte
         "n03.txt": _text("Неоднозначная кодировка\n", "cp1251"),
-        "n04.puml": _text('@startuml\n!includeurl https://example.invalid/synthetic.puml\ncomponent "LOCAL-ONLY-401"\n@enduml\n'),
+        "n04.puml": _text(
+            '@startuml\n!includeurl https://example.invalid/synthetic.puml\ncomponent "LOCAL-ONLY-401"\n@enduml\n'
+        ),
         "n05.drawio": b'<mxfile compressed="true"><diagram id="bad">not-valid-base64!</diagram></mxfile>',
-        "n06.drawio": b'<mxfile><diagram><mxGraphModel><root></mxGraphModel></diagram></mxfile>',
-        "n07.drawio": _text('<mxfile compressed="false"><diagram id="p1"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="n1" vertex="1" parent="1" value="LOCAL-ONLY-402"/><mxCell id="e1" edge="1" source="n1" target="missing" parent="1" value="LOCAL-EDGE-402"/></root></mxGraphModel></diagram></mxfile>'),
+        "n06.drawio": b"<mxfile><diagram><mxGraphModel><root></mxGraphModel></diagram></mxfile>",
+        "n07.drawio": _text(
+            '<mxfile compressed="false"><diagram id="p1"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="n1" vertex="1" parent="1" value="LOCAL-ONLY-402"/><mxCell id="e1" edge="1" source="n1" target="missing" parent="1" value="LOCAL-EDGE-402"/></root></mxGraphModel></diagram></mxfile>'
+        ),
         "n08.drawio": _text("not a diagram\n"),
         "n09.drawio": b'<!DOCTYPE mxfile [<!ENTITY x SYSTEM "https://example.invalid/synthetic.dtd">]><mxfile><diagram>&x;</diagram></mxfile>',
-        "owner-a.md": _text("---\nai_indexing: full\nllm_processing: external\n---\n# Synthetic card A\n[[x01.drawio]]\n"),
-        "owner-b.md": _text("---\nai_indexing: none\nllm_processing: private\n---\n# Synthetic card B\n[[x01.drawio]]\n"),
+        "owner-a.md": _text(
+            "---\nai_indexing: full\nllm_processing: external\n---\n# Synthetic card A\n[[x01.drawio]]\n"
+        ),
+        "owner-b.md": _text(
+            "---\nai_indexing: none\nllm_processing: private\n---\n# Synthetic card B\n[[x01.drawio]]\n"
+        ),
         "backlink.md": _text("# Synthetic unrelated backlink\n[[x01.drawio]]\n"),
     }
     # Ownership and identity are test scenario expectations, not inferred from links.
@@ -102,8 +123,10 @@ def manifest(sources: dict[str, bytes], oracle_bytes: bytes) -> dict:
     return {
         "schema": "oks-06g1b-text-diagram-v1",
         "oracle_sha256": sha256(oracle_bytes).hexdigest(),
-        "sources": {name: {"sha256": sha256(data).hexdigest(), "bytes": len(data)}
-                    for name, data in sorted(sources.items())},
+        "sources": {
+            name: {"sha256": sha256(data).hexdigest(), "bytes": len(data)}
+            for name, data in sorted(sources.items())
+        },
     }
 
 
@@ -111,9 +134,17 @@ def materialize(output: Path, sources: dict[str, bytes]) -> None:
     """Create a fresh disposable directory; never replace any existing file."""
     if not sources or len(sources) > 64:
         raise ValueError("fixture count")
-    if any(not isinstance(name,str) or not name or Path(name).name != name or name in (".","..")
-           or "\\" in name or "\0" in name or not isinstance(data,bytes) or len(data)>65536
-           for name,data in sources.items()):
+    if any(
+        not isinstance(name, str)
+        or not name
+        or Path(name).name != name
+        or name in (".", "..")
+        or "\\" in name
+        or "\0" in name
+        or not isinstance(data, bytes)
+        or len(data) > 65536
+        for name, data in sources.items()
+    ):
         raise ValueError("fixture identity/bound")
     output.mkdir(exist_ok=False)
     for name, data in sorted(sources.items()):
@@ -123,7 +154,9 @@ def materialize(output: Path, sources: dict[str, bytes]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True, help="new disposable fixture directory")
+    parser.add_argument(
+        "--output", type=Path, required=True, help="new disposable fixture directory"
+    )
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
     sources = fixtures()

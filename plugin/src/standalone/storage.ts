@@ -1,6 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, readdir, unlink } from 'node:fs/promises';
 import { basename, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import {
   BOUNDS,
@@ -16,7 +14,12 @@ import {
 } from './contracts';
 
 import {
+  atomicFile,
+  authenticatedFallback,
+  prepareRollback,
+  authenticateRejectedRename,
   decodeGenerationPointer,
+  readBounded,
   samePointer,
   syncDir,
   type GenerationPointer,
@@ -70,70 +73,6 @@ async function generationCapacity(dir: string, extra: number): Promise<void> {
   const count = (await readdir(dir)).filter((name) => /^gen-[0-9a-f]{64}\.json$/.test(name)).length;
   // Two retained generations plus at most two abandoned crash candidates.
   if (count + extra > 4) throw new StandaloneError('INDEX_LIMIT');
-}
-async function readBounded(path: string, max: number): Promise<Buffer | null> {
-  let fd;
-  try {
-    fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
-  }
-  try {
-    const before = await fd.stat();
-    if (!before.isFile() || before.nlink !== 1 || before.size < 1 || before.size > max)
-      throw new StandaloneError('INDEX_CORRUPT');
-    const content = Buffer.alloc(before.size);
-    let count = 0;
-    while (count < content.length) {
-      const { bytesRead } = await fd.read(content, count, content.length - count, count);
-      if (!bytesRead) break;
-      count += bytesRead;
-    }
-    const after = await fd.stat();
-    if (
-      count !== content.length ||
-      after.mtimeMs !== before.mtimeMs ||
-      after.ctimeMs !== before.ctimeMs
-    )
-      throw new StandaloneError('INDEX_CORRUPT');
-    return content;
-  } finally {
-    await fd.close();
-  }
-}
-async function atomicFile(
-  dir: string,
-  dest: string,
-  data: Buffer,
-  beforeRename?: () => void,
-  afterRename?: () => void,
-): Promise<void> {
-  const temporary = join(dir, '.stage-' + randomUUID());
-  const handle = await open(
-    temporary,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-    0o600,
-  );
-  try {
-    try {
-      await handle.writeFile(data);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    // Last cancellable boundary: no await between the guard and starting rename.
-    // A rename already started cannot be safely revoked by a later cancel.
-    beforeRename?.();
-    await rename(temporary, join(dir, dest));
-    // A successful rename is already visible; notify the owner before any
-    // subsequent awaited fsync or garbage collection can fail or be delayed.
-    afterRename?.();
-    await syncDir(dir);
-  } catch (error) {
-    await unlink(temporary).catch(() => {});
-    throw error;
-  }
 }
 function generationByteLimit(schema: GenerationSchema): number {
   return schema === MIXED_SCHEMA ? BOUNDS.practicalGenerationBytes : BOUNDS.generationBytes;
@@ -195,23 +134,6 @@ export class GenerationStore {
       throw new StandaloneError('INDEX_INCOMPATIBLE');
     return parsed;
   }
-  private async validFallback(current: Pointer): Promise<Pointer | null> {
-    for (const name of ['INFLIGHT_PREVIOUS', 'PREVIOUS'] as const) {
-      try {
-        const fallback = await this.readPointer(name);
-        if (fallback && !samePointer(fallback, current)) {
-          await this.generation(fallback);
-          return fallback;
-        }
-      } catch (error) {
-        if (error instanceof StandaloneError && error.code === 'VAULT_IDENTITY_CHANGED')
-          throw error;
-        // A corrupt older rollback is never treated as evidence; a later
-        // compatible fallback may still be available.
-      }
-    }
-    return null;
-  }
   async load(): Promise<LoadResult> {
     let currentError: string | null = null;
     // INFLIGHT_PREVIOUS is fsynced before CURRENT publication. It remains
@@ -229,7 +151,11 @@ export class GenerationStore {
         // A repaired CURRENT can republish the SAME generation. Retain the
         // older authenticated rollback rather than turning PREVIOUS into a
         // self-reference and garbage-collecting the only recovery candidate.
-        this.previousPointer = await this.validFallback(pointer);
+        this.previousPointer = await authenticatedFallback(
+          pointer,
+          (name) => this.readPointer(name),
+          (p) => this.generation(p),
+        );
         return {
           generation,
           recovered: name !== 'CURRENT',
@@ -295,60 +221,13 @@ export class GenerationStore {
     // PREVIOUS is the *last completed* publication's rollback, and must NOT
     // change before CURRENT publishes. A durable prepublication pointer bridges
     // the crash window between CURRENT rename and the later PREVIOUS update.
-    if (this.currentPointer) {
-      // Never replace the last valid rollback with a predecessor whose
-      // generation bytes have become corrupt since the store was loaded.
-      await this.generation(this.currentPointer);
-      let inFlight: Pointer | null;
-      try {
-        inFlight = await this.readPointer('INFLIGHT_PREVIOUS');
-      } catch (error) {
-        if (!(
-          error instanceof StandaloneError &&
-          (error.code === 'INDEX_CORRUPT' || error.code === 'INDEX_INCOMPATIBLE')
-        ))
-          throw error;
-        // A malformed derived in-flight pointer is not a usable rollback.
-        // Keep the authenticated CURRENT and do not overwrite PREVIOUS.
-        inFlight = null;
-      }
-      if (inFlight && !samePointer(inFlight, this.currentPointer)) {
-        // A previous publication may have committed CURRENT but failed to
-        // finalize PREVIOUS. Only a still-authentic rollback may replace it.
-        // A corrupt candidate (e.g. B after recovery of valid A) must not
-        // permanently block republishing A or destroy the older PREVIOUS.
-        try {
-          await this.generation(inFlight);
-        } catch (error) {
-          if (!(
-            error instanceof StandaloneError &&
-            (error.code === 'INDEX_CORRUPT' || error.code === 'INDEX_INCOMPATIBLE')
-          ))
-            throw error;
-          inFlight = null;
-        }
-      }
-      if (inFlight && !samePointer(inFlight, this.currentPointer)) {
-        let saved: Pointer | null;
-        try {
-          saved = await this.readPointer('PREVIOUS');
-        } catch {
-          saved = null;
-        }
-        if (!samePointer(saved, inFlight))
-          await atomicFile(this.dir, 'PREVIOUS', Buffer.from(JSON.stringify(inFlight)));
-      }
-      // An initial publication has no older rollback pointer. Seed this
-      // empty slot with the current valid generation, never overwrite an
-      // existing PREVIOUS before a later CURRENT is published.
-      if (!(await this.readPointer('PREVIOUS')))
-        await atomicFile(this.dir, 'PREVIOUS', Buffer.from(JSON.stringify(this.currentPointer)));
-      await atomicFile(
-        this.dir,
-        'INFLIGHT_PREVIOUS',
-        Buffer.from(JSON.stringify(this.currentPointer)),
+    if (this.currentPointer)
+      await prepareRollback(
+        () => this.currentPointer!,
+        (name) => this.readPointer(name),
+        (p) => this.generation(p),
+        (name, bytes) => atomicFile(this.dir, name, bytes),
       );
-    }
     // The only cancellable boundary is immediately before the CURRENT rename.
     // Once rename succeeds, both store and engine switch in memory synchronously;
     // subsequent directory fsync / GC failures must not report an uncommitted write.
@@ -381,26 +260,19 @@ export class GenerationStore {
         // failed. Authenticate the actual CURRENT before choosing either outcome.
         // Keep the publication boundary noncancellable while this is unresolved.
         try {
-          const observed = await this.readPointer('CURRENT');
-          if (samePointer(observed, pointer)) {
-            // The rename happened but was reported as failed. Authenticate the
-            // generation AND rollback pointer before promoting it in memory.
-            const verified = await this.generation(pointer);
-            const rollback = await this.readPointer('INFLIGHT_PREVIOUS');
-            if (!samePointer(rollback, this.currentPointer))
-              throw new StandaloneError('INDEX_PUBLICATION_UNCERTAIN');
-            if (rollback) await this.generation(rollback);
-            promote(verified);
-            publication = 'rename-authenticated-after-error';
-            warning = 'INDEX_DURABILITY_UNCERTAIN';
-          } else if (samePointer(observed, this.currentPointer)) {
-            // Confirm a rejected rename only when the OLD pointer itself is
-            // still authentic; do not silently accept damaged/foreign state.
-            if (observed) await this.generation(observed);
-            throw error;
-          } else {
-            throw new StandaloneError('INDEX_PUBLICATION_UNCERTAIN');
-          }
+          await authenticateRejectedRename(
+            error,
+            pointer,
+            () => this.currentPointer,
+            (name) => this.readPointer(name),
+            (p) => this.generation(p),
+            promote,
+            () => {
+              this.publicationUncertain = true;
+            },
+          );
+          publication = 'rename-authenticated-after-error';
+          warning = 'INDEX_DURABILITY_UNCERTAIN';
         } catch (observationError) {
           if (observationError === error) {
             // On initial publish, an unload/cancel can happen after the durable
@@ -425,10 +297,7 @@ export class GenerationStore {
             }
             throw error;
           }
-          // Unknown/mismatched CURRENT: do not accept another write on this
-          // store instance; the engine must suppress all search evidence.
-          this.publicationUncertain = true;
-          throw new StandaloneError('INDEX_PUBLICATION_UNCERTAIN');
+          throw observationError;
         }
       } else {
         // Rename confirmed but directory fsync failed: power-loss durability
