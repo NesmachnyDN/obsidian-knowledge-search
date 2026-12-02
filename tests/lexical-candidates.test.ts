@@ -1,5 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { StandaloneEngine } from '../plugin/src/standalone/engine';
+import { BoundedVaultReader } from '../plugin/src/standalone/source';
+import { GenerationStore } from '../plugin/src/standalone/storage';
 import {
   BOUNDS,
   PROTOCOL,
@@ -36,7 +42,8 @@ function note(path: string, text: string) {
 function candidates(documents: readonly SourceVersion[], request: SearchRequest) {
   const result = collectLexicalCandidates({
     documents,
-    request,
+    metadata: request.metadata,
+    range: request.range,
     query: prepareLexicalQuery(request),
     selection: prepareLexicalSelection(request),
     attachmentsEnabled: false,
@@ -114,4 +121,42 @@ test('literal ranking caps repeated occurrences and sorts equal scores by source
   );
   const overLimit = Array.from({ length: BOUNDS.termsPerQuery + 1 }, (_, i) => 't' + i).join(' ');
   assert.throws(() => prepareLexicalQuery(query(overLimit)), /QUERY_INVALID/);
+});
+
+test('ordinary engine search ignores a range added after validated admission', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'oks-lexical-range-'));
+  let engine: StandaloneEngine | undefined;
+  t.after(async () => {
+    try {
+      await engine?.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  const paths = ['a.md', 'b.md'];
+  const body = '# inherited\nneedle inside\nneedle outside\n';
+  for (const path of paths) await writeFile(join(root, path), body);
+  const reader = await BoundedVaultReader.open(root, () => paths);
+  const store = await GenerationStore.open(join(root, 'index'), reader.rootId);
+  engine = new StandaloneEngine(reader, store, {
+    parse: async (path, bytes, rootId) => parseMarkdown(path, bytes, rootId),
+    close: async () => {},
+  });
+  await engine.start();
+  await engine.whenIdle();
+  const document = note('a.md', body);
+  const locator = document.blocks.find((block) => block.originalText === 'needle inside')!.locator;
+  const { byteStart, byteEnd, charStart, charEnd } = locator;
+  for (const matchMode of ['terms', 'literal'] as const) {
+    const expected = await engine.search(query('needle', { matchMode }));
+    assert.equal(expected.status, 'ok');
+    assert.equal(expected.hits.length, 4);
+    for (const sourceSha256 of [hash('wrong version'), document.sha256]) {
+      const request = query('needle', { matchMode });
+      const pending = engine.search(request);
+      // The first asynchronous source enumeration yields before candidate admission.
+      request.range = { sourceId: 'a.md', sourceSha256, byteStart, byteEnd, charStart, charEnd };
+      assert.deepEqual(await pending, expected);
+    }
+  }
 });

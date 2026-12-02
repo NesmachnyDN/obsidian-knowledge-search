@@ -3,6 +3,7 @@ import {
   StandaloneError,
   matches,
   type LexicalBlock,
+  type OriginalRange,
   type SearchRequest,
   type Predicate,
   type SourceVersion,
@@ -50,7 +51,8 @@ export function prepareLexicalSelection(request: SearchRequest): LexicalSelectio
 
 type CandidateInput = {
   documents: readonly (SourceVersion | MixedDocument)[];
-  request: SearchRequest;
+  metadata: SearchRequest['metadata'];
+  range: Readonly<OriginalRange> | undefined;
   query: LexicalQuery;
   selection: LexicalSelection;
   attachmentsEnabled: boolean;
@@ -111,7 +113,7 @@ function scoreBlock(
 
 function documentAdmitted(
   doc: SourceVersion | MixedDocument,
-  { request, query, selection, attachmentAdmitted }: CandidateInput,
+  { range, query, selection, attachmentAdmitted }: CandidateInput,
 ): boolean {
   const { scope, formats, folderAllows, predicates } = selection;
   if ((scope && !scope.has(doc.sourceId)) || !folderAllows(doc.sourceId)) return false;
@@ -121,28 +123,26 @@ function documentAdmitted(
   } else if (query.metadataOnly || !attachmentAdmitted(doc.sourceId)) {
     return false;
   }
-  if (request.range && doc.sourceId !== request.range.sourceId) return false;
+  if (range && doc.sourceId !== range.sourceId) return false;
   return doc.extractionStatus === 'ok' || doc.extractionStatus === 'partial';
 }
 
 function appendDocumentCandidates(
   candidates: LexicalCandidate[],
   doc: Exclude<SourceVersion | MixedDocument, SegmentedAttachmentSource>,
-  { request, query, selection, attachmentsEnabled }: CandidateInput,
+  { metadata, range, query, selection, attachmentsEnabled }: CandidateInput,
 ): void {
   const metadataEvidence =
-    request.metadata || query.metadataOnly
-      ? metadataAnchor(doc, request.metadata, selection.predicates)
-      : null;
+    metadata || query.metadataOnly ? metadataAnchor(doc, metadata, selection.predicates) : null;
   // Empty text is never a wildcard: only a real, matched metadata line is evidence.
   if (query.metadataOnly) {
     if (metadataEvidence) candidates.push({ doc, block: metadataEvidence, score: 1 });
     return;
   }
-  if (doc.sourceType === 'markdown' && request.metadata && !metadataEvidence) return;
+  if (doc.sourceType === 'markdown' && metadata && !metadataEvidence) return;
   for (const block of doc.blocks) {
-    if (request.range && !containsLocator(request.range, block.locator)) continue;
-    const score = scoreBlock(block, query, !!request.range);
+    if (range && !containsLocator(range, block.locator)) continue;
+    const score = scoreBlock(block, query, !!range);
     if (score === null) continue;
     candidates.push({ doc, block, score });
     if (candidates.length > (attachmentsEnabled ? BOUNDS.practicalBlocks : BOUNDS.markdownBlocks))

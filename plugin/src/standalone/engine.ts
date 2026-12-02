@@ -1850,7 +1850,8 @@ export class StandaloneEngine {
         filterAttachmentCards(cardIndex.get(sourceId) ?? [], predicates, req.metadata).length > 0;
       const { candidates, segmented: segmentedDocs } = collectLexicalCandidates({
         documents: gen.documents,
-        request: req,
+        metadata: req.metadata,
+        range,
         query,
         selection,
         attachmentsEnabled: !!this.attachments,
