@@ -1,262 +1,531 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir,mkdtemp,readFile,readdir,rm,truncate,writeFile } from 'node:fs/promises';
-const fsPromises=require('node:fs/promises') as typeof import('node:fs/promises');
+import { mkdir, mkdtemp, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
+const fsPromises = require('node:fs/promises') as typeof import('node:fs/promises');
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { canonical,sha } from '../plugin/src/advanced/protocol';
-import { hash,SCHEMA,MARKDOWN_PROFILE,PROTOCOL } from '../plugin/src/standalone/contracts';
+import { canonical, sha } from '../plugin/src/advanced/protocol';
+import { hash, SCHEMA, PROTOCOL, type Predicate } from '../plugin/src/standalone/contracts';
+import { MARKDOWN_PROFILE } from '../plugin/src/standalone/shared';
 import { BoundedVaultReader } from '../plugin/src/standalone/source';
 import { GenerationStore } from '../plugin/src/standalone/storage';
 import { StandaloneEngine } from '../plugin/src/standalone/engine';
-import { captureHardSearchScope,HARD_SEARCH_SCOPE_VERSION } from '../plugin/src/standalone/hard-search-scope';
+import {
+  captureHardSearchScope,
+  HARD_SEARCH_SCOPE_VERSION,
+} from '../plugin/src/standalone/hard-search-scope';
 import { terms } from '../plugin/src/standalone/markdown-parse';
 import { parseMarkdown } from '../plugin/src/standalone/markdown';
-import { NATIVE_LOCATOR_VERSION,type AttachmentSourceVersion,type NativeParsedBlock } from '../plugin/src/standalone/native-document';
-import { SEGMENTED_RESOURCE_LIMITS,SegmentedGenerationStore,segmentedDiskAdmission,segmentedManifestAdmission,
-  type SegmentedAttachmentSource } from '../plugin/src/standalone/segmented-generation';
+import {
+  NATIVE_LOCATOR_VERSION,
+  type AttachmentSourceVersion,
+  type NativeParsedBlock,
+} from '../plugin/src/standalone/native-document';
+import {
+  SEGMENTED_RESOURCE_LIMITS,
+  SegmentedGenerationStore,
+  segmentedDiskAdmission,
+  segmentedManifestAdmission,
+  type SegmentedAttachmentSource,
+} from '../plugin/src/standalone/segmented-generation';
 
-const ROOT=hash('segmented-root');
-const PROFILE='oks-txt-native-v1' as const;
-const IDENTITY={schema:'oks-p1-attachment-cache-v1' as const,profileId:PROFILE,
-  optionsDigest:hash('options'),buildId:hash('build'),runtimeId:hash('runtime')};
+const ROOT = hash('segmented-root');
+const PROFILE = 'oks-txt-native-v1' as const;
+const IDENTITY = {
+  schema: 'oks-p1-attachment-cache-v1' as const,
+  profileId: PROFILE,
+  optionsDigest: hash('options'),
+  buildId: hash('build'),
+  runtimeId: hash('runtime'),
+};
 
-function block(sourceId:string,digest:string,order:number,text:string):NativeParsedBlock{
-  const locator={locatorVersion:NATIVE_LOCATOR_VERSION,locatorKind:'native' as const,sourceVersion:digest,blockOrder:order,
-    byteStart:null,byteEnd:null,charStart:null,charEnd:null,lineStart:null,lineEnd:null,
-    nativeItemRef:`line:${order+1}`,nativeRepresentation:'text-line',contentLayer:'body',locations:[],
-    table:null,row:null,diagnostics:[]};
-  return {sourceId,sourceSha256:digest,blockId:sha(canonical([digest,PROFILE,order,'paragraph',text])),order,
-    kind:'paragraph',originalText:text,headings:[],wikiLinks:[],clause:null,textNature:'verbatim',locator,cells:[],terms:terms(text)};
+function block(sourceId: string, digest: string, order: number, text: string): NativeParsedBlock {
+  const locator = {
+    locatorVersion: NATIVE_LOCATOR_VERSION,
+    locatorKind: 'native' as const,
+    sourceVersion: digest,
+    blockOrder: order,
+    byteStart: null,
+    byteEnd: null,
+    charStart: null,
+    charEnd: null,
+    lineStart: null,
+    lineEnd: null,
+    nativeItemRef: `line:${order + 1}`,
+    nativeRepresentation: 'text-line',
+    contentLayer: 'body',
+    locations: [],
+    table: null,
+    row: null,
+    diagnostics: [],
+  };
+  return {
+    sourceId,
+    sourceSha256: digest,
+    blockId: sha(canonical([digest, PROFILE, order, 'paragraph', text])),
+    order,
+    kind: 'paragraph',
+    originalText: text,
+    headings: [],
+    wikiLinks: [],
+    clause: null,
+    textNature: 'verbatim',
+    locator,
+    cells: [],
+    terms: terms(text),
+  };
 }
-function document(sourceId:string,texts:string[]):AttachmentSourceVersion{
-  const digest=hash(Buffer.from(texts.join('\n'),'utf8'));
-  return {sourceId,vaultRelativePath:sourceId,sha256:digest,sourceType:'txt',scopeId:ROOT,
-    extractionStatus:'ok',profileId:PROFILE,properties:[],wikiLinks:[],diagnostics:[],pageCount:null,
-    attachmentIdentity:IDENTITY,blocks:texts.map((text,index)=>block(sourceId,digest,index,text))};
+function document(sourceId: string, texts: string[]): AttachmentSourceVersion {
+  const digest = hash(Buffer.from(texts.join('\n'), 'utf8'));
+  return {
+    sourceId,
+    vaultRelativePath: sourceId,
+    sha256: digest,
+    sourceType: 'txt',
+    scopeId: ROOT,
+    extractionStatus: 'ok',
+    profileId: PROFILE,
+    properties: [],
+    wikiLinks: [],
+    diagnostics: [],
+    pageCount: null,
+    attachmentIdentity: IDENTITY,
+    blocks: texts.map((text, index) => block(sourceId, digest, index, text)),
+  };
 }
 
-async function fixture(action:(parent:string)=>Promise<void>):Promise<void>{
-  const parent=await mkdtemp(join(tmpdir(),'oks-segmented-generation-'));
-  try{await action(parent);}finally{await rm(parent,{recursive:true,force:true});}
+async function fixture(action: (parent: string) => Promise<void>): Promise<void> {
+  const parent = await mkdtemp(join(tmpdir(), 'oks-segmented-generation-'));
+  try {
+    await action(parent);
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
 }
 
-
-
-test('P1.5 segmented resource admission is bounded at measured manifest, shard and corpus limits',()=>{
-  assert.equal(SEGMENTED_RESOURCE_LIMITS.manifestBytes,256*1024*1024);
-  assert.equal(SEGMENTED_RESOURCE_LIMITS.evidenceBytes,96*1024*1024);
-  assert.equal(SEGMENTED_RESOURCE_LIMITS.evidenceIndexBytes,16*1024*1024);
-  assert.equal(SEGMENTED_RESOURCE_LIMITS.postingsBytes,16*1024*1024);
-  assert.equal(SEGMENTED_RESOURCE_LIMITS.totalBytes,8*1024*1024*1024);
-  assert.doesNotThrow(()=>segmentedManifestAdmission(SEGMENTED_RESOURCE_LIMITS.manifestBytes));
-  assert.throws(()=>segmentedManifestAdmission(SEGMENTED_RESOURCE_LIMITS.manifestBytes+1),/INDEX_LIMIT/);
-  assert.doesNotThrow(()=>segmentedDiskAdmission(SEGMENTED_RESOURCE_LIMITS.totalBytes-1,1));
-  assert.throws(()=>segmentedDiskAdmission(SEGMENTED_RESOURCE_LIMITS.totalBytes-1,2),/INDEX_LIMIT/);
+test('P1.5 segmented resource admission is bounded at measured manifest, shard and corpus limits', () => {
+  assert.equal(SEGMENTED_RESOURCE_LIMITS.manifestBytes, 256 * 1024 * 1024);
+  assert.equal(SEGMENTED_RESOURCE_LIMITS.evidenceBytes, 96 * 1024 * 1024);
+  assert.equal(SEGMENTED_RESOURCE_LIMITS.evidenceIndexBytes, 16 * 1024 * 1024);
+  assert.equal(SEGMENTED_RESOURCE_LIMITS.postingsBytes, 16 * 1024 * 1024);
+  assert.equal(SEGMENTED_RESOURCE_LIMITS.totalBytes, 8 * 1024 * 1024 * 1024);
+  assert.doesNotThrow(() => segmentedManifestAdmission(SEGMENTED_RESOURCE_LIMITS.manifestBytes));
+  assert.throws(
+    () => segmentedManifestAdmission(SEGMENTED_RESOURCE_LIMITS.manifestBytes + 1),
+    /INDEX_LIMIT/,
+  );
+  assert.doesNotThrow(() => segmentedDiskAdmission(SEGMENTED_RESOURCE_LIMITS.totalBytes - 1, 1));
+  assert.throws(
+    () => segmentedDiskAdmission(SEGMENTED_RESOURCE_LIMITS.totalBytes - 1, 2),
+    /INDEX_LIMIT/,
+  );
 });
 
-test('P1.5 segmented store rejects an existing corpus beyond the aggregate disk envelope',async()=>{
-  await fixture(async parent=>{
-    const dir=join(parent,'segmented');await mkdir(dir,{mode:0o700});
-    const oversized=join(dir,'oversize-derived-file');await writeFile(oversized,Buffer.alloc(1));
-    await truncate(oversized,SEGMENTED_RESOURCE_LIMITS.totalBytes+1);
-    await assert.rejects(SegmentedGenerationStore.open(parent,ROOT),/INDEX_LIMIT/);
+test('P1.5 segmented store rejects an existing corpus beyond the aggregate disk envelope', async () => {
+  await fixture(async (parent) => {
+    const dir = join(parent, 'segmented');
+    await mkdir(dir, { mode: 0o700 });
+    const oversized = join(dir, 'oversize-derived-file');
+    await writeFile(oversized, Buffer.alloc(1));
+    await truncate(oversized, SEGMENTED_RESOURCE_LIMITS.totalBytes + 1);
+    await assert.rejects(SegmentedGenerationStore.open(parent, ROOT), /INDEX_LIMIT/);
   });
 });
 
-test('P1.5 mixed owner publishes and reuses Markdown when every configured attachment is unavailable',async()=>{
-  await fixture(async parent=>{
-    const store=await SegmentedGenerationStore.open(parent,ROOT);
-    const markdown=await parseMarkdown('card.md',Buffer.from('---\nproject: synthetic\n---\nsearchable markdown remains available\n'),ROOT);
-    const committed=await store.commit([markdown]);
-    assert.equal(committed.generation.documents.length,1);
-    assert.equal(committed.generation.documents[0]!.sourceType,'markdown');
-    const reopened=await SegmentedGenerationStore.open(parent,ROOT);
-    const loaded=await reopened.load();
-    assert.equal(loaded.error,null);
-    assert.equal(loaded.generation?.generationId,committed.generation.generationId);
-    assert.equal(loaded.generation?.documents[0]?.sourceId,'card.md');
+test('P1.5 mixed owner publishes and reuses Markdown when every configured attachment is unavailable', async () => {
+  await fixture(async (parent) => {
+    const store = await SegmentedGenerationStore.open(parent, ROOT);
+    const markdown = await parseMarkdown(
+      'card.md',
+      Buffer.from('---\nproject: synthetic\n---\nsearchable markdown remains available\n'),
+      ROOT,
+    );
+    const committed = await store.commit([markdown]);
+    assert.equal(committed.generation.documents.length, 1);
+    assert.equal(committed.generation.documents[0]!.sourceType, 'markdown');
+    const reopened = await SegmentedGenerationStore.open(parent, ROOT);
+    const loaded = await reopened.load();
+    assert.equal(loaded.error, null);
+    assert.equal(loaded.generation?.generationId, committed.generation.generationId);
+    assert.equal(loaded.generation?.documents[0]?.sourceId, 'card.md');
   });
 });
 
-test('P1.5 segmented mixed generation persists attachment evidence and searches term/literal candidates after restart',async()=>{
-  await fixture(async parent=>{
-    const store=await SegmentedGenerationStore.open(parent,ROOT);
-    const first=await store.stageAttachment(document('a.txt',['alpha beta','literal needle here']));
-    const committed=await store.commit([first]);
-    assert.equal(committed.generation.documents.length,1);
-    assert.equal(committed.generation.documents[0]!.sourceId,'a.txt');
-    const termHits=await store.candidates([first],{literal:false,needle:'alpha',tokens:['alpha'],mandatoryIds:[],limit:10});
-    assert.deepEqual(termHits.map(x=>x.block.originalText),['alpha beta']);
-    const literalHits=await store.candidates([first],{literal:true,needle:'literal needle',tokens:[],mandatoryIds:[],limit:10});
-    assert.deepEqual(literalHits.map(x=>x.block.originalText),['literal needle here']);
-    const reopened=await SegmentedGenerationStore.open(parent,ROOT);
-    const loaded=await reopened.load();
-    assert.equal(loaded.generation?.generationId,committed.generation.generationId);
-    const descriptor=loaded.generation!.documents[0]! as SegmentedAttachmentSource;
-    assert.equal(descriptor.sourceType,'txt');
-    assert.equal((await reopened.readBlock(descriptor,1)).originalText,'literal needle here');
+test('P1.5 segmented mixed generation persists attachment evidence and searches term/literal candidates after restart', async () => {
+  await fixture(async (parent) => {
+    const store = await SegmentedGenerationStore.open(parent, ROOT);
+    const first = await store.stageAttachment(
+      document('a.txt', ['alpha beta', 'literal needle here']),
+    );
+    const committed = await store.commit([first]);
+    assert.equal(committed.generation.documents.length, 1);
+    assert.equal(committed.generation.documents[0]!.sourceId, 'a.txt');
+    const termHits = await store.candidates([first], {
+      literal: false,
+      needle: 'alpha',
+      tokens: ['alpha'],
+      mandatoryIds: [],
+      limit: 10,
+    });
+    assert.deepEqual(
+      termHits.map((x) => x.block.originalText),
+      ['alpha beta'],
+    );
+    const literalHits = await store.candidates([first], {
+      literal: true,
+      needle: 'literal needle',
+      tokens: [],
+      mandatoryIds: [],
+      limit: 10,
+    });
+    assert.deepEqual(
+      literalHits.map((x) => x.block.originalText),
+      ['literal needle here'],
+    );
+    const reopened = await SegmentedGenerationStore.open(parent, ROOT);
+    const loaded = await reopened.load();
+    assert.equal(loaded.generation?.generationId, committed.generation.generationId);
+    const descriptor = loaded.generation!.documents[0]! as SegmentedAttachmentSource;
+    assert.equal(descriptor.sourceType, 'txt');
+    assert.equal((await reopened.readBlock(descriptor, 1)).originalText, 'literal needle here');
   });
 });
 
-test('P1.5 segmented publication reuses immutable shards and one-source change advances generation without rewriting prior evidence',async()=>{
-  await fixture(async parent=>{
-    const store=await SegmentedGenerationStore.open(parent,ROOT);
-    const a=await store.stageAttachment(document('a.txt',['alpha']));
-    const b=await store.stageAttachment(document('b.txt',['bravo']));
-    const one=await store.commit([a,b]);
-    const before=new Set((await readdir(store.dir)).filter(x=>x.startsWith('evidence-')||x.startsWith('terms-')||x.startsWith('grams-')));
-    const changed=await store.stageAttachment(document('a.txt',['alpha changed']));
-    const two=await store.commit([changed,b]);
-    assert.notEqual(two.generation.generationId,one.generation.generationId);
-    const after=new Set((await readdir(store.dir)).filter(x=>x.startsWith('evidence-')||x.startsWith('terms-')||x.startsWith('grams-')));
-    for(const name of [b.evidenceFile,b.evidenceIndexFile,b.termFile,b.gramFile]){assert.ok(after.has(name));assert.ok(before.has(name));}
-    assert.equal((await store.candidates([changed,b],{literal:false,needle:'changed',tokens:['changed'],mandatoryIds:[],limit:10}))[0]?.doc.sourceId,'a.txt');
+test('P1.5 segmented publication reuses immutable shards and one-source change advances generation without rewriting prior evidence', async () => {
+  await fixture(async (parent) => {
+    const store = await SegmentedGenerationStore.open(parent, ROOT);
+    const a = await store.stageAttachment(document('a.txt', ['alpha']));
+    const b = await store.stageAttachment(document('b.txt', ['bravo']));
+    const one = await store.commit([a, b]);
+    const before = new Set(
+      (await readdir(store.dir)).filter(
+        (x) => x.startsWith('evidence-') || x.startsWith('terms-') || x.startsWith('grams-'),
+      ),
+    );
+    const changed = await store.stageAttachment(document('a.txt', ['alpha changed']));
+    const two = await store.commit([changed, b]);
+    assert.notEqual(two.generation.generationId, one.generation.generationId);
+    const after = new Set(
+      (await readdir(store.dir)).filter(
+        (x) => x.startsWith('evidence-') || x.startsWith('terms-') || x.startsWith('grams-'),
+      ),
+    );
+    for (const name of [b.evidenceFile, b.evidenceIndexFile, b.termFile, b.gramFile]) {
+      assert.ok(after.has(name));
+      assert.ok(before.has(name));
+    }
+    assert.equal(
+      (
+        await store.candidates([changed, b], {
+          literal: false,
+          needle: 'changed',
+          tokens: ['changed'],
+          mandatoryIds: [],
+          limit: 10,
+        })
+      )[0]?.doc.sourceId,
+      'a.txt',
+    );
   });
 });
 
-test('P1.5 segmented lexical shard corruption fails closed before evidence is returned',async()=>{
-  await fixture(async parent=>{
-    const store=await SegmentedGenerationStore.open(parent,ROOT);
-    const doc=await store.stageAttachment(document('a.txt',['alpha']));
+test('P1.5 segmented lexical shard corruption fails closed before evidence is returned', async () => {
+  await fixture(async (parent) => {
+    const store = await SegmentedGenerationStore.open(parent, ROOT);
+    const doc = await store.stageAttachment(document('a.txt', ['alpha']));
     await store.commit([doc]);
-    const path=join(store.dir,doc.termFile),original=await readFile(path);
-    const corrupt=Buffer.from(original),index=Math.max(0,corrupt.length-2);corrupt[index]=(corrupt[index]??0)^1;await writeFile(path,corrupt);
-    await assert.rejects(store.candidates([doc],{literal:false,needle:'alpha',tokens:['alpha'],mandatoryIds:[],limit:10}),/INDEX_CORRUPT/);
+    const path = join(store.dir, doc.termFile),
+      original = await readFile(path);
+    const corrupt = Buffer.from(original),
+      index = Math.max(0, corrupt.length - 2);
+    corrupt[index] = (corrupt[index] ?? 0) ^ 1;
+    await writeFile(path, corrupt);
+    await assert.rejects(
+      store.candidates([doc], {
+        literal: false,
+        needle: 'alpha',
+        tokens: ['alpha'],
+        mandatoryIds: [],
+        limit: 10,
+      }),
+      /INDEX_CORRUPT/,
+    );
   });
 });
 
-
-test('P1.5 segmented same-size evidence corruption is rejected by authenticated record digest',async()=>{
-  await fixture(async parent=>{
-    const store=await SegmentedGenerationStore.open(parent,ROOT);
-    const doc=await store.stageAttachment(document('a.txt',['alpha evidence']));
+test('P1.5 segmented same-size evidence corruption is rejected by authenticated record digest', async () => {
+  await fixture(async (parent) => {
+    const store = await SegmentedGenerationStore.open(parent, ROOT);
+    const doc = await store.stageAttachment(document('a.txt', ['alpha evidence']));
     await store.commit([doc]);
-    const path=join(store.dir,doc.evidenceFile),original=await readFile(path);
-    const corrupt=Buffer.from(original);const at=corrupt.indexOf(Buffer.from('alpha'));
-    assert.ok(at>0);corrupt[at]='x'.charCodeAt(0);assert.equal(corrupt.length,original.length);await writeFile(path,corrupt);
-    await assert.rejects(store.readBlock(doc,0),/INDEX_CORRUPT/);
+    const path = join(store.dir, doc.evidenceFile),
+      original = await readFile(path);
+    const corrupt = Buffer.from(original);
+    const at = corrupt.indexOf(Buffer.from('alpha'));
+    assert.ok(at > 0);
+    corrupt[at] = 'x'.charCodeAt(0);
+    assert.equal(corrupt.length, original.length);
+    await writeFile(path, corrupt);
+    await assert.rejects(store.readBlock(doc, 0), /INDEX_CORRUPT/);
   });
 });
 
-test('P1.5 segmented rejected CURRENT rename preserves the authenticated publication',async()=>{
-  await fixture(async parent=>{
-    const store=await SegmentedGenerationStore.open(parent,ROOT);
-    const a=await store.stageAttachment(document('a.txt',['alpha']));
-    const first=await store.commit([a]);
-    const rename=fsPromises.rename;let injected=false;
-    try{
-      (fsPromises as {rename:typeof rename}).rename=async(source,destination)=>{
-        if(!injected&&String(destination)===join(store.dir,'CURRENT')){
-          injected=true;throw Object.assign(new Error('synthetic rejected rename'),{code:'EACCES'});
+test('P1.5 segmented rejected CURRENT rename preserves the authenticated publication', async () => {
+  await fixture(async (parent) => {
+    const store = await SegmentedGenerationStore.open(parent, ROOT);
+    const a = await store.stageAttachment(document('a.txt', ['alpha']));
+    const first = await store.commit([a]);
+    const rename = fsPromises.rename;
+    let injected = false;
+    try {
+      (fsPromises as { rename: typeof rename }).rename = async (source, destination) => {
+        if (!injected && String(destination) === join(store.dir, 'CURRENT')) {
+          injected = true;
+          throw Object.assign(new Error('synthetic rejected rename'), { code: 'EACCES' });
         }
-        return rename(source,destination);
+        return rename(source, destination);
       };
-      const b=await store.stageAttachment(document('a.txt',['bravo']));
-      await assert.rejects(store.commit([b]),/synthetic rejected rename/);
-      assert.equal(injected,true);
-      assert.equal(JSON.parse(await readFile(join(store.dir,'CURRENT'),'utf8')).generationId,first.generation.generationId);
-      assert.equal(store.isPublicationUncertain(),false);
-    }finally{(fsPromises as {rename:typeof rename}).rename=rename;}
+      const b = await store.stageAttachment(document('a.txt', ['bravo']));
+      await assert.rejects(store.commit([b]), /synthetic rejected rename/);
+      assert.equal(injected, true);
+      assert.equal(
+        JSON.parse(await readFile(join(store.dir, 'CURRENT'), 'utf8')).generationId,
+        first.generation.generationId,
+      );
+      assert.equal(store.isPublicationUncertain(), false);
+    } finally {
+      (fsPromises as { rename: typeof rename }).rename = rename;
+    }
   });
 });
 
-test('P1.5 segmented post-rename rejection authenticates publication and warns about durability',async()=>{
-  await fixture(async parent=>{
-    const store=await SegmentedGenerationStore.open(parent,ROOT);
-    const a=await store.stageAttachment(document('a.txt',['alpha']));
-    const first=await store.commit([a]);
-    const rename=fsPromises.rename;let injected=false;
-    try{
-      (fsPromises as {rename:typeof rename}).rename=async(source,destination)=>{
-        await rename(source,destination);
-        if(!injected&&String(destination)===join(store.dir,'CURRENT')){
-          injected=true;throw Object.assign(new Error('synthetic post-rename EIO'),{code:'EIO'});
+test('P1.5 segmented post-rename rejection authenticates publication and warns about durability', async () => {
+  await fixture(async (parent) => {
+    const store = await SegmentedGenerationStore.open(parent, ROOT);
+    const a = await store.stageAttachment(document('a.txt', ['alpha']));
+    const first = await store.commit([a]);
+    const rename = fsPromises.rename;
+    let injected = false;
+    try {
+      (fsPromises as { rename: typeof rename }).rename = async (source, destination) => {
+        await rename(source, destination);
+        if (!injected && String(destination) === join(store.dir, 'CURRENT')) {
+          injected = true;
+          throw Object.assign(new Error('synthetic post-rename EIO'), { code: 'EIO' });
         }
       };
-      const b=await store.stageAttachment(document('a.txt',['bravo']));
-      const committed=await store.commit([b]);
-      assert.equal(injected,true);assert.equal(committed.publication,'rename-authenticated-after-error');
-      assert.equal(committed.maintenanceWarning,'INDEX_DURABILITY_UNCERTAIN');
-      assert.equal(JSON.parse(await readFile(join(store.dir,'PREVIOUS'),'utf8')).generationId,first.generation.generationId);
-      assert.equal((await store.load()).generation?.generationId,committed.generation.generationId);
-    }finally{(fsPromises as {rename:typeof rename}).rename=rename;}
+      const b = await store.stageAttachment(document('a.txt', ['bravo']));
+      const committed = await store.commit([b]);
+      assert.equal(injected, true);
+      assert.equal(committed.publication, 'rename-authenticated-after-error');
+      assert.equal(committed.maintenanceWarning, 'INDEX_DURABILITY_UNCERTAIN');
+      assert.equal(
+        JSON.parse(await readFile(join(store.dir, 'PREVIOUS'), 'utf8')).generationId,
+        first.generation.generationId,
+      );
+      assert.equal(
+        (await store.load()).generation?.generationId,
+        committed.generation.generationId,
+      );
+    } finally {
+      (fsPromises as { rename: typeof rename }).rename = rename;
+    }
   });
 });
 
-test('P1.5 segmented corrupt CURRENT falls back through INFLIGHT_PREVIOUS',async()=>{
-  await fixture(async parent=>{
-    const store=await SegmentedGenerationStore.open(parent,ROOT);
-    const a=await store.stageAttachment(document('a.txt',['alpha']));
-    const first=await store.commit([a]);
-    const b=await store.stageAttachment(document('a.txt',['bravo']));
+test('P1.5 segmented corrupt CURRENT falls back through INFLIGHT_PREVIOUS', async () => {
+  await fixture(async (parent) => {
+    const store = await SegmentedGenerationStore.open(parent, ROOT);
+    const a = await store.stageAttachment(document('a.txt', ['alpha']));
+    const first = await store.commit([a]);
+    const b = await store.stageAttachment(document('a.txt', ['bravo']));
     await store.commit([b]);
-    await writeFile(join(store.dir,'CURRENT'),'{corrupt-current');
-    const recovered=await (await SegmentedGenerationStore.open(parent,ROOT)).load();
-    assert.equal(recovered.recovered,true);assert.equal(recovered.generation?.generationId,first.generation.generationId);
+    await writeFile(join(store.dir, 'CURRENT'), '{corrupt-current');
+    const recovered = await (await SegmentedGenerationStore.open(parent, ROOT)).load();
+    assert.equal(recovered.recovered, true);
+    assert.equal(recovered.generation?.generationId, first.generation.generationId);
   });
 });
 
-test('P1.5 segmented ambiguous CURRENT rejects further writes',async()=>{
-  await fixture(async parent=>{
-    const store=await SegmentedGenerationStore.open(parent,ROOT);
-    const a=await store.stageAttachment(document('a.txt',['alpha']));await store.commit([a]);
-    const rename=fsPromises.rename;let injected=false;
-    try{
-      (fsPromises as {rename:typeof rename}).rename=async(source,destination)=>{
-        await rename(source,destination);
-        if(!injected&&String(destination)===join(store.dir,'CURRENT')){
-          injected=true;await writeFile(String(destination),'{ambiguous');
-          throw Object.assign(new Error('synthetic ambiguous EIO'),{code:'EIO'});
+test('P1.5 segmented ambiguous CURRENT rejects further writes', async () => {
+  await fixture(async (parent) => {
+    const store = await SegmentedGenerationStore.open(parent, ROOT);
+    const a = await store.stageAttachment(document('a.txt', ['alpha']));
+    await store.commit([a]);
+    const rename = fsPromises.rename;
+    let injected = false;
+    try {
+      (fsPromises as { rename: typeof rename }).rename = async (source, destination) => {
+        await rename(source, destination);
+        if (!injected && String(destination) === join(store.dir, 'CURRENT')) {
+          injected = true;
+          await writeFile(String(destination), '{ambiguous');
+          throw Object.assign(new Error('synthetic ambiguous EIO'), { code: 'EIO' });
         }
       };
-      const b=await store.stageAttachment(document('a.txt',['bravo']));
-      await assert.rejects(store.commit([b]),/INDEX_PUBLICATION_UNCERTAIN/);
-      assert.equal(store.isPublicationUncertain(),true);
-      await assert.rejects(store.commit([a]),/INDEX_PUBLICATION_UNCERTAIN/);
-    }finally{(fsPromises as {rename:typeof rename}).rename=rename;}
+      const b = await store.stageAttachment(document('a.txt', ['bravo']));
+      await assert.rejects(store.commit([b]), /INDEX_PUBLICATION_UNCERTAIN/);
+      assert.equal(store.isPublicationUncertain(), true);
+      await assert.rejects(store.commit([a]), /INDEX_PUBLICATION_UNCERTAIN/);
+    } finally {
+      (fsPromises as { rename: typeof rename }).rename = rename;
+    }
   });
 });
 
+async function assertMigratedProperties(engine: StandaloneEngine): Promise<void> {
+  const cases: [Predicate, number][] = [
+    [{ key: 'status', valueType: 'string', operator: 'eq', value: 'active' }, 1],
+    [{ key: 'priority', valueType: 'number', operator: 'eq', value: 16 }, 1],
+    [{ key: 'priority', valueType: 'string', operator: 'eq', value: '0x10' }, 0],
+    [{ key: 'enabled', valueType: 'boolean', operator: 'eq', value: false }, 1],
+    [{ key: 'enabled', valueType: 'string', operator: 'eq', value: 'FALSE' }, 0],
+    [{ key: 'tags', valueType: 'list', operator: 'contains', value: 16 }, 1],
+    [{ key: 'tags', valueType: 'list', operator: 'contains', value: '0x10' }, 0],
+  ];
+  for (const [predicate, expected] of cases) {
+    const result = await engine.search({
+      protocolVersion: PROTOCOL,
+      requestId: `profile-filter-${predicate.key}-${predicate.valueType}`,
+      query: 'body marker',
+      requestedMode: 'lexical',
+      matchMode: 'literal',
+      limit: 10,
+      predicates: [predicate],
+    });
+    assert.deepEqual(
+      result.hits.map((hit) => hit.sourceId),
+      expected ? ['card.md'] : [],
+    );
+  }
+}
 
-test('P1.5 Markdown profile migration repairs persisted Properties once and reuses attachment shards',{timeout:10000},async()=>{
-  await fixture(async parent=>{
-    const vault=join(parent,'vault');await mkdir(vault,{mode:0o700});
-    const raw=Buffer.from('---\nproject: synthetic\nstatus: active\ntags:\n- alpha\n---\nbody marker\n');
-    await writeFile(join(vault,'card.md'),raw);await writeFile(join(vault,'a.txt'),'alpha');
-    const abort=new AbortController();const fixed=captureHardSearchScope({version:HARD_SEARCH_SCOPE_VERSION,excludedFolders:[],excludedFiles:[]});
-    const reader=await BoundedVaultReader.openWithScope(vault,()=>['card.md','a.txt'],{...fixed,current:()=>!abort.signal.aborted,retirementSignal:abort.signal},true);
-    const index=join(parent,'index');
-    const store=await GenerationStore.open(index,reader.rootId);const segmented=await SegmentedGenerationStore.open(store.dir,reader.rootId);
-    const old:ReturnType<typeof parseMarkdown>={...parseMarkdown('card.md',raw,reader.rootId),profileId:SCHEMA,properties:[],diagnostics:['invalid-front-matter'],extractionStatus:'partial' as const};
-    const attachment=await segmented.stageAttachment({...document('a.txt',['alpha']),scopeId:reader.rootId});
-    const initial=await segmented.commit([old,attachment]);
-    let parses=0,extracts=0;let engine:StandaloneEngine|undefined;
-    const open=async()=>{engine=new StandaloneEngine(reader,await GenerationStore.open(index,reader.rootId),{parse:async(path,bytes,id)=>{parses++;return parseMarkdown(path,bytes,id);},close:async()=>{}},undefined,undefined,{parse:async()=>{extracts++;throw Error('unexpected extraction');},verify:async()=>{},close:async()=>{}});await engine.start();await engine.whenIdle();return engine;};
-    try{
-      // Stop an in-flight migration before publication, then reopen the old
-      // authenticated generation. No attachment extraction or shard replacement.
-      let entered!:()=>void,release!:()=>void;
-      const parsing=new Promise<void>(resolve=>{entered=resolve;});
-      const blocked=new Promise<void>(resolve=>{release=resolve;});
-      engine=new StandaloneEngine(reader,await GenerationStore.open(index,reader.rootId),{
-        parse:async(path,bytes,id)=>{entered();await blocked;return parseMarkdown(path,bytes,id);},
-        close:async()=>release(),
-      },undefined,undefined,{parse:async()=>{extracts++;throw Error('unexpected extraction');},verify:async()=>{},close:async()=>{}});
-      await engine.start();await parsing;
-      await engine.close();engine=undefined;
-      const interrupted=await segmented.load();
-      assert.equal(interrupted.generation?.generationId,initial.generation.generationId);
-      assert.deepEqual(interrupted.generation?.documents.find(d=>d.sourceId==='a.txt'),attachment);
-      assert.equal(extracts,0);
-      const first=await open();assert.equal(first.status().status,'ready');assert.notEqual(first.status().generationId,initial.generation.generationId);
-      assert.equal(parses,1);assert.equal(extracts,0);
-      const result=await first.search({protocolVersion:PROTOCOL,requestId:'profile-migration',query:'body marker',requestedMode:'lexical',matchMode:'literal',limit:10,predicates:[{key:'status',valueType:'string',operator:'eq',value:'active'}]});
-      assert.equal(result.hits[0]?.sourceId,'card.md');
-      const loaded=await segmented.load();assert.equal(loaded.generation?.documents.find(d=>d.sourceId==='card.md')?.profileId,MARKDOWN_PROFILE);
-      assert.deepEqual(loaded.generation?.documents.find(d=>d.sourceId==='a.txt'),attachment);
-      const generation=first.status().generationId;await first.close();engine=undefined;
-      const second=await open();assert.equal(second.status().generationId,generation);assert.equal(parses,1);assert.equal(extracts,0);
-    }finally{await engine?.close();abort.abort();}
-  });
-});
+test(
+  'P1.5 Markdown profile migration repairs persisted Properties once and reuses attachment shards',
+  { timeout: 10000 },
+  async () => {
+    await fixture(async (parent) => {
+      const vault = join(parent, 'vault');
+      await mkdir(vault, { mode: 0o700 });
+      const raw = Buffer.from(
+        '---\nproject: synthetic\nstatus: active\ntags:\n- alpha\n- 0x10\nenabled: FALSE\npriority: 0x10\n---\nbody marker\n',
+      );
+      await writeFile(join(vault, 'card.md'), raw);
+      await writeFile(join(vault, 'a.txt'), 'alpha');
+      const abort = new AbortController();
+      const fixed = captureHardSearchScope({
+        version: HARD_SEARCH_SCOPE_VERSION,
+        excludedFolders: [],
+        excludedFiles: [],
+      });
+      const reader = await BoundedVaultReader.openWithScope(
+        vault,
+        () => ['card.md', 'a.txt'],
+        {
+          ...fixed,
+          current: () => !abort.signal.aborted,
+          retirementSignal: abort.signal,
+        },
+        true,
+      );
+      const index = join(parent, 'index');
+      const store = await GenerationStore.open(index, reader.rootId);
+      const segmented = await SegmentedGenerationStore.open(store.dir, reader.rootId);
+      const old: ReturnType<typeof parseMarkdown> = {
+        ...parseMarkdown('card.md', raw, reader.rootId),
+        profileId: SCHEMA,
+        properties: [],
+        diagnostics: ['invalid-front-matter'],
+        extractionStatus: 'partial' as const,
+      };
+      const attachment = await segmented.stageAttachment({
+        ...document('a.txt', ['alpha']),
+        scopeId: reader.rootId,
+      });
+      const initial = await segmented.commit([old, attachment]);
+      let parses = 0,
+        extracts = 0;
+      let engine: StandaloneEngine | undefined;
+      const open = async (beforeParse?: () => Promise<void>, close = async () => {}) => {
+        engine = new StandaloneEngine(
+          reader,
+          await GenerationStore.open(index, reader.rootId),
+          {
+            parse: async (path, bytes, id) => {
+              if (beforeParse) await beforeParse();
+              else parses++;
+              return parseMarkdown(path, bytes, id);
+            },
+            close,
+          },
+          undefined,
+          undefined,
+          {
+            parse: async () => {
+              extracts++;
+              throw Error('unexpected extraction');
+            },
+            verify: async () => {},
+            close: async () => {},
+          },
+        );
+        await engine.start();
+        if (!beforeParse) await engine.whenIdle();
+        return engine;
+      };
+      try {
+        // Stop an in-flight migration before publication, then reopen the old
+        // authenticated generation. No attachment extraction or shard replacement.
+        let entered!: () => void, release!: () => void;
+        const parsing = new Promise<void>((resolve) => {
+          entered = resolve;
+        });
+        const blocked = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const interruptedEngine = await open(
+          async () => {
+            entered();
+            await blocked;
+          },
+          async () => release(),
+        );
+        await parsing;
+        await interruptedEngine.close();
+        engine = undefined;
+        const interrupted = await segmented.load();
+        assert.equal(interrupted.generation?.generationId, initial.generation.generationId);
+        assert.deepEqual(
+          interrupted.generation?.documents.find((d) => d.sourceId === 'a.txt'),
+          attachment,
+        );
+        assert.equal(extracts, 0);
+        const first = await open();
+        assert.equal(first.status().status, 'ready');
+        assert.notEqual(first.status().generationId, initial.generation.generationId);
+        assert.equal(parses, 1);
+        assert.equal(extracts, 0);
+        await assertMigratedProperties(first);
+        const loaded = await segmented.load();
+        assert.equal(
+          loaded.generation?.documents.find((d) => d.sourceId === 'card.md')?.profileId,
+          MARKDOWN_PROFILE,
+        );
+        assert.deepEqual(
+          loaded.generation?.documents.find((d) => d.sourceId === 'a.txt'),
+          attachment,
+        );
+        const generation = first.status().generationId;
+        await first.close();
+        engine = undefined;
+        const second = await open();
+        assert.equal(second.status().generationId, generation);
+        assert.equal(parses, 1);
+        assert.equal(extracts, 0);
+      } finally {
+        await engine?.close();
+        abort.abort();
+      }
+    });
+  },
+);
