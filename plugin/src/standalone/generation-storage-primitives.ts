@@ -1,5 +1,7 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { isRecord } from './contracts';
+import { StandaloneError } from './shared';
 
 export type GenerationPointer<Schema extends string> = {
   schemaVersion: Schema;
@@ -27,4 +29,17 @@ export async function syncDir(path: string): Promise<void> {
   } finally {
     await fd.close();
   }
+}
+
+/** Decode a present pointer before store-specific schema admission. */
+export function decodeGenerationPointer(bytes: Uint8Array, rootId: string): unknown {
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch {
+    throw new StandaloneError('INDEX_CORRUPT');
+  }
+  if (isRecord(value) && value.rootId !== rootId)
+    throw new StandaloneError('VAULT_IDENTITY_CHANGED');
+  return value;
 }

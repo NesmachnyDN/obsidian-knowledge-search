@@ -35,7 +35,12 @@ import {
 import type { AttachmentFormat } from './document-formats';
 import type { ExtractionProfile } from '../advanced/extraction-protocol';
 import type { AttachmentIdentity } from './attachment-extraction';
-import { samePointer, syncDir, type GenerationPointer } from './generation-storage-primitives';
+import {
+  decodeGenerationPointer,
+  samePointer,
+  syncDir,
+  type GenerationPointer,
+} from './generation-storage-primitives';
 
 const MANIFEST_SCHEMA = 'oks-p15-segmented-generation-v3' as const;
 const EVIDENCE_INDEX_SCHEMA = 'oks-p15-source-evidence-index-v1' as const;
@@ -643,14 +648,7 @@ export class SegmentedGenerationStore {
   ): Promise<Pointer | null> {
     const raw = await readBounded(join(this.dir, name), 4096);
     if (!raw) return null;
-    let v: unknown;
-    try {
-      v = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
-    } catch {
-      throw new StandaloneError('INDEX_CORRUPT');
-    }
-    if (isRecord(v) && v.rootId !== this.rootId)
-      throw new StandaloneError('VAULT_IDENTITY_CHANGED');
+    const v = decodeGenerationPointer(raw, this.rootId);
     if (
       !exact(v, ['schemaVersion', 'rootId', 'generationId', 'contentSha256']) ||
       v.schemaVersion !== MIXED_SCHEMA ||
