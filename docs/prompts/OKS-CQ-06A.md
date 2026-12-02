@@ -1,6 +1,6 @@
 # CQ-06A — pure Markdown evidence verification owner
 
-Base: a49f3731dd379fe3ca98868904034ff2cf7c1253.
+Base: 1ae939884a19d006f757842637e68bc93eb465f2.
 Issue: #184, CQ-06A (first bounded dependency-direction correction).
 
 Preserve CAP-01/06/07/10, AC-01/06/07/10 and AC-11-GRAPH-03.
