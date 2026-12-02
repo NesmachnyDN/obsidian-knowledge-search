@@ -1,3 +1,4 @@
+import { projectLiveTransition } from './lifecycle-transition-projection';
 import { observeLifecycleEntries } from './lifecycle-observation';
 import { LegacyCreationEvidence } from './legacy-creation-evidence';
 import { BOUNDS, isDigest, validPath } from '../standalone/contracts';
@@ -8,7 +9,7 @@ import {
   LiveTransitionPublicationError,
   type LiveTransitionDelta,
 } from './lifecycle-ledger';
-import type { LedgerAnchor, LedgerEntry } from './lifecycle-ledger-schema';
+import type { LedgerAnchor } from './lifecycle-ledger-schema';
 
 import {
   objectIdentity,
@@ -1002,79 +1003,15 @@ export class NewMaterialTracker<T extends object> {
         if (!current()) return null;
         const inventory = await reader.completeMarkdownInventory(signal);
         if (!current() || inventory.rootId !== capturedContext.rootId) return null;
-        const proofs = new Map(inventory.sources.map((proof) => [proof.version.sourceId, proof]));
-        const records = new Map(this.exact);
-        let delta: LiveTransitionDelta;
-        if (event.kind === 'create') {
-          const next = proofs.get(input.sourceId);
-          if (
-            !next ||
-            admitted(records.get(input.sourceId)) ||
-            records.get(input.sourceId) === 'ambiguous' ||
-            host.resolveNativeOwner(input.sourceId) !== input.owner ||
-            !current()
-          )
-            return null;
-          const entry: LedgerEntry = Object.freeze({
-            sourceId: input.sourceId,
-            state: 'verified-new',
-            origin: 'native-create',
-            originVersionId: next.version.versionId,
-            proof: copyProof(next),
-          });
-          records.set(
-            input.sourceId,
-            Object.freeze({
-              owner: input.owner,
-              state: 'verified-new',
-              proof: copyProof(next),
-              origin: 'native-create',
-              originVersionId: next.version.versionId,
-            }),
-          );
-          delta = Object.freeze({ kind: 'create', entry });
-        } else if (event.kind === 'delete') {
-          if (proofs.has(input.sourceId) || !old) return null;
-          records.set(input.sourceId, 'deleted');
-          delta = Object.freeze({ kind: 'delete', prior: copyProof(old.proof) });
-        } else {
-          const destination = event.kind === 'rename' ? input.destinationId! : input.sourceId,
-            next = proofs.get(destination);
-          if (
-            !old ||
-            !next ||
-            next.stableIdentity !== old.proof.stableIdentity ||
-            next.version.versionId === old.proof.version.versionId ||
-            (event.kind === 'rename' && records.get(destination) !== undefined)
-          )
-            return null;
-          if (event.kind === 'modify' && host.resolveNativeOwner(destination) !== input.owner)
-            return null;
-          if (event.kind === 'rename' && host.resolveNativeOwner(destination) !== input.owner)
-            return null;
-          if (event.kind === 'rename') records.set(input.sourceId, 'deleted');
-          records.set(destination, Object.freeze({ ...old, proof: copyProof(next) }));
-          delta =
-            event.kind === 'modify'
-              ? Object.freeze({
-                  kind: 'modify',
-                  prior: copyProof(old.proof),
-                  next: copyProof(next),
-                })
-              : Object.freeze({
-                  kind: 'rename',
-                  prior: copyProof(old.proof),
-                  next: copyProof(next),
-                });
-        }
-        const admittedRecords = new Map<string, Admitted<T>>();
-        for (const [path, entry] of records) if (admitted(entry)) admittedRecords.set(path, entry);
-        if (proofs.size !== admittedRecords.size || !ownerBindings(records)) return null;
-        for (const [path, entry] of admittedRecords) {
-          const proof = proofs.get(path);
-          if (!proof || !sameProof(entry.proof, proof)) return null;
-        }
-        return current() ? { delta, records } : null;
+        return projectLiveTransition(
+          inventory.sources,
+          this.exact,
+          input,
+          old,
+          host,
+          current,
+          ownerBindings,
+        );
       };
       const first = await observe();
       if (!first || !current()) return 'denied';
