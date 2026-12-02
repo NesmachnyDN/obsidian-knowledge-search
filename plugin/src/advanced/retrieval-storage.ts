@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { readSource, type TrustedVaultRoot } from './source';
 import { validateApiDenseGeneration, readBuiltApiDenseGeneration, isApiDenseGeneration,type ApiDenseGeneration } from '../ai/dense-generation';
 import { privateIndexPath } from '../standalone/source';
-import { verifySpan } from '../search/navigation';
+import { verifySpan } from '../standalone/evidence-verification';
 import { canonical, sha, validRelative, IngestError } from './protocol';
 import { withPrivateDerivedDirectory } from './private-directory';
 import { persist, syncDirectory, strictFile, parseCanonical } from './storage';

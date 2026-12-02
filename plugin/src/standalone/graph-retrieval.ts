@@ -6,7 +6,7 @@ import { planGraphExpansion, type GraphQuery, type GraphPathStep } from './graph
 import type { GraphMapping } from './graph-mapping';
 import type { ScopedGraphSnapshot } from './graph-lifecycle';
 import type { SourceProvider } from './source';
-import { verifySpan } from '../search/navigation';
+import { verifySpan } from './evidence-verification';
 import { bindActiveDeadline, expireActiveDeadline, remainingOperationMs } from '../ai/active-deadline';
 import { ProviderFailure } from '../ai/contracts';
 

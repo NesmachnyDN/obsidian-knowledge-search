@@ -12,7 +12,7 @@ import { collectAttachmentCards,filterAttachmentCards,verifyAttachmentCard,MAX_L
 import { containsLocator, verifyOriginalRange } from './selection-range';
 import { freezeScope, parseScopeSelector, resolveScope, type ScopedSearch, type ScopeSnapshot } from './chat-scope';
 import { metadataAnchor } from './metadata';
-import { verifySpan } from '../search/navigation';
+import { verifySpan } from './evidence-verification';
 import type { MarkdownParser, PolicyMetadataParser } from './worker';
 import { EligibilityEvaluator, type PolicyHost, type PolicyEnvelope } from '../ai/processing-policy';
 import { ProviderFailure, type CallContext } from '../ai/contracts';
