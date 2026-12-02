@@ -49,6 +49,8 @@ fi
 # The targeted native-chat scenario is independent of cumulative host acceptance.
 # Require the verified package and a fresh isolated no-route profile.
 if [[ "${OKS_NATIVE_CHAT_TEST:-0}" == 1 ]]; then
+  [[ "${OKS_CHAT_EXPECTED_LOCALE:-}" == en || "${OKS_CHAT_EXPECTED_LOCALE:-}" == ru ]] ||
+    { echo "HOST_SMOKE_FAILURE: native chat requires an explicit expected locale (en or ru)" >&2; exit 2; }
   [[ "${OKS_HOST_NO_ROUTE:-0}" == 1 && -n "${OKS_STANDALONE_PACKAGE_DIR:-}" && -z "${OKS_STANDALONE_PREVIOUS_PACKAGE_DIR:-}" &&
      -z "${OKS_06UX_VISUAL_DIR:-}" && -z "${OKS_06UX_L10N_RU_VISUAL_DIR:-}" && "${OKS_AI_RERANK_TEST:-0}" == 0 && "${OKS_ADVANCED_HEALTH_TEST:-0}" == 0 &&
      "${OKS_ADVANCED_INGESTION_TEST:-0}" == 0 && "${OKS_ADVANCED_RETRIEVAL_TEST:-0}" == 0 && "${OKS_06UX_TEST:-0}" == 0 &&

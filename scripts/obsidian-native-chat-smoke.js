@@ -16,7 +16,7 @@
  const find=text=>[...root().querySelectorAll('*')].find(el=>match(el.textContent,text));
  const set=(el,value)=>{el.value=value;el.dispatchEvent(new Event('input',{bubbles:true}));};
  const locale=process.env.OKS_CHAT_EXPECTED_LOCALE;
- assert(!locale||['en','ru'].includes(locale),'LOCALE_CONFIG');
+ assert(['en','ru'].includes(locale),'LOCALE_CONFIG');
  const key=(el,key,extra={})=>{
   const event=new el.ownerDocument.defaultView.KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...extra});
   el.dispatchEvent(event);return event.defaultPrevented;
@@ -38,7 +38,7 @@
   const options=root().querySelector('.oks-chat-options');
   const metadata=panel.querySelector('.oks-chat-fields');
   const question=control('Question');
-  if(locale)assert(question.getAttribute('aria-label')===(locale==='ru'?'Вопрос':'Question'),'EXPECTED_LOCALE');
+  assert(question.getAttribute('aria-label')===(locale==='ru'?'Вопрос':'Question'),'EXPECTED_LOCALE');
   const coverage=root().querySelector('.oks-chat-layout > .oks-chat-coverage');
   assert(coverage,'COVERAGE_ELEMENT');
   const doc=root().ownerDocument;
@@ -156,7 +156,7 @@
   assert(!root().querySelector('input[type=password]'),'STALE_SOURCE');
   app.workspace.detachLeavesOfType('oks-native-chat');await wait(()=>!root(),'CLOSE');
   assert(!JSON.stringify(p.settings).includes('fixture-success'),'TOKEN_NOT_PERSISTED');
-  return 'OBSIDIAN_NATIVE_CHAT_PASS: responsive controls, short pane scroll, localized scope/errors, theme captures, keyboard/focus, persistent coverage, collapsed scope/options, explicit vault-wide/files, default deny, exact preview, one-shot, stale input/source, plain-text claims, citations, verified history, native exclusion retirement/change-back, close; synthetic loopback only';
+  return 'OBSIDIAN_NATIVE_CHAT_PASS: locale='+locale+'; visual captures='+(visual?'light/dark':'not requested')+'; responsive controls, short pane scroll, localized scope/errors, keyboard/focus, persistent coverage, collapsed scope/options, explicit vault-wide/files, default deny, exact preview, one-shot, stale input/source, plain-text claims, citations, verified history, native exclusion retirement/change-back, close; synthetic loopback only';
  }finally{
   app.workspace.detachLeavesOfType('oks-native-chat');await app.vault.delete(a);await app.vault.delete(b);await p.updateSettings(old);
   await new Promise(r=>setTimeout(r,250));await p.standalone.whenIdle();await p.openSearch();
