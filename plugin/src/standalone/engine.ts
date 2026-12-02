@@ -6,7 +6,6 @@ import {
   hash,
   generationId,
   makeGeneration,
-  matches,
   validPath,
   validDocumentPath,
   markdownGeneration,
@@ -16,9 +15,7 @@ import {
   type SearchResponse,
   type EvidenceHit,
   type SourceVersion,
-  type LexicalBlock,
 } from './contracts';
-import { terms } from './markdown';
 import type { AttachmentPort } from './attachment-port';
 import { attachmentRoute, type AttachmentAuthority } from './attachment-extraction';
 import {
@@ -51,7 +48,6 @@ import {
   segmentedGenerationId,
   type MixedInput,
   type MixedDocument,
-  type SegmentedAttachmentSource,
   type SegmentedGeneration,
 } from './segmented-generation';
 import {
@@ -69,6 +65,11 @@ import {
   type ScopedGraphSnapshot,
 } from './graph-lifecycle';
 import { parseGraphQuery } from './graph-expansion';
+import {
+  collectLexicalCandidates,
+  orderLexicalCandidates,
+  prepareLexicalQuery,
+} from './lexical-candidates';
 import {
   graphDeadline,
   materializeGraph,
@@ -1820,22 +1821,10 @@ export class StandaloneEngine {
       }
       // Protocol-v2 default is unchanged ranked terms. The explicit literal mode
       // checks original physical source lines, not query tokens or heading context.
-      const metadataOnly = req.query === '';
-      const literal = req.matchMode === 'literal';
-      const needle = literal ? req.query.toLowerCase() : '';
-      const tokens = literal || metadataOnly ? [] : [...new Set(terms(req.query))];
-      if (tokens.length > BOUNDS.termsPerQuery) throw new StandaloneError('QUERY_INVALID');
-      const mandatoryIds =
-        literal || metadataOnly
-          ? []
-          : (req.query.toLowerCase().match(/[\p{L}\p{N}]+(?:[._/-][\p{L}\p{N}]+)+/gu) ?? []);
+      const query = prepareLexicalQuery(req);
       const scope = req.scope ? new Set(req.scope) : null;
-      // Format admission is part of candidate selection, never a post-Top-K
-      // presentation filter. `sourceType` is authenticated in this generation.
-      const formats = req.formats ? new Set(req.formats) : null;
       const folderAllows = (path: string) =>
         !req.folders || req.folders.some((folder) => path.startsWith(folder + '/'));
-      const selectedPath = (path: string) => (!scope || scope.has(path)) && folderAllows(path);
       const predicates = req.predicates ?? [];
       const nativeCurrent = () =>
         this.scopeCurrent() &&
@@ -1857,101 +1846,29 @@ export class StandaloneEngine {
             )
           : new Map();
       const cardFilter = predicates.length > 0 || req.metadata !== undefined;
-      const candidates: {
-        doc: SourceVersion | MixedDocument;
-        block: LexicalBlock;
-        score: number;
-      }[] = [];
-      const segmentedDocs: SegmentedAttachmentSource[] = [];
-      for (const doc of gen.documents) {
-        if (!selectedPath(doc.sourceId)) continue;
-        if (formats && !formats.has(doc.sourceType)) continue;
-        if (doc.sourceType === 'markdown') {
-          if (!matches(doc.properties, predicates)) continue;
-        } else if (
-          metadataOnly ||
-          (cardFilter &&
-            !filterAttachmentCards(cardIndex.get(doc.sourceId) ?? [], predicates, req.metadata)
-              .length)
-        )
-          continue;
-        if (range && doc.sourceId !== range.sourceId) continue;
-        if (doc.extractionStatus !== 'ok' && doc.extractionStatus !== 'partial') continue;
-        if (segmentedAttachment(doc)) {
-          segmentedDocs.push(doc);
-          continue;
-        }
-        const metadataEvidence =
-          req.metadata || metadataOnly ? metadataAnchor(doc, req.metadata, predicates) : null;
-        if (doc.sourceType === 'markdown' && (req.metadata || metadataOnly) && !metadataEvidence)
-          continue;
-        if (metadataOnly) {
-          // Empty text is never a wildcard: cite exactly one authentic source
-          // line bearing the matched property, tag or authored wiki-link.
-          candidates.push({ doc, block: metadataEvidence!, score: 1 });
-          continue;
-        }
-        for (const block of doc.blocks) {
-          if (range && !containsLocator(range, block.locator)) continue;
-          let score: number;
-          if (literal) {
-            // Properties are typed metadata, not searchable body lines. Preserve
-            // exact punctuation, phrase order, Cyrillic and Unicode characters.
-            if (block.kind === 'property' || block.kind === 'blank') continue;
-            const text = block.originalText.toLowerCase();
-            const start = text.indexOf(needle);
-            if (start < 0) continue;
-            let occurrences = 0;
-            for (
-              let offset = start;
-              offset >= 0 && occurrences < 16;
-              offset = text.indexOf(needle, offset + needle.length)
-            )
-              occurrences++;
-            score = 5 + occurrences;
-          } else {
-            // Canonical ordinary search includes heading terms; selected-range ranking
-            // must not use headings outside the selection or inject any context.
-            const rankedTerms =
-              range && block.terms.length ? terms(block.originalText) : block.terms;
-            if (!rankedTerms.length || mandatoryIds.some((id) => !rankedTerms.includes(id)))
-              continue;
-            const matched = tokens.filter((term) => rankedTerms.includes(term));
-            if (!matched.length) continue;
-            // Complete compound identifier gets stronger weight than individual parts.
-            score =
-              matched.reduce(
-                (sum, term) =>
-                  sum + (term.includes('-') || term.includes('/') || term.includes('.') ? 8 : 2),
-                0,
-              ) +
-              matched.length / tokens.length;
-          }
-          candidates.push({ doc, block, score });
-          if (
-            candidates.length > (this.attachments ? BOUNDS.practicalBlocks : BOUNDS.markdownBlocks)
-          )
-            throw new StandaloneError('INDEX_LIMIT');
-        }
-      }
+      const admittedAttachment = (sourceId: string) =>
+        !cardFilter ||
+        filterAttachmentCards(cardIndex.get(sourceId) ?? [], predicates, req.metadata).length > 0;
+      const { candidates, segmented: segmentedDocs } = collectLexicalCandidates({
+        documents: gen.documents,
+        request: req,
+        query,
+        attachmentsEnabled: !!this.attachments,
+        attachmentAdmitted: admittedAttachment,
+      });
       if (segmentedDocs.length) {
         if (!this.segmentedStore) throw new StandaloneError('INDEX_INCOMPATIBLE');
         const materialized = await this.segmentedStore.candidates(segmentedDocs, {
-          literal,
-          needle,
-          tokens,
-          mandatoryIds,
+          literal: query.literal,
+          needle: query.needle,
+          tokens: query.tokens,
+          mandatoryIds: query.mandatoryIds,
           limit: Math.min(BOUNDS.limit * 8, BOUNDS.practicalSources + req.limit),
         });
         this.requireScope();
         for (const row of materialized) candidates.push(row);
       }
-      candidates.sort(
-        (a, b) =>
-          b.score - a.score ||
-          (a.doc.sourceId < b.doc.sourceId ? -1 : a.doc.sourceId > b.doc.sourceId ? 1 : 0) ||
-          a.block.order - b.block.order,
-      );
+      orderLexicalCandidates(candidates);
       const freshness = new Map<string, Uint8Array | null>();
       let stale = 0;
       const nativeVerified = new Set<string>();
