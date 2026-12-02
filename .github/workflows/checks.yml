@@ -8,6 +8,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
@@ -16,6 +18,14 @@ jobs:
         with:
           python-version: '3.12'
       - run: npm --cache .npm-cache ci
+      - name: Install pinned development quality tooling
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop'
+        run: python -m pip install --require-hashes -r config/quality/requirements.txt
+      - name: Enforce exact-base engineering quality ratchet
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop'
+        env:
+          QUALITY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python scripts/code_quality.py --base "$QUALITY_BASE"
       - run: npm run typecheck
       - run: npm test
       - run: npm run test:python
