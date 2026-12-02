@@ -1,3 +1,4 @@
+import { LifecycleRestoreProjection } from './lifecycle-restore-projection';
 import { projectLiveTransition } from './lifecycle-transition-projection';
 import { observeLifecycleEntries } from './lifecycle-observation';
 import { LegacyCreationEvidence } from './legacy-creation-evidence';
@@ -739,18 +740,8 @@ export class NewMaterialTracker<T extends object> {
       if (!current()) return false;
       const loaded = await ledger.read();
       if (!loaded || loaded.snapshot.rootId !== capturedContext.rootId || !current()) return false;
-      const restored = new Map<string, Entry<T>>(),
-        owners = new Map<T, string>();
-      const bind = (owner: T, path: string): boolean => {
-        const prior = owners.get(owner);
-        if (prior !== undefined && prior !== path) {
-          restored.set(prior, 'ambiguous');
-          restored.set(path, 'ambiguous');
-          return false;
-        }
-        owners.set(owner, path);
-        return true;
-      };
+      const draft = new LifecycleRestoreProjection<T>();
+      const restored = draft.entries;
       for (const record of loaded.snapshot.entries) {
         if (!current()) return false;
         if (!('proof' in record)) {
@@ -759,7 +750,7 @@ export class NewMaterialTracker<T extends object> {
         }
         const path = record.sourceId,
           first = host.resolveNativeOwner(path);
-        if (!objectIdentity(first) || !bind(first, path)) {
+        if (!objectIdentity(first) || !draft.bind(first, path)) {
           restored.set(path, 'ambiguous');
           continue;
         }
@@ -771,26 +762,7 @@ export class NewMaterialTracker<T extends object> {
           continue;
         }
         if (!current()) return false;
-        const second = host.resolveNativeOwner(path);
-        if (
-          !objectIdentity(second) ||
-          !bind(second, path) ||
-          first !== second ||
-          !sameProof(record.proof, observed)
-        ) {
-          restored.set(path, 'ambiguous');
-          continue;
-        }
-        restored.set(
-          path,
-          Object.freeze({
-            owner: first,
-            state: record.state,
-            proof: copyProof(record.proof),
-            origin: record.origin,
-            originVersionId: record.originVersionId,
-          }),
-        );
+        draft.observe(record, first, host.resolveNativeOwner(path), observed);
       }
       if (!current() || restored.size !== loaded.snapshot.entries.length) return false;
       // The backend verifies the current committed anchor on each read. The
@@ -800,20 +772,7 @@ export class NewMaterialTracker<T extends object> {
         return false;
       // All native owners are resolved again after the last await. Detect
       // late substitution and duplicate ownership, including denied records.
-      for (const record of loaded.snapshot.entries) {
-        if (!('proof' in record)) continue;
-        if (!intact()) return false;
-        const path = record.sourceId,
-          owner = host.resolveNativeOwner(path),
-          entry = restored.get(path);
-        if (
-          !objectIdentity(owner) ||
-          !bind(owner, path) ||
-          !admitted(entry) ||
-          entry.owner !== owner
-        )
-          restored.set(path, 'ambiguous');
-      }
+      if (!draft.reauthenticate(loaded.snapshot.entries, host, intact)) return false;
       if (!current()) return false;
       // No callback/await between final fence and publication.
       for (const [path, entry] of restored) this.exact.set(path, entry);

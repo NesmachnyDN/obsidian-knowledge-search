@@ -79,3 +79,16 @@ export function projectEngineState(input: {
       : {}),
   };
 }
+
+export function loadedStatus(
+  excluded: boolean,
+  hasGeneration: boolean,
+  error: string | null,
+  loadError: string | null,
+  recovered: boolean,
+): EngineState['status'] {
+  if (excluded) return 'initializing';
+  if (!hasGeneration && error) return 'failed';
+  if (loadError || recovered) return 'degraded';
+  return hasGeneration ? 'ready' : 'initializing';
+}

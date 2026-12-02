@@ -71,7 +71,8 @@ import {
   type LocalGraphLease,
   type LocalGraphResult,
 } from './graph-retrieval';
-import { projectEngineState } from './engine-state';
+import { loadedStatus, projectEngineState } from './engine-state';
+import { lexicalCompletion, projectLexicalResponse, searchInventoryDrift } from './search-response';
 import {
   ReconciliationInventory,
   auditExistingSources,
@@ -82,18 +83,6 @@ import { planReconciliationPublication } from './reconciliation-publication';
 import { collectVerifiedEvidence, finalizeEvidenceHits } from './search-evidence';
 import { captureDenseCorpus as captureDenseCorpusLease } from './dense-corpus';
 
-function loadedStatus(
-  excluded: boolean,
-  hasGeneration: boolean,
-  error: string | null,
-  loadError: string | null,
-  recovered: boolean,
-): EngineState['status'] {
-  if (excluded) return 'initializing';
-  if (!hasGeneration && error) return 'failed';
-  if (loadError || recovered) return 'degraded';
-  return hasGeneration ? 'ready' : 'initializing';
-}
 export type {
   AttachmentCoverage,
   EngineState,
@@ -1495,27 +1484,7 @@ export class StandaloneEngine {
       hits: EvidenceHit[],
       stale: number,
       snapshot: IndexGeneration | SegmentedGeneration | null = gen,
-    ): SearchResponse => ({
-      protocolVersion: PROTOCOL,
-      requestId: req.requestId,
-      requestedMode: req.requestedMode,
-      executedMode: status === 'failed' ? 'none' : 'lexical',
-      status,
-      error,
-      indexGenerationId: snapshot?.generationId ?? null,
-      hits,
-      capabilityReadiness: {
-        lexical: !snapshot
-          ? 'unavailable'
-          : status === 'ok'
-            ? 'ready'
-            : status === 'failed'
-              ? 'failed'
-              : 'degraded',
-        dense: 'unavailable',
-      },
-      staleSourceCount: stale,
-    });
+    ): SearchResponse => projectLexicalResponse(req, status, error, hits, stale, snapshot);
     // Snapshot pinning is valid for an ordinary A->B publication, but an
     // unauthenticated CURRENT or unload irrevocably revokes ALL in-flight hits.
     // Recheck after asynchronous reads and immediately before returning evidence.
@@ -1550,16 +1519,13 @@ export class StandaloneEngine {
       this.requireScope();
       const hints = await this.provider.versionHints(paths);
       this.requireScope();
-      const indexedPaths = [
-        ...gen.documents.map((doc) => doc.sourceId),
-        ...this.unavailableAttachments,
-      ].sort();
-      const drift =
-        this.versionHints === null ||
-        paths.length !== indexedPaths.length ||
-        paths.some((path, i) => path !== indexedPaths[i]) ||
-        hints.length !== this.versionHints.length ||
-        hints.some((hint, i) => hint !== this.versionHints![i]);
+      const drift = searchInventoryDrift(
+        gen.documents,
+        this.unavailableAttachments,
+        paths,
+        hints,
+        this.versionHints,
+      );
       const age = this.now() - this.verifiedAt;
       const due = age < 0 || age >= SOURCE_FULL_AUDIT_INTERVAL_MS;
       if ((drift || due) && !this.stopped && !this.paused && !this.work) this.reconcile();
@@ -1662,26 +1628,17 @@ export class StandaloneEngine {
       const revoked = visibilityFailure();
       if (revoked) return denied(revoked);
       const switched = this.generation !== gen;
-      const degraded =
-        unavailableFormats ||
-        drift ||
-        due ||
-        switched ||
-        this.state.status !== 'ready' ||
-        this.work !== null ||
-        stale > 0;
-      return response(
-        degraded ? 'degraded' : 'ok',
-        degraded
-          ? unavailableFormats
-            ? 'CAPABILITY_UNAVAILABLE'
-            : drift || due || switched
-              ? 'RECONCILING'
-              : (this.state.error ?? (stale ? 'SOURCE_STALE' : 'RECONCILING'))
-          : null,
-        hits,
+      const outcome = lexicalCompletion({
+        unavailableFormats,
+        drift,
+        due,
+        switched,
+        status: this.state.status,
+        busy: this.work !== null,
         stale,
-      );
+        error: this.state.error,
+      });
+      return response(outcome.status, outcome.error, hits, stale);
     } catch (error) {
       if (!this.stopped && !this.paused && !this.work) this.reconcile();
       const revoked = visibilityFailure();
