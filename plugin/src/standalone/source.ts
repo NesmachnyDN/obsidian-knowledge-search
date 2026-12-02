@@ -4,6 +4,17 @@ import { lstat, open, opendir, readlink, realpath, stat } from 'node:fs/promises
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { BOUNDS, StandaloneError, hash, isDigest, validPath, validDocumentPath } from './contracts';
 import { attachmentSourceByteLimit } from './document-formats';
+import {
+  sameLifecycleProof,
+  type OriginalVersionProof,
+  type DescriptorLifecycleProof,
+  type VerifiedOriginalRead,
+} from './source-proof';
+export type {
+  OriginalVersionProof,
+  DescriptorLifecycleProof,
+  VerifiedOriginalRead,
+} from './source-proof';
 import {captureHardSearchScope,liveRevocationSignal,validHardScopePath,type HardSearchScope,type RevocableHardSearchScope} from './hard-search-scope';
 
 export interface SourceProvider {
@@ -16,19 +27,6 @@ export interface SourceProvider {
   /** Optional stronger descriptor-bound read; consumers requiring it fail closed if absent. */
   readVerifiedOriginal?(path:string):Promise<VerifiedOriginalRead>;
 }
-export type OriginalVersionProof = Readonly<{
-  rootId: string; sourceId: string; sha256: string; versionId: string;
-}>;
-/**
- * Descriptor evidence for the lifecycle ledger.  This is deliberately a
- * separate shape: existing callers continue to receive OriginalVersionProof.
- * stableIdentity is evidence that two observed descriptors are the same
- * filesystem object, never evidence of an allowed lifecycle transition.
- */
-export type DescriptorLifecycleProof = Readonly<{
-  version: OriginalVersionProof; stableIdentity: string;
-}>;
-export type VerifiedOriginalRead = Readonly<{bytes:Uint8Array;proof:DescriptorLifecycleProof}>;
 /** Shared validation of descriptor-bound bytes before policy interpretation. */
 export function verifiedOriginalDigest(observed:VerifiedOriginalRead,rootId:string,sourceId:string,expectedSha256?:string):string {
   const {bytes,proof}=observed,v=proof?.version;
@@ -66,11 +64,6 @@ function sameDirectory(a: BigIntStats, b: BigIntStats): boolean {
 }
 function originalVersionId(rootId: string, path: string, sha256: string, fields: string[]): string {
   return hash(JSON.stringify(['oks-original-version-v1', rootId, path, sha256, fields]));
-}
-function sameLifecycleProof(a: DescriptorLifecycleProof, b: DescriptorLifecycleProof): boolean {
-  return a.stableIdentity === b.stableIdentity && a.version.rootId === b.version.rootId
-    && a.version.sourceId === b.version.sourceId && a.version.sha256 === b.version.sha256
-    && a.version.versionId === b.version.versionId;
 }
 // FileSystemAdapter.getBasePath() supplies the trusted authoritative root.
 // Node descriptor reads are deliberately not Vault.cachedRead: the cache may be stale
