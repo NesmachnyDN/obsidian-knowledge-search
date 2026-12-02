@@ -11,12 +11,16 @@
     "benchmark:standalone": "node scripts/standalone-benchmark.mjs",
     "licenses": "node scripts/licenses.mjs",
     "package:standalone": "npm run build && node scripts/standalone-package.mjs pack",
-    "test:package": "npm run package:standalone && node --test tests/package-standalone.test.mjs"
+    "test:package": "npm run package:standalone && node --test tests/package-standalone.test.mjs",
+    "quality": "python3 scripts/code_quality.py"
   },
   "devDependencies": {
     "@types/node": "26.6.6",
     "esbuild": "0.28.2",
+    "jscpd": "5.4.3",
     "obsidian": "1.14.4",
+    "oxlint": "1.96.0",
+    "prettier": "3.10.1",
     "typescript": "7.0.2"
   }
 }

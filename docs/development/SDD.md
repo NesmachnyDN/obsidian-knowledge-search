@@ -61,6 +61,8 @@ Stop for an unresolved material architecture/product decision, contradictory aut
 
 ## Engineering and review standard
 
+[CODE_QUALITY_STANDARDS](CODE_QUALITY_STANDARDS.md) applies to all implementation and review workers. Before submitting changed executable source, run the exact-base quality ratchet using the pinned development tools and record its actual result. The dedicated engineering-quality CI job enforces no new or increased quality debt; independently review semantic reuse/ownership, scope, justified exceptions and any gate/configuration changes. Do not bypass the quality gate, existing CI, security or exact-HEAD independent review.
+
 Keep UI, protocol, parser, indexing, retrieval and model runtime ownership distinct. Prefer small typed cohesive modules; file size is a review signal rather than an arbitrary split mandate. Require deterministic source identity, explicit failure/partial status, no silent truncation/fallback, bounded queues, safe cancellation, atomic index publication, no production imports from tests or unreviewed copied code. Security and license review are hard gates. For each candidate review report: scope/traceability, architecture, code quality/modularity/reuse, tests/CI, privacy/operations, risks, required changes and final recommendation. Review must cover actual changed behavior and not just documentation claims.
 
 ## Codex model and quota policy
