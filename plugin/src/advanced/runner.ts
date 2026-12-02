@@ -15,6 +15,7 @@ import { canonicalFrame, IngestError, INGEST_VERSION, MAX_REQUEST, MAX_RESPONSE,
 import type { IngestionConfig } from '../search/settings';
 import type { TrustedVaultRoot } from './source';
 import { ExtractionSession } from './extraction-session';
+import { workerArguments, type WorkerLifetime } from './worker-command';
 
 const exec = promisify(execFile);
 const UNIT_LIMIT = 120000;
@@ -22,13 +23,6 @@ const MAX_STDERR = 16384;
 const RESOURCE_MEMORY = 4 * 1024 ** 3;
 const FREE_RESERVE = (5 * 1024 ** 3) / 2;
 const FREE_DISK = 1024 ** 3;
-const BASE_PROPERTIES = [
-  'MemoryMax=4G','MemorySwapMax=0','CPUQuota=200%','TasksMax=64',
-  'KillMode=control-group','TimeoutStopSec=1s',
-  'RestrictAddressFamilies=AF_UNIX','NoNewPrivileges=yes',
-];
-const PROPERTIES = [...BASE_PROPERTIES,'RuntimeMaxSec=120s'];
-const EXTRACTION_PROPERTIES = [...BASE_PROPERTIES,'RuntimeMaxSec=300s'];
 const WHITELIST_ENV = ['XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS'] as const;
 const localEnv = (): NodeJS.ProcessEnv => {
   const env: NodeJS.ProcessEnv = {
@@ -79,6 +73,26 @@ async function resourceAdmission(): Promise<void> {
 type Job = { unit:string; controller:AbortController; child?:ChildProcessWithoutNullStreams;
   stopPromise?: Promise<void>; retired?:boolean };
 type ExtractionOwner={job:Job;session:ExtractionSession;interpreter:string;entry:string};
+function launchWorker(
+  job: Job,
+  interpreter: string,
+  entry: string,
+  lifetime: WorkerLifetime,
+): ChildProcessWithoutNullStreams {
+  const child = spawn(
+    '/usr/bin/systemd-run',
+    workerArguments(job.unit, interpreter, entry, lifetime),
+    {
+      shell: false,
+      detached: true,
+      env: localEnv(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+  job.child = child;
+  return child;
+}
+
 export class AdvancedIngestRunner {
   private running?: Job;
   private extraction?:ExtractionOwner;
@@ -179,18 +193,7 @@ export class AdvancedIngestRunner {
       } catch { throw new IngestError('ADVANCED_RESOURCE_REFUSED'); }
       if ((job.retired||job.controller.signal.aborted)) throw new IngestError('ADVANCED_CANCELLED');
       const {payload,parse}=prepare();
-      const argv=[
-        '--user','--quiet','--collect','--wait','--pipe','--service-type=exec',
-        '--unit='+job.unit,
-        ...PROPERTIES.map(p=>'--property='+p),
-        ...['HF_HUB_OFFLINE','TRANSFORMERS_OFFLINE','HF_DATASETS_OFFLINE'].map(k=>'--setenv='+k+'=1'),
-        '--setenv=OMP_NUM_THREADS=2','--setenv=OMP_THREAD_LIMIT=2',
-        '--',config.interpreter,'-I','-B',config.entry,
-      ];
-      const child=spawn('/usr/bin/systemd-run',argv,{
-        shell:false,detached:true,env:localEnv(),stdio:['pipe','pipe','pipe'],
-      });
-      job.child=child;
+      launchWorker(job, config.interpreter, config.entry, 'one-shot');
       if ((job.retired||job.controller.signal.aborted)) throw new IngestError('ADVANCED_CANCELLED');
       const response = await this.exchange(job,payload,parse,deadlineMs+5000,maxResponse);
       if ((job.retired||job.controller.signal.aborted)) throw new IngestError('ADVANCED_CANCELLED');
@@ -226,14 +229,7 @@ export class AdvancedIngestRunner {
         requestId:randomBytes(24).toString('hex'),deadlineUnixMs:Date.now()+deadlineMs,
         modelSnapshot:config.tokenizerSnapshot,maxTokens,texts};
       const payload=modelRequest(request);
-      const argv=['--user','--quiet','--collect','--wait','--pipe','--service-type=exec',
-        '--unit='+job.unit,...PROPERTIES.map(p=>'--property='+p),
-        ...['HF_HUB_OFFLINE','TRANSFORMERS_OFFLINE','HF_DATASETS_OFFLINE'].map(k=>'--setenv='+k+'=1'),
-        '--setenv=OMP_NUM_THREADS=2','--setenv=OMP_THREAD_LIMIT=2',
-        '--',config.interpreter,'-I','-B',entry];
-      const child=spawn('/usr/bin/systemd-run',argv,{shell:false,detached:true,env:localEnv(),
-        stdio:['pipe','pipe','pipe']});
-      job.child=child;
+      launchWorker(job, config.interpreter, entry, 'one-shot');
       if((job.retired||job.controller.signal.aborted))throw new ModelError('MODEL_CANCELLED');
       const reply=await this.exchange(job,payload,b=>parseModelFrame(b,request),deadlineMs+5000);
       if((job.retired||job.controller.signal.aborted))throw new ModelError('MODEL_CANCELLED');
@@ -298,13 +294,7 @@ export class AdvancedIngestRunner {
     return {unit:'oks-ingest-'+randomBytes(12).toString('hex')+'.service',controller:new AbortController()};
   }
   private startExtractionSession(config:ExtractionConfig,job:Job):ExtractionOwner{
-    const argv=['--user','--quiet','--collect','--wait','--pipe','--service-type=exec',
-      '--unit='+job.unit,...EXTRACTION_PROPERTIES.map(p=>'--property='+p),
-      ...['HF_HUB_OFFLINE','TRANSFORMERS_OFFLINE','HF_DATASETS_OFFLINE'].map(k=>'--setenv='+k+'=1'),
-      '--setenv=OMP_NUM_THREADS=2','--setenv=OMP_THREAD_LIMIT=2',
-      '--',config.interpreter,'-I','-B',config.entry];
-    const child=spawn('/usr/bin/systemd-run',argv,{shell:false,detached:true,env:localEnv(),stdio:['pipe','pipe','pipe']});
-    job.child=child;
+    const child = launchWorker(job, config.interpreter, config.entry, 'extraction-session');
     return {job,session:new ExtractionSession(child),interpreter:config.interpreter,entry:config.entry};
   }
   private async retireExtraction(owner:ExtractionOwner):Promise<void>{
