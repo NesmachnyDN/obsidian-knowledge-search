@@ -1,3 +1,4 @@
+import { interruptLedgerSwitch } from './helpers/lifecycle-ledger-fixture';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
@@ -290,15 +291,7 @@ test('uncertain anchor publication seals authority and never claims rollback', a
     await fixture(async (f) => {
       const empty = await f.ledger.initializeEmptyEpoch(),
         p = await preview(f);
-      const fs = require('node:fs') as typeof import('node:fs'),
-        rename = fs.renameSync;
-      const mock = t.mock.method(fs, 'renameSync', ((
-        from: import('node:fs').PathLike,
-        to: import('node:fs').PathLike,
-      ) => {
-        if (switched) rename(from, to);
-        throw Error('synthetic interrupted publication');
-      }) as typeof fs.renameSync);
+      const mock = interruptLedgerSwitch(t, switched, 'synthetic interrupted publication');
       try {
         assert.equal(
           await f.tracker.admitInitialBaseline(f.context, p, f.ledger, f.reader, f.host()),
