@@ -4,6 +4,7 @@ import {
   matches,
   type LexicalBlock,
   type SearchRequest,
+  type Predicate,
   type SourceVersion,
 } from './contracts';
 import { terms } from './markdown';
@@ -29,10 +30,29 @@ export type LexicalCandidate = {
   score: number;
 };
 
+type LexicalSelection = {
+  scope: ReadonlySet<string> | null;
+  formats: ReadonlySet<string> | null;
+  folderAllows: (path: string) => boolean;
+  predicates: Predicate[];
+};
+
+/** Capture the same request selection for candidate and linked-card admission. */
+export function prepareLexicalSelection(request: SearchRequest): LexicalSelection {
+  return {
+    scope: request.scope ? new Set(request.scope) : null,
+    formats: request.formats ? new Set(request.formats) : null,
+    folderAllows: (path) =>
+      !request.folders || request.folders.some((folder) => path.startsWith(folder + '/')),
+    predicates: request.predicates ?? [],
+  };
+}
+
 type CandidateInput = {
   documents: readonly (SourceVersion | MixedDocument)[];
   request: SearchRequest;
   query: LexicalQuery;
+  selection: LexicalSelection;
   attachmentsEnabled: boolean;
   attachmentAdmitted: (sourceId: string) => boolean;
 };
@@ -91,45 +111,35 @@ function scoreBlock(
 
 function documentAdmitted(
   doc: SourceVersion | MixedDocument,
-  request: SearchRequest,
-  query: LexicalQuery,
-  scope: ReadonlySet<string> | null,
-  formats: ReadonlySet<string> | null,
-  attachmentAdmitted: (sourceId: string) => boolean,
+  { request, query, selection, attachmentAdmitted }: CandidateInput,
 ): boolean {
-  const folderMatches =
-    !request.folders || request.folders.some((folder) => doc.sourceId.startsWith(folder + '/'));
-  if ((!scope || scope.has(doc.sourceId)) === false || !folderMatches) return false;
+  const { scope, formats, folderAllows, predicates } = selection;
+  if ((scope && !scope.has(doc.sourceId)) || !folderAllows(doc.sourceId)) return false;
   if (formats && !formats.has(doc.sourceType)) return false;
+  if (doc.sourceType === 'markdown') {
+    if (!matches(doc.properties, predicates)) return false;
+  } else if (query.metadataOnly || !attachmentAdmitted(doc.sourceId)) {
+    return false;
+  }
   if (request.range && doc.sourceId !== request.range.sourceId) return false;
-  if (doc.extractionStatus !== 'ok' && doc.extractionStatus !== 'partial') return false;
-  return doc.sourceType === 'markdown'
-    ? matches(doc.properties, request.predicates ?? [])
-    : !query.metadataOnly && attachmentAdmitted(doc.sourceId);
+  return doc.extractionStatus === 'ok' || doc.extractionStatus === 'partial';
 }
 
 function appendDocumentCandidates(
   candidates: LexicalCandidate[],
   doc: Exclude<SourceVersion | MixedDocument, SegmentedAttachmentSource>,
-  request: SearchRequest,
-  query: LexicalQuery,
-  attachmentsEnabled: boolean,
+  { request, query, selection, attachmentsEnabled }: CandidateInput,
 ): void {
-  const predicates = request.predicates ?? [];
   const metadataEvidence =
     request.metadata || query.metadataOnly
-      ? metadataAnchor(doc, request.metadata, predicates)
+      ? metadataAnchor(doc, request.metadata, selection.predicates)
       : null;
-  if (
-    doc.sourceType === 'markdown' &&
-    (request.metadata || query.metadataOnly) &&
-    !metadataEvidence
-  )
-    return;
+  // Empty text is never a wildcard: only a real, matched metadata line is evidence.
   if (query.metadataOnly) {
-    candidates.push({ doc, block: metadataEvidence!, score: 1 });
+    if (metadataEvidence) candidates.push({ doc, block: metadataEvidence, score: 1 });
     return;
   }
+  if (doc.sourceType === 'markdown' && request.metadata && !metadataEvidence) return;
   for (const block of doc.blocks) {
     if (request.range && !containsLocator(request.range, block.locator)) continue;
     const score = scoreBlock(block, query, !!request.range);
@@ -144,24 +154,19 @@ function appendDocumentCandidates(
  * Admit and rank only immutable generation records. Native attachment/card
  * authority and all asynchronous source verification remain with the engine.
  */
-export function collectLexicalCandidates({
-  documents,
-  request,
-  query,
-  attachmentsEnabled,
-  attachmentAdmitted,
-}: CandidateInput): { candidates: LexicalCandidate[]; segmented: SegmentedAttachmentSource[] } {
-  const scope = request.scope ? new Set(request.scope) : null;
-  const formats = request.formats ? new Set(request.formats) : null;
+export function collectLexicalCandidates(input: CandidateInput): {
+  candidates: LexicalCandidate[];
+  segmented: SegmentedAttachmentSource[];
+} {
   const candidates: LexicalCandidate[] = [];
   const segmented: SegmentedAttachmentSource[] = [];
-  for (const doc of documents) {
-    if (!documentAdmitted(doc, request, query, scope, formats, attachmentAdmitted)) continue;
+  for (const doc of input.documents) {
+    if (!documentAdmitted(doc, input)) continue;
     if (segmentedAttachment(doc)) {
       segmented.push(doc);
       continue;
     }
-    appendDocumentCandidates(candidates, doc, request, query, attachmentsEnabled);
+    appendDocumentCandidates(candidates, doc, input);
   }
   return { candidates, segmented };
 }

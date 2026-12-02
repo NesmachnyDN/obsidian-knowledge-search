@@ -69,6 +69,7 @@ import {
   collectLexicalCandidates,
   orderLexicalCandidates,
   prepareLexicalQuery,
+  prepareLexicalSelection,
 } from './lexical-candidates';
 import {
   graphDeadline,
@@ -1822,10 +1823,8 @@ export class StandaloneEngine {
       // Protocol-v2 default is unchanged ranked terms. The explicit literal mode
       // checks original physical source lines, not query tokens or heading context.
       const query = prepareLexicalQuery(req);
-      const scope = req.scope ? new Set(req.scope) : null;
-      const folderAllows = (path: string) =>
-        !req.folders || req.folders.some((folder) => path.startsWith(folder + '/'));
-      const predicates = req.predicates ?? [];
+      const selection = prepareLexicalSelection(req);
+      const { scope, folderAllows, predicates } = selection;
       const nativeCurrent = () =>
         this.scopeCurrent() &&
         !this.stopped &&
@@ -1853,6 +1852,7 @@ export class StandaloneEngine {
         documents: gen.documents,
         request: req,
         query,
+        selection,
         attachmentsEnabled: !!this.attachments,
         attachmentAdmitted: admittedAttachment,
       });
