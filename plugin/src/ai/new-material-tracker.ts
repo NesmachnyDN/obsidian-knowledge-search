@@ -20,10 +20,13 @@ import {
   sameLiveDelta,
   sameLedgerAnchor,
   captureLifecycleObservationRequests,
+  captureBaselineInventory,
+  baselineAdmissionEntry,
+  projectLifecycleEvidence,
+  sameLifecycleObservations,
   type LifecycleState,
   type LifecycleContext,
   type NativeLifecycleEvent,
-  type BaselineCandidate,
   type BaselineInventory,
   type BaselinePreview,
   type LifecycleRestoreHost,
@@ -449,22 +452,7 @@ export class NewMaterialTracker<T extends object> {
       const first = await observe();
       if (!first || !current()) return null;
       const final = await observe();
-      if (
-        !final ||
-        final.length !== first.length ||
-        !first.every((value, index) => {
-          const next = final[index]!;
-          return (
-            value.sourceId === next.sourceId &&
-            value.sha256 === next.sha256 &&
-            value.state === next.state &&
-            value.origin === next.origin &&
-            value.originVersionId === next.originVersionId &&
-            sameProof(value.proof, next.proof)
-          );
-        })
-      )
-        return null;
+      if (!final || !sameLifecycleObservations(first, final)) return null;
       const anchor = await ledger.read();
       if (!anchor || !sameLedgerAnchor(anchor.anchor, expectedAnchor) || !current()) return null;
       // The anchor read is asynchronous, so resolve every native owner once
@@ -482,46 +470,6 @@ export class NewMaterialTracker<T extends object> {
     } catch {
       return null;
     }
-  }
-  private inventory(
-    context: LifecycleContext,
-    input: BaselineInventory<T>,
-    allowEmpty = false,
-  ): readonly BaselineCandidate<T>[] | null {
-    if (
-      !input ||
-      input.complete !== true ||
-      !Array.isArray(input.candidates) ||
-      (!allowEmpty && input.candidates.length === 0) ||
-      input.candidates.length > BOUNDS.sources
-    )
-      return null;
-    const paths = new Set<string>(),
-      owners = new Set<T>(),
-      out: BaselineCandidate<T>[] = [];
-    for (const candidate of input.candidates) {
-      if (
-        !candidate ||
-        !objectIdentity(candidate.owner) ||
-        !validProof(candidate.proof, context.rootId)
-      )
-        return null;
-      const path = candidate.proof.version.sourceId;
-      if (
-        paths.has(path) ||
-        owners.has(candidate.owner) ||
-        this.exact.has(path) ||
-        this.entries.has(path)
-      )
-        return null;
-      paths.add(path);
-      owners.add(candidate.owner);
-      out.push(Object.freeze({ owner: candidate.owner, proof: copyProof(candidate.proof) }));
-    }
-    if (this.exact.size + out.length > BOUNDS.sources) return null;
-    return Object.freeze(
-      out.sort((a, b) => (a.proof.version.sourceId < b.proof.version.sourceId ? -1 : 1)),
-    );
   }
   /** Readiness is not a classification or permission; no startup initialization. */
   initialBaselineAvailable(context: LifecycleContext): boolean {
@@ -583,7 +531,13 @@ export class NewMaterialTracker<T extends object> {
       !Number.isSafeInteger(now + ttlMs)
     )
       return null;
-    const candidates = this.inventory(context, input, allowEmpty);
+    const candidates = captureBaselineInventory(
+      context,
+      input,
+      this.exact,
+      this.entries,
+      allowEmpty,
+    );
     if (!candidates) return null;
     const preview = Object.freeze({
       context: this.context!,
@@ -618,7 +572,7 @@ export class NewMaterialTracker<T extends object> {
       now >= preview.expiresAt
     )
       return false;
-    const fresh = this.inventory(context, input);
+    const fresh = captureBaselineInventory(context, input, this.exact, this.entries);
     if (
       !fresh ||
       fresh.length !== preview.candidates.length ||
@@ -630,17 +584,7 @@ export class NewMaterialTracker<T extends object> {
     )
       return false;
     // All bounds and candidates verified before synchronous all-or-nothing admission.
-    for (const c of fresh)
-      this.exact.set(
-        c.proof.version.sourceId,
-        Object.freeze({
-          owner: c.owner,
-          state: 'existing',
-          proof: c.proof,
-          origin: 'baseline',
-          originVersionId: c.proof.version.versionId,
-        }),
-      );
+    for (const c of fresh) this.exact.set(c.proof.version.sourceId, baselineAdmissionEntry(c));
     this.baselineDone = true;
     return true;
   }
@@ -803,16 +747,7 @@ export class NewMaterialTracker<T extends object> {
       )
         return 'committed-not-live';
       for (const candidate of preview.candidates)
-        this.exact.set(
-          candidate.proof.version.sourceId,
-          Object.freeze({
-            owner: candidate.owner,
-            state: 'existing',
-            proof: candidate.proof,
-            origin: 'baseline',
-            originVersionId: candidate.proof.version.versionId,
-          }),
-        );
+        this.exact.set(candidate.proof.version.sourceId, baselineAdmissionEntry(candidate));
       this.baselineDone = true;
       this.durableEpoch = true;
       this.durableAnchor = committed.anchor;
@@ -1263,23 +1198,6 @@ export class NewMaterialTracker<T extends object> {
   /** Immutable bounded evidence for a future host-authorized ledger commit. */
   exportCommittedLifecycleEvidence(context: LifecycleContext): LifecycleRestoreEvidence | null {
     if (this.restorePending || this.admissionPending || !this.current(context)) return null;
-    const entries: LedgerEntry[] = [];
-    for (const [sourceId, entry] of [...this.exact.entries()].sort(([a], [b]) =>
-      a < b ? -1 : a > b ? 1 : 0,
-    )) {
-      if (entry === 'deleted' || entry === 'ambiguous')
-        entries.push(Object.freeze({ sourceId, state: entry }));
-      else
-        entries.push(
-          Object.freeze({
-            sourceId,
-            state: entry.state,
-            origin: entry.origin,
-            originVersionId: entry.originVersionId,
-            proof: copyProof(entry.proof),
-          }),
-        );
-    }
-    return Object.freeze({ baselineAdmitted: this.baselineDone, entries: Object.freeze(entries) });
+    return projectLifecycleEvidence(this.exact, this.baselineDone);
   }
 }

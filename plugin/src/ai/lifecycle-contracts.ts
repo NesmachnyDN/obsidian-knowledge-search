@@ -221,3 +221,105 @@ export function sameLedgerAnchor(a: LedgerAnchor, b: LedgerAnchor): boolean {
     a.snapshotSha256 === b.snapshotSha256
   );
 }
+
+function validInventoryEnvelope<T extends object>(
+  input: BaselineInventory<T>,
+  allowEmpty: boolean,
+): boolean {
+  return (
+    !!input &&
+    input.complete === true &&
+    Array.isArray(input.candidates) &&
+    (allowEmpty || input.candidates.length !== 0) &&
+    !(input.candidates.length > BOUNDS.sources)
+  );
+}
+
+/** Validate and copy the bounded preview inventory. Admission belongs to the tracker. */
+export function captureBaselineInventory<T extends object>(
+  context: LifecycleContext,
+  input: BaselineInventory<T>,
+  exact: ReadonlyMap<string, Entry<T>>,
+  entries: ReadonlyMap<string, T | null>,
+  allowEmpty = false,
+): readonly BaselineCandidate<T>[] | null {
+  if (!validInventoryEnvelope(input, allowEmpty)) return null;
+  const paths = new Set<string>(),
+    owners = new Set<T>(),
+    out: BaselineCandidate<T>[] = [];
+  for (const candidate of input.candidates) {
+    if (
+      !candidate ||
+      !objectIdentity(candidate.owner) ||
+      !validProof(candidate.proof, context.rootId)
+    )
+      return null;
+    const path = candidate.proof.version.sourceId;
+    if (paths.has(path) || owners.has(candidate.owner) || exact.has(path) || entries.has(path))
+      return null;
+    paths.add(path);
+    owners.add(candidate.owner);
+    out.push(Object.freeze({ owner: candidate.owner, proof: copyProof(candidate.proof) }));
+  }
+  if (exact.size + out.length > BOUNDS.sources) return null;
+  return Object.freeze(
+    out.sort((a, b) => (a.proof.version.sourceId < b.proof.version.sourceId ? -1 : 1)),
+  );
+}
+
+export function baselineAdmissionEntry<T extends object>(
+  candidate: BaselineCandidate<T>,
+): Admitted<T> {
+  return Object.freeze({
+    owner: candidate.owner,
+    state: 'existing',
+    proof: candidate.proof,
+    origin: 'baseline',
+    originVersionId: candidate.proof.version.versionId,
+  });
+}
+
+/** Immutable projection of already-held entries; never a source observation or grant. */
+export function projectLifecycleEvidence<T extends object>(
+  exact: ReadonlyMap<string, Entry<T>>,
+  baselineAdmitted: boolean,
+): LifecycleRestoreEvidence {
+  const entries: LedgerEntry[] = [];
+  for (const [sourceId, entry] of [...exact.entries()].sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  )) {
+    if (entry === 'deleted' || entry === 'ambiguous')
+      entries.push(Object.freeze({ sourceId, state: entry }));
+    else
+      entries.push(
+        Object.freeze({
+          sourceId,
+          state: entry.state,
+          origin: entry.origin,
+          originVersionId: entry.originVersionId,
+          proof: copyProof(entry.proof),
+        }),
+      );
+  }
+  return Object.freeze({ baselineAdmitted: baselineAdmitted, entries: Object.freeze(entries) });
+}
+
+export function sameLifecycleObservations(
+  first: readonly LifecycleObservation[],
+  final: readonly LifecycleObservation[],
+): boolean {
+  return (
+    final.length === first.length &&
+    first.every((value, index) => {
+      const next = final[index]!;
+      return (
+        value.sourceId === next.sourceId &&
+        value.sha256 === next.sha256 &&
+        value.state === next.state &&
+        value.origin === next.origin &&
+        value.originVersionId === next.originVersionId &&
+        sameProof(value.proof, next.proof)
+      );
+    })
+  );
+}
