@@ -140,3 +140,34 @@ export function settingsDisclosure(
     },
   };
 }
+
+export function draftTextRow(
+  form: HTMLElement,
+  label: string,
+  value: string,
+  change: (value: string) => void,
+): HTMLElement {
+  return new Setting(form).setName(t(label)).addText((text) => {
+    text.inputEl.setAttribute('aria-label', t(label));
+    return text.setValue(value).onChange(change);
+  }).settingEl;
+}
+
+export function setRowsVisible(rows: readonly HTMLElement[], visible: boolean): void {
+  for (const row of rows) row.hidden = !visible;
+}
+
+/** The trusted interpreter and entry fields share presentation, not validation. */
+export function draftPathRows(
+  form: HTMLElement,
+  draft: { interpreter: string; entry: string },
+  labels: readonly [string, string],
+  changed: () => void,
+): HTMLElement[] {
+  return (['interpreter', 'entry'] as const).map((key, index) =>
+    draftTextRow(form, labels[index]!, draft[key], (value) => {
+      draft[key] = value;
+      changed();
+    }),
+  );
+}

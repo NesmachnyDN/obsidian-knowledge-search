@@ -1,4 +1,8 @@
-import { validatedSetupActions } from './settings-setup-actions';
+import {
+  validatedSetupActions,
+  type SettingsEditorState,
+  type RuntimeSettingsDrafts,
+} from './settings-setup-actions';
 import {
   defaultMarkingRules,
   validNewMaterialRuleConfig,
@@ -14,11 +18,10 @@ import {
   type EffectivePolicyConfig,
   type EffectivePolicyDecision,
 } from '../ai/effective-policy';
-import type { AdvancedHealth, AdvancedConfig } from '../advanced/health';
+import type { AdvancedHealth } from '../advanced/health';
 import type { IngestionStatus } from '../advanced/manager';
 import type { RetrievalStatus } from '../advanced/retrieval-manager';
-import type { ProbeConfig } from '../controller';
-import { PluginSettingTab, Setting, Notice, getLanguage, type App, type Plugin } from 'obsidian';
+import { PluginSettingTab, Setting, getLanguage, type App, type Plugin } from 'obsidian';
 import {
   renderProviderSettings,
   refreshProviderOperationStatus,
@@ -28,44 +31,19 @@ import {
 import {
   applySettingsLayout,
   restoreSettingsFocus,
-  settingsDisclosure,
   t,
   f,
-  st,
   heading,
   settingsAlert as alert,
 } from './settings-layout';
 import { renderOverview, type BasicResponse } from './settings-status-sections';
 import { renderIndexMaintenance } from './settings-index-maintenance';
-import {
-  advancedDraft,
-  ingestionDraft,
-  needsOcr,
-  needsStructure,
-  probeDraft,
-  topKDraft,
-  type DraftResult,
-} from './settings-draft';
-import { validAttachmentSettings, type IngestionConfig, type SearchSettings } from './settings';
-import type { ExtractionConfig } from '../advanced/extraction-protocol';
+import { renderDocumentSettings } from './settings-document-sections';
+import { renderDiagnosticSettings } from './settings-diagnostic-sections';
+import { topKDraft, type DraftResult } from './settings-draft';
+import { type SearchSettings } from './settings';
 import { configuredGraph, parseGraphDraft } from './graph-settings';
 import type { SearchStatus } from './status';
-
-function draftTextRow(
-  form: HTMLElement,
-  label: string,
-  value: string,
-  change: (value: string) => void,
-): HTMLElement {
-  return new Setting(form).setName(t(label)).addText((text) => {
-    text.inputEl.setAttribute('aria-label', t(label));
-    return text.setValue(value).onChange(change);
-  }).settingEl;
-}
-
-function setRowsVisible(rows: readonly HTMLElement[], visible: boolean): void {
-  for (const row of rows) row.hidden = !visible;
-}
 
 /** A task-based view over the one authoritative versioned SearchSettings model. */
 export class SearchSettingsTab extends PluginSettingTab {
@@ -75,10 +53,7 @@ export class SearchSettingsTab extends PluginSettingTab {
   private effectiveDraft?: string;
   private clearEffectivePreview?: () => void;
   private graphDraft?: string;
-  private advancedInput?: AdvancedConfig;
-  private ingestionInput?: IngestionConfig;
-  private attachmentInput?: ExtractionConfig;
-  private probeInput?: ProbeConfig;
+  private readonly runtimeDrafts: RuntimeSettingsDrafts = {};
   private readonly aiInputs: AiDrafts = {};
   private readonly openEditors = new Set<string>();
   private releaseProviderChecks?: () => void;
@@ -252,181 +227,22 @@ export class SearchSettingsTab extends PluginSettingTab {
       );
   }
 
+  private runtimeEditorState(): SettingsEditorState {
+    return {
+      current: () => this.current(),
+      drafts: this.runtimeDrafts,
+      openEditors: this.openEditors,
+      setupDraftActions: this.setupDraftActions.bind(this),
+      redraw: () => this.display(),
+    };
+  }
+
   private showDocuments(root: HTMLElement): void {
-    const section = heading(root, 'Documents');
-    new Setting(section)
-      .setName(t('Local document processing (optional)'))
-      .setDesc(
-        t(
-          'Markdown search never depends on Python, OCR or structured extraction. PDF/DOCX/OCR readiness is not claimed by turning on a preference.',
-        ),
-      );
-    const attachment =
-      this.attachmentInput ??
-      structuredClone(this.current().attachments ?? { enabled: false, interpreter: '', entry: '' });
-    new Setting(section)
-      .setName(t('Native document text search'))
-      .setDesc(
-        t(
-          'Optional local PDF/DOCX text in the same lexical search. Scan OCR unavailable; AI and legacy ingestion are not admitted together with this mode.',
-        ),
-      );
-    const native = settingsDisclosure(
-      section,
-      this.openEditors,
-      'native-documents',
-      'Native document runtime',
-      'Configure native document search',
-      () => {
-        this.attachmentInput = attachment;
-      },
-    ).form;
-    const nativeError = alert(native);
-    new Setting(native).setName(t('Enable native document search after Save')).addToggle((toggle) =>
-      toggle.setValue(attachment.enabled).onChange((value) => {
-        attachment.enabled = value;
-        this.attachmentInput = attachment;
-      }),
-    );
-    for (const [key, title] of [
-      ['interpreter', 'Trusted local Python interpreter'],
-      ['entry', 'Extraction script (document_extraction.py)'],
-    ] as const) {
-      draftTextRow(native, title, attachment[key], (value) => {
-        attachment[key] = value;
-        this.attachmentInput = attachment;
-      });
-    }
-    this.setupDraftActions(
-      native,
-      'Native document setup draft',
-      'native-documents',
-      nativeError,
-      (): DraftResult<ExtractionConfig> => {
-        if (
-          !validAttachmentSettings(attachment) ||
-          (attachment.enabled && this.current().ingestion.enabled)
-        )
-          return {
-            ok: false,
-            field: 'attachments',
-            message: 'Use an existing trusted local runtime and disable legacy ingestion first.',
-          };
-        return { ok: true, value: attachment };
-      },
-      (settings, value) => {
-        settings.attachments = { ...value };
-      },
-      () => {
-        this.attachmentInput = undefined;
-      },
-    );
-    const ingest = this.ingestionStatus?.();
-    new Setting(section).setName(t('Last processing state')).setDesc(
-      f('{status}; format: {format}; error: {error}. Not proof of search readiness.', {
-        status: st(ingest?.status ?? 'disabled'),
-        format: ingest?.lastFormat ?? t('none'),
-        error: ingest?.error ?? t('none'),
-      }),
-    );
-    const draft = this.ingestionInput ?? structuredClone(this.current().ingestion);
-    const { form: editor } = settingsDisclosure(
-      section,
-      this.openEditors,
-      'documents',
-      'Processing setup',
-      'Configure documents',
-      () => {
-        this.ingestionInput = draft;
-      },
-    );
-    const fields: Partial<Record<keyof IngestionConfig, HTMLElement>> = {};
-    new Setting(editor)
-      .setName(t('Enable local document ingestion after Save'))
-      .addToggle((toggle) => {
-        toggle.toggleEl.setAttribute('aria-label', t('Enable local document ingestion after Save'));
-        return toggle.setValue(draft.enabled).onChange((value) => {
-          draft.enabled = value;
-          this.ingestionInput = draft;
-          syncFields();
-        });
-      });
-    const mode = new Setting(editor)
-      .setName(t('PDF processing mode'))
-      .setDesc(t('Explicit mode; no hidden OCR or structural fallback.'))
-      .addDropdown((dropdown) => {
-        dropdown.selectEl.setAttribute('aria-label', t('PDF processing mode'));
-        return dropdown
-          .addOption('text', t('Native text PDF'))
-          .addOption('ocr', t('OCR (RU/EN Tesseract)'))
-          .addOption('structured', t('Structured layout and tables'))
-          .addOption('structured-ocr', t('Structured + OCR'))
-          .setValue(draft.pdfMode)
-          .onChange((value) => {
-            draft.pdfMode = value as IngestionConfig['pdfMode'];
-            this.ingestionInput = draft;
-            syncFields();
-          });
-      });
-    fields.pdfMode = mode.settingEl;
-    for (const [key, title] of [
-      ['interpreter', 'Trusted local Python interpreter'],
-      ['entry', 'Ingestion script (advanced_ingest.py)'],
-      ['tokenizerSnapshot', 'Pinned tokenizer snapshot'],
-      ['tessdataPath', 'Local OCR language assets'],
-      ['artifactsPath', 'Pinned structured extraction artifacts'],
-    ] as const) {
-      const row = new Setting(editor).setName(t(title)).addText((text) => {
-        text.inputEl.setAttribute('aria-label', t(title));
-        return text.setValue(draft[key]).onChange((value) => {
-          draft[key] = value;
-          this.ingestionInput = draft;
-        });
-      });
-      fields[key] = row.settingEl;
-    }
-    function syncFields(): void {
-      for (const [key, row] of Object.entries(fields) as [keyof IngestionConfig, HTMLElement][]) {
-        row.hidden =
-          !draft.enabled ||
-          (key === 'tessdataPath' && !needsOcr(draft.pdfMode)) ||
-          (key === 'artifactsPath' && !needsStructure(draft.pdfMode));
-      }
-    }
-    syncFields();
-    const error = alert(editor);
-    this.setupDraftActions(
-      editor,
-      'Document setup draft',
-      'documents',
-      error,
-      () => ingestionDraft(draft),
-      (settings, value) => {
-        settings.ingestion = value;
-      },
-      () => {
-        this.ingestionInput = undefined;
-      },
-    );
-    if (this.ingestActive) {
-      const result = alert(section);
-      new Setting(section)
-        .setName(t('Process active source'))
-        .setDesc(t('Manual operation on the selected source only; no bulk indexing.'))
-        .addButton((button) =>
-          button
-            .setButtonText(t('Ingest active document'))
-            .setDisabled(!this.current().ingestion.enabled)
-            .onClick(async () => {
-              try {
-                await this.ingestActive?.();
-                this.display();
-              } catch {
-                result.textContent = t('Ingestion refused or failed. Check diagnostics.');
-              }
-            }),
-        );
-    }
+    renderDocumentSettings(root, {
+      ...this.runtimeEditorState(),
+      ingestionStatus: () => this.ingestionStatus?.(),
+      ingestActive: this.ingestActive ? () => this.ingestActive!() : undefined,
+    });
   }
 
   private showIndex(root: HTMLElement): void {
@@ -447,147 +263,11 @@ export class SearchSettingsTab extends PluginSettingTab {
   }
 
   private showExpert(root: HTMLElement): void {
-    const section = heading(root, 'Advanced diagnostics');
-    const health = this.health();
-    new Setting(section)
-      .setName(t('Health-only local backend'))
-      .setDesc(
-        f(
-          'State: {status}; profile: {profile}; error: {error}. Health readiness never implies AI, OCR or document readiness.',
-          {
-            status: st(health.status),
-            profile: st(health.profile),
-            error: health.error ?? t('none'),
-          },
-        ),
-      )
-      .addButton((button) =>
-        button
-          .setButtonText(t('Recheck health'))
-          .setDisabled(!this.current().advanced.enabled)
-          .onClick(async () => {
-            try {
-              await this.checkHealth();
-              this.display();
-            } catch {
-              new Notice(t('OKS: health check failed.'));
-            }
-          }),
-      );
-    const draft = this.advancedInput ?? structuredClone(this.current().advanced);
-    const { form: editor } = settingsDisclosure(
-      section,
-      this.openEditors,
-      'backend',
-      'Backend setup',
-      'Configure local backend',
-      () => {
-        this.advancedInput = draft;
-      },
-    );
-    const fields: HTMLElement[] = [];
-    new Setting(editor)
-      .setName(t('Enable trusted local health backend after Save'))
-      .addToggle((toggle) => {
-        toggle.toggleEl.setAttribute(
-          'aria-label',
-          t('Enable trusted local health backend after Save'),
-        );
-        return toggle.setValue(draft.enabled).onChange((value) => {
-          draft.enabled = value;
-          this.advancedInput = draft;
-          setRowsVisible(fields, draft.enabled);
-        });
-      });
-    fields.push(
-      new Setting(editor).setName(t('Backend profile')).addDropdown((dropdown) => {
-        dropdown.selectEl.setAttribute('aria-label', t('Backend profile'));
-        return dropdown
-          .addOption('none', t('None'))
-          .addOption('local-stdio', t('Trusted local stdio'))
-          .setValue(draft.profile)
-          .onChange((value) => {
-            draft.profile = value as AdvancedConfig['profile'];
-            this.advancedInput = draft;
-          });
-      }).settingEl,
-    );
-    for (const [key, name] of [
-      ['interpreter', 'Trusted absolute Python executable'],
-      ['entry', 'Trusted absolute health entry'],
-    ] as const) {
-      fields.push(
-        draftTextRow(editor, name, draft[key], (value) => {
-          draft[key] = value;
-          this.advancedInput = draft;
-        }),
-      );
-    }
-    setRowsVisible(fields, draft.enabled);
-    const error = alert(editor);
-    this.setupDraftActions(
-      editor,
-      'Backend draft',
-      'backend',
-      error,
-      () => advancedDraft(draft),
-      (settings, value) => {
-        settings.advanced = value;
-      },
-      () => {
-        this.advancedInput = undefined;
-      },
-    );
-
-    const legacy = heading(section, 'Legacy synthetic probe (diagnostic only)');
-    new Setting(legacy)
-      .setName(t('Synthetic fixtures only'))
-      .setDesc(t('Not part of basic search. This tool does not run automatically.'));
-    const probe = this.probeInput ?? structuredClone(this.current().probe);
-    const { form: probeForm } = settingsDisclosure(
-      legacy,
-      this.openEditors,
-      'probe',
-      'Probe setup',
-      'Configure probe',
-      () => {
-        this.probeInput = probe;
-      },
-    );
-    const paths: HTMLElement[] = [];
-    new Setting(probeForm).setName(t('Enable manual synthetic probe')).addToggle((toggle) => {
-      toggle.toggleEl.setAttribute('aria-label', t('Enable manual synthetic probe'));
-      return toggle.setValue(probe.fixtureMode).onChange((value) => {
-        probe.fixtureMode = value;
-        this.probeInput = probe;
-        setRowsVisible(paths, value);
-      });
+    renderDiagnosticSettings(root, {
+      ...this.runtimeEditorState(),
+      health: () => this.health(),
+      checkHealth: () => this.checkHealth(),
     });
-    for (const [key, name] of [
-      ['interpreter', 'Trusted Python executable'],
-      ['entry', 'Trusted synthetic probe entry'],
-    ] as const)
-      paths.push(
-        draftTextRow(probeForm, name, probe[key], (value) => {
-          probe[key] = value;
-          this.probeInput = probe;
-        }),
-      );
-    setRowsVisible(paths, probe.fixtureMode);
-    const probeError = alert(probeForm);
-    this.setupDraftActions(
-      probeForm,
-      'Probe draft',
-      'probe',
-      probeError,
-      () => probeDraft(probe),
-      (settings, value) => {
-        settings.probe = value;
-      },
-      () => {
-        this.probeInput = undefined;
-      },
-    );
   }
 
   /** Refresh only operational rows; never replace an editor that owns an unsaved draft. */
