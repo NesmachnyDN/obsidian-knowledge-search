@@ -1,5 +1,9 @@
 import type { AdvancedHealth } from '../advanced/health';
 import type { IngestionStatus } from '../advanced/manager';
+import type { GeneratedEvidenceClaim } from '../ai/generation-evidence';
+import type { RerankedHit } from '../ai/rerank-evidence';
+import type { AiOperationStatus, ProviderFailureCode } from '../ai/contracts';
+import type { SearchResponse } from '../standalone/contracts';
 import type { EngineState, AttachmentCoverage } from '../standalone/engine';
 import { isDigest } from '../standalone/contracts';
 
@@ -95,6 +99,57 @@ export type SearchStatus = EngineState & {
     hybrid: 'unavailable';
   };
 };
+export type RerankState = {
+  phase: 'running' | 'results' | 'error';
+  error: ProviderFailureCode | null;
+  hits: readonly RerankedHit[];
+};
+export type GenerationState = {
+  phase: 'running' | 'results' | 'error';
+  error: ProviderFailureCode | null;
+  hits: readonly GeneratedEvidenceClaim[];
+};
+export type UiState = {
+  rerank?: RerankState;
+  generation?: GenerationState;
+  phase: 'idle' | 'searching' | 'results' | 'error';
+  message: string;
+  response: SearchResponse | null;
+};
+export type EvidenceOperationProjection = Readonly<{
+  disposed: boolean;
+  pending: boolean;
+  retired: boolean;
+  busy: boolean;
+  state: Pick<RerankState | GenerationState, 'phase' | 'error'> | undefined;
+}>;
+
+/** Read-only UI state only: source observation and all state refreshes remain with the controller. */
+export function uiSnapshot(state: UiState, sourceCurrent: boolean): UiState {
+  return sourceCurrent
+    ? structuredClone(state)
+    : {
+        phase: 'idle',
+        message: 'Results cleared; search to verify current sources.',
+        response: null,
+      };
+}
+
+/** Maps already-observed role state to public metadata without creating readiness or authority. */
+export function evidenceOperationSnapshot({
+  disposed,
+  pending,
+  retired,
+  busy,
+  state,
+}: EvidenceOperationProjection): AiOperationStatus {
+  if (disposed) return { phase: 'idle', error: null };
+  if (retired) return { phase: 'failed', error: state?.error ?? 'NOT_READY' };
+  if (pending) return { phase: 'permission-required', error: null };
+  if (busy) return { phase: 'busy', error: null };
+  if (state?.phase === 'error') return { phase: 'failed', error: state.error ?? 'NOT_READY' };
+  return { phase: state?.phase === 'results' ? 'complete' : 'idle', error: null };
+}
 const count = (value: number | undefined): number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 function coverageCounts(value: AttachmentCoverage['pdf'] | undefined): AttachmentCoverage['pdf'] {
