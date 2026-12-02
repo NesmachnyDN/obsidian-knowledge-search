@@ -995,6 +995,30 @@ export default class SyntheticEvidencePlugin extends Plugin {
   private legacySourceRouteAdmitted(): boolean {
     return false;
   }
+  /** Snapshot the existing revision; no legacy route can admit itself. */
+  private captureLegacySourceCurrent(): () => boolean {
+    const revision = this.searchController.sourceAuthorityRevision();
+    return () =>
+      !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(revision);
+  }
+  private admitLegacyDocument(
+    path: string,
+    rejected: () => Error,
+  ): { adapter: FileSystemAdapter; file: TFile; root: string; sourceCurrent: () => boolean } {
+    const sourceCurrent = this.captureLegacySourceCurrent();
+    const adapter = this.app.vault.adapter;
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (
+      !sourceCurrent() ||
+      !this.layoutReady ||
+      !this.settings.ingestion.enabled ||
+      !(adapter instanceof FileSystemAdapter) ||
+      !(file instanceof TFile) ||
+      file.path !== path
+    )
+      throw rejected();
+    return { adapter, file, root: resolve(adapter.getBasePath()), sourceCurrent };
+  }
   async ingestAdvancedActiveFile(): Promise<void> {
     const file = this.app.workspace.getActiveFile();
     if (!(file instanceof TFile)) throw new IngestError('SOURCE_REJECTED');
@@ -1011,21 +1035,10 @@ export default class SyntheticEvidencePlugin extends Plugin {
   /** Public opt-in action: only existing Obsidian TFile, never arbitrary host path. */
   async ingestAdvancedPath(path: string): Promise<IngestResponse> {
     if (!this.legacySourceRouteAdmitted()) throw new IngestError('ADVANCED_UNAVAILABLE');
-    const sourceRevision = this.searchController.sourceAuthorityRevision();
-    const sourceCurrent = () =>
-      !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(sourceRevision);
-    const adapter = this.app.vault.adapter;
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (
-      !sourceCurrent() ||
-      !this.layoutReady ||
-      !this.settings.ingestion.enabled ||
-      !(adapter instanceof FileSystemAdapter) ||
-      !(file instanceof TFile) ||
-      file.path !== path
-    )
-      throw new IngestError('SOURCE_REJECTED');
-    const root = resolve(adapter.getBasePath());
+    const { adapter, file, root, sourceCurrent } = this.admitLegacyDocument(
+      path,
+      () => new IngestError('SOURCE_REJECTED'),
+    );
     try {
       await ingestionBarriers.get(root);
     } catch {
@@ -1048,9 +1061,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
   /** Re-reads source bytes before returning any Advanced evidence to a caller. */
   async verifiedAdvancedResult(path: string): Promise<IngestResponse | null> {
     if (!this.legacySourceRouteAdmitted()) return null;
-    const sourceRevision = this.searchController.sourceAuthorityRevision();
-    const sourceCurrent = () =>
-      !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(sourceRevision);
+    const sourceCurrent = this.captureLegacySourceCurrent();
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!this.settings.ingestion.enabled || !sourceCurrent() || !(file instanceof TFile))
       return null;
@@ -1086,21 +1097,10 @@ export default class SyntheticEvidencePlugin extends Plugin {
   }
   async indexAdvancedPath(path: string, rebuild = false): Promise<void> {
     if (!this.legacySourceRouteAdmitted()) throw new ModelError('MODEL_UNAVAILABLE');
-    const sourceRevision = this.searchController.sourceAuthorityRevision();
-    const sourceCurrent = () =>
-      !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(sourceRevision);
-    const adapter = this.app.vault.adapter;
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (
-      !sourceCurrent() ||
-      !this.layoutReady ||
-      !this.settings.ingestion.enabled ||
-      !(adapter instanceof FileSystemAdapter) ||
-      !(file instanceof TFile) ||
-      file.path !== path
-    )
-      throw new ModelError('SOURCE_REJECTED');
-    const root = resolve(adapter.getBasePath());
+    const { adapter, file, root, sourceCurrent } = this.admitLegacyDocument(
+      path,
+      () => new ModelError('SOURCE_REJECTED'),
+    );
     try {
       await ingestionBarriers.get(root);
     } catch {
@@ -1130,9 +1130,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
   }
   async searchAdvanced(request: RetrievalRequest): Promise<RetrievalResponse> {
     if (!this.legacySourceRouteAdmitted()) throw new ModelError('MODEL_UNAVAILABLE');
-    const sourceRevision = this.searchController.sourceAuthorityRevision();
-    const sourceCurrent = () =>
-      !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(sourceRevision);
+    const sourceCurrent = this.captureLegacySourceCurrent();
     const adapter = this.app.vault.adapter;
     if (
       !sourceCurrent() ||
@@ -1186,9 +1184,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
   }
   async openAdvancedHit(hit: AdvancedEvidenceHit): Promise<void> {
     if (!this.legacySourceRouteAdmitted()) throw new ModelError('MODEL_UNAVAILABLE');
-    const sourceRevision = this.searchController.sourceAuthorityRevision();
-    const sourceCurrent = () =>
-      !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(sourceRevision);
+    const sourceCurrent = this.captureLegacySourceCurrent();
     const path = hit.vaultRelativeReference,
       file = this.app.vault.getAbstractFileByPath(path);
     const adapter = this.app.vault.adapter;
