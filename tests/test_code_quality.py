@@ -99,6 +99,12 @@ class QualityRatchetTest(unittest.TestCase):
                     {2, 4},
                 )
 
+    def test_nested_python_and_triple_slash_typescript_directives(self):
+        python = "print(undefined) # explanation # " + "noqa: F821\n"
+        typescript = "/// " + "@ts-ignore\nconst value: number = 'wrong';\n"
+        self.assertEqual(checks.suppression_lines("engine/probe.py", python), {0})
+        self.assertEqual(checks.suppression_lines("plugin/src/probe.ts", typescript), {0})
+
     def test_suppression_detects_changed_lexical_context(self):
         path = "plugin/src/probe.ts"
         before = "const label = `\n@ts-ignore\n`;\n"

@@ -174,7 +174,8 @@ def suppression_lines(path: str, source: str) -> set[int]:
         return {
             token.start[0] - 1
             for token in tokenize.generate_tokens(io.StringIO(source).readline)
-            if token.type == tokenize.COMMENT and SUPPRESSION.match(token.string[1:].lstrip())
+            if token.type == tokenize.COMMENT
+            and any(SUPPRESSION.match(part.lstrip()) for part in token.string.split("#")[1:])
         }
     scanner = Path(__file__).with_name("quality-comments.mjs")
     comments = json.loads(
@@ -188,7 +189,7 @@ def suppression_lines(path: str, source: str) -> set[int]:
         start + offset
         for start, value in comments
         for offset, line in enumerate(value.splitlines())
-        if SUPPRESSION.match(line.lstrip().lstrip("*").lstrip())
+        if SUPPRESSION.match(line.lstrip().lstrip("*/").lstrip())
     }
 
 
