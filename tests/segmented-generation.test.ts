@@ -584,3 +584,59 @@ test(
     });
   },
 );
+
+test('native evidence verification failure counts a source once across multiple candidates', async () => {
+  await fixture(async (parent) => {
+    const vault = join(parent, 'vault');
+    await mkdir(vault, { mode: 0o700 });
+    const texts = ['needle first', 'needle second'];
+    await writeFile(join(vault, 'a.txt'), texts.join('\n'));
+    const abort = new AbortController();
+    const fixed = captureHardSearchScope({
+      version: HARD_SEARCH_SCOPE_VERSION,
+      excludedFolders: [],
+      excludedFiles: [],
+    });
+    const reader = await BoundedVaultReader.openWithScope(
+      vault,
+      () => ['a.txt'],
+      { ...fixed, current: () => !abort.signal.aborted, retirementSignal: abort.signal },
+      true,
+    );
+    let verifications = 0;
+    const engine = new StandaloneEngine(
+      reader,
+      await GenerationStore.open(join(parent, 'index'), reader.rootId),
+      { parse: async (path, raw, id) => parseMarkdown(path, raw, id), close: async () => {} },
+      undefined,
+      undefined,
+      {
+        parse: async () => ({ ...document('a.txt', texts), scopeId: reader.rootId }),
+        verify: async () => {
+          verifications++;
+          throw new Error('synthetic verification failure');
+        },
+        close: async () => {},
+      },
+    );
+    try {
+      await engine.start();
+      await engine.whenIdle();
+      assert.equal(engine.status().status, 'ready');
+      const result = await engine.search({
+        protocolVersion: PROTOCOL,
+        requestId: 'native-stale-count',
+        query: 'needle',
+        requestedMode: 'lexical',
+        limit: 10,
+      });
+      assert.equal(verifications, 1);
+      assert.equal(result.staleSourceCount, 1);
+      assert.deepEqual(result.hits, []);
+      assert.equal(result.status, 'degraded');
+    } finally {
+      await engine.close();
+      abort.abort();
+    }
+  });
+});

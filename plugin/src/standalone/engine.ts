@@ -22,9 +22,8 @@ import {
   collectAttachmentCards,
   filterAttachmentCards,
   verifyAttachmentCard,
-  MAX_LINKED_CARDS,
-  type AttachmentLinkResolver,
   type AttachmentCardRef,
+  type AttachmentLinkResolver,
 } from './attachment-cards';
 import { containsLocator, verifyOriginalRange } from './selection-range';
 import { freezeScope, parseScopeSelector, resolveScope, type ScopedSearch } from './chat-scope';
@@ -79,8 +78,8 @@ import {
   type LocalGraphLease,
   type LocalGraphResult,
 } from './graph-retrieval';
-import { assembleEvidenceHit, markdownEvidenceExcerpt } from './evidence-projection';
 import { projectEngineState } from './engine-state';
+import { collectVerifiedEvidence, finalizeEvidenceHits } from './search-evidence';
 
 function loadedStatus(
   excluded: boolean,
@@ -1828,123 +1827,22 @@ export class StandaloneEngine {
         for (const row of materialized) candidates.push(row);
       }
       orderLexicalCandidates(candidates);
-      const freshness = new Map<string, Uint8Array | null>();
-      let stale = 0;
-      const nativeVerified = new Set<string>();
-      const cardRefs = new Map<string, { refs: AttachmentCardRef[]; omitted: number }>();
-      const hits: EvidenceHit[] = [];
-      // Filters, source rehash and full locator validation run before Top-K.
-      // Rechecking bytes prevents stale evidence even for missed filesystem events.
-      for (const row of candidates) {
-        let bytes = freshness.get(row.doc.sourceId);
-        if (bytes === undefined) {
-          this.requireScope();
-          try {
-            const candidate = await this.provider.read(row.doc.sourceId);
-            this.requireScope();
-            bytes = hash(candidate) === row.doc.sha256 ? candidate : null;
-          } catch {
-            bytes = null;
-          }
-          this.requireScope();
-          freshness.set(row.doc.sourceId, bytes);
-          if (!bytes) stale++;
-        }
-        if (!bytes) continue;
-        const loc = row.block.locator;
-        if (loc.locatorKind !== 'markdown') {
-          if (row.doc.sourceType === 'markdown' || !this.attachments || range) continue;
-          if (!nativeVerified.has(row.doc.sourceId)) {
-            try {
-              await this.attachments.verify(row.doc, bytes, nativeAuthority);
-            } catch {
-              freshness.set(row.doc.sourceId, null);
-              stale++;
-              continue;
-            }
-            if (!nativeCurrent()) {
-              freshness.set(row.doc.sourceId, null);
-              stale++;
-              continue;
-            }
-            nativeVerified.add(row.doc.sourceId);
-          }
-          let cards = cardRefs.get(row.doc.sourceId);
-          if (!cards) {
-            const selected = filterAttachmentCards(
-              cardIndex.get(row.doc.sourceId) ?? [],
-              predicates,
-              req.metadata,
-            );
-            const refs: AttachmentCardRef[] = [];
-            let omitted = 0;
-            for (const candidate of selected) {
-              if (refs.length >= MAX_LINKED_CARDS) {
-                omitted++;
-                continue;
-              }
-              try {
-                await verifyAttachmentCard(
-                  this.provider,
-                  candidate.ref,
-                  row.doc.sourceId,
-                  this.resolveAttachmentLink!,
-                  nativeCurrent,
-                  nativeAuthority.allows,
-                );
-                refs.push(candidate.ref);
-              } catch {
-                stale++;
-              }
-            }
-            cards = { refs, omitted };
-            cardRefs.set(row.doc.sourceId, cards);
-          }
-          if (cardFilter && !cards.refs.length) continue;
-          hits.push(
-            assembleEvidenceHit({
-              sourceId: row.doc.sourceId,
-              sourceSha256: row.doc.sha256,
-              originalExcerpt: row.block.originalText,
-              locator: loc,
-              rank: hits.length + 1,
-              indexGenerationId: gen.generationId,
-              score: row.score,
-              headings: row.block.headings,
-              wikiLinks: [],
-              properties: [],
-              attachment: {
-                status: row.doc.extractionStatus,
-                format: row.doc.sourceType,
-                linkedCards: cards.refs,
-                linkedCardsOmitted: cards.omitted,
-              },
-            }),
-          );
-          if (hits.length >= req.limit) break;
-          continue;
-        }
-        const original = markdownEvidenceExcerpt(bytes, loc, row.block.originalText);
-        const hit = assembleEvidenceHit({
-          sourceId: row.doc.sourceId,
-          sourceSha256: row.doc.sha256,
-          originalExcerpt: original,
-          locator: loc,
-          rank: hits.length + 1,
-          indexGenerationId: gen.generationId,
-          score: row.score,
-          headings: range ? [] : row.block.headings,
-          wikiLinks: row.block.wikiLinks,
-          properties: range ? [] : row.doc.properties,
-        });
-        if (range) {
-          if (hit.sourceId !== range.sourceId || !containsLocator(range, loc))
-            throw new StandaloneError('EVIDENCE_INCOMPLETE');
-          verifySpan(hit, bytes);
-        }
-        hits.push(hit);
-        if (hits.length >= req.limit) break;
-      }
+      const { hits, stale, nativeVerified } = await collectVerifiedEvidence({
+        candidates,
+        documents: gen.documents,
+        provider: this.provider,
+        attachments: this.attachments,
+        resolveAttachmentLink: this.resolveAttachmentLink,
+        authority: nativeAuthority,
+        current: nativeCurrent,
+        requireCurrent: () => this.requireScope(),
+        generationId: gen.generationId,
+        request: req,
+        range,
+        predicates,
+        cardFilter,
+        cardIndex,
+      });
       if (range) {
         // Even a zero-hit answer must authenticate the selected source before publication.
         this.requireScope();
@@ -1961,59 +1859,7 @@ export class StandaloneEngine {
         )
           throw new StandaloneError('SOURCE_STALE');
       }
-      // Re-read each returned native original after all asynchronous candidate
-      // work. The exact cache/projection was authenticated once above using the
-      // already freshly read bytes; repeating that corpus-sized canonicalization
-      // here adds no authority. This is the final current-original publication cut.
-      for (const path of nativeVerified) {
-        const doc = gen.documents.find((value) => value.sourceId === path);
-        if (!doc || doc.sourceType === 'markdown') continue;
-        try {
-          if (!nativeCurrent()) throw new StandaloneError('SOURCE_CHANGED');
-          const bytes = await this.provider.read(path);
-          if (!nativeCurrent() || hash(bytes) !== doc.sha256)
-            throw new StandaloneError('SOURCE_CHANGED');
-          if (!nativeCurrent()) throw new StandaloneError('SOURCE_CHANGED');
-        } catch {
-          stale++;
-          for (let i = hits.length - 1; i >= 0; i--)
-            if (hits[i]!.sourceId === path) hits.splice(i, 1);
-        }
-      }
-      // A linked-card filter is not authorization. Reauthenticate every
-      // published reference after the native evidence reads, suppress stale
-      // context, and suppress the attachment itself when the filter loses proof.
-      for (const [path, cards] of cardRefs) {
-        const verified: AttachmentCardRef[] = [];
-        for (const ref of cards.refs) {
-          try {
-            await verifyAttachmentCard(
-              this.provider,
-              ref,
-              path,
-              this.resolveAttachmentLink!,
-              nativeCurrent,
-              nativeAuthority.allows,
-            );
-            verified.push(ref);
-          } catch {
-            stale++;
-          }
-        }
-        for (let i = hits.length - 1; i >= 0; i--) {
-          const hit = hits[i]!;
-          if (hit.sourceId !== path) continue;
-          if (cardFilter && !verified.length) hits.splice(i, 1);
-          else hit.linkedCards = structuredClone(verified);
-        }
-      }
-      if (nativeVerified.size && !nativeCurrent()) {
-        for (let i = hits.length - 1; i >= 0; i--) if (hits[i]!.sourceFormat) hits.splice(i, 1);
-      }
-      for (const [i, hit] of hits.entries()) {
-        hit.rank = i + 1;
-        hit.lexicalRank = i + 1;
-      }
+      finalizeEvidenceHits(hits, nativeVerified && !nativeCurrent());
       // A missed event never defeats live hash suppression; queue reconciliation for recovery.
       if (stale && !this.stopped && !this.paused && !this.work) this.reconcile();
       const revoked = visibilityFailure();

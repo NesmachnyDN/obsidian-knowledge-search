@@ -31,7 +31,11 @@ export type AttachmentCardRef = {
   properties: TypedProperty[];
 };
 export const MAX_LINKED_CARDS = 8;
-type Candidate = { card: MarkdownSourceVersion; ref: AttachmentCardRef; target: string };
+export type AttachmentCardCandidate = {
+  card: MarkdownSourceVersion;
+  ref: AttachmentCardRef;
+  target: string;
+};
 type CardCatalogDocument =
   MarkdownSourceVersion | Readonly<{ sourceType: AttachmentFormat; sourceId: string }>;
 const LINK = /^ {0,3}!?\[\[([^\[\]#|\r\n]+)(?:\|[^\[\]#|\r\n]+)?\]\][ \t]*$/u;
@@ -46,11 +50,11 @@ export function collectAttachmentCards(
   resolve: AttachmentLinkResolver,
   allowed: (path: string) => boolean,
   scope: ReadonlySet<string> | null,
-): Map<string, Candidate[]> {
+): Map<string, AttachmentCardCandidate[]> {
   const attachments = new Set(
     docs.filter((doc) => doc.sourceType !== 'markdown').map((doc) => doc.sourceId),
   );
-  const result = new Map<string, Candidate[]>();
+  const result = new Map<string, AttachmentCardCandidate[]>();
   let total = 0;
   for (const card of docs) {
     if (
@@ -115,10 +119,10 @@ export function collectAttachmentCards(
   return result;
 }
 export function filterAttachmentCards(
-  candidates: readonly Candidate[],
+  candidates: readonly AttachmentCardCandidate[],
   predicates: Predicate[],
   metadata: SearchMetadata | undefined,
-): Candidate[] {
+): AttachmentCardCandidate[] {
   return candidates.filter(
     ({ card }) =>
       matches(card.properties, predicates) &&
