@@ -9,7 +9,7 @@ import { AdvancedIngestionManager } from '../plugin/src/advanced/manager';
 import { AdvancedIngestRunner } from '../plugin/src/advanced/runner';
 import { AdvancedGenerationStore } from '../plugin/src/advanced/storage';
 import { trustedVaultRoot } from '../plugin/src/advanced/source';
-import { IngestError, sha, type IngestResponse } from '../plugin/src/advanced/protocol';
+import { IngestError, sha } from '../plugin/src/advanced/protocol';
 import { verifyProvenance } from '../plugin/src/advanced/provenance';
 import type { IngestionConfig } from '../plugin/src/search/settings';
 

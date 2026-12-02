@@ -2,8 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { canonical, sha, type IngestResponse } from '../plugin/src/advanced/protocol';
-import { rankAdvanced, rrf, validateAdvancedQuery } from '../plugin/src/advanced/retrieval';
+import { canonical, type IngestResponse } from '../plugin/src/advanced/protocol';
+import { rankAdvanced, rrf } from '../plugin/src/advanced/retrieval';
 import {
   validateRetrievalGeneration,
   generationDigest,
@@ -15,7 +15,6 @@ import {
   modelRequest,
   verifyVector,
   verifyIdentity,
-  ModelError,
   CHUNK_TOKENIZER_FINGERPRINT,
   type ModelIdentity,
   type ModelRequest,

@@ -11,7 +11,6 @@ import {
   parseIngestFrame,
   sha,
   validRequest,
-  validateReply,
   MAX_RESPONSE,
   MAX_REQUEST,
   type IngestRequest,
@@ -32,9 +31,6 @@ const registry: { schema: string; cases: Fixture[] } = JSON.parse(
 );
 const fixtures = registry.cases;
 const clone = <T>(v: T): T => structuredClone(v);
-const strict = (v: unknown): void => {
-  assert.throws(() => v);
-};
 const rejected = (f: () => void, code = 'ADVANCED_PROTOCOL_INVALID') => {
   assert.throws(f, (error: unknown) => error instanceof IngestError && error.code === code);
 };

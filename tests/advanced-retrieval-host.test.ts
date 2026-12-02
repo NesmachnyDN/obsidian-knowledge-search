@@ -2,13 +2,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join, resolve } from 'node:path';
-import { mkdtemp, mkdir, copyFile, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { AdvancedIngestionManager } from '../plugin/src/advanced/manager';
 import { AdvancedRetrievalManager } from '../plugin/src/advanced/retrieval-manager';
 import { AdvancedRetrievalStore } from '../plugin/src/advanced/retrieval-storage';
 import { trustedVaultRoot } from '../plugin/src/advanced/source';
-import { ModelError } from '../plugin/src/advanced/model-protocol';
 import type { IngestionConfig } from '../plugin/src/search/settings';
 import {
   rankAdvanced,

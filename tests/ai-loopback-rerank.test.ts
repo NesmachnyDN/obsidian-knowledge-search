@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
-import { LoopbackRerankTransport, servedAlias } from '../plugin/src/ai/loopback-rerank';
+import { LoopbackRerankTransport } from '../plugin/src/ai/loopback-rerank';
 import { EvidenceReranker, type RerankApproval } from '../plugin/src/ai/rerank-evidence';
 import {
   RerankRuntimeProfiles,
@@ -967,7 +967,7 @@ for (const role of ['reranking', 'generation'] as const) {
             }
             await denied(rendered);
             // A deferred notification from a retired grant must not publish stale state.
-            const retired = prepare();
+            prepare();
             mono += EVIDENCE_PREVIEW_TTL_MS;
             assert.deepEqual(read(), { phase: 'failed', error: 'CANCELLED' });
             const valid = prepare(),
