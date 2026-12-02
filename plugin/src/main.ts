@@ -76,6 +76,7 @@ import { ChatSettingsModal } from './search/chat-settings-modal';
 import { editorChatScope } from './search/chat-native-scope';
 import { settingsLocale } from './search/settings-i18n';
 import { registerCoreCommands, registerAdvancedCommands } from './search/host-commands';
+import { nativeSourceObligations, registerNativeSourceEvents } from './search/host-source-events';
 import { obsidianNavigator, obsidianAttachmentLinks } from './search/obsidian-navigation';
 import { verifySpan, type SourceNavigator } from './search/navigation';
 import {
@@ -519,15 +520,13 @@ export default class SyntheticEvidencePlugin extends Plugin {
         dense = this.denseHost;
       const ingestion = this.advancedIngestion,
         retrieval = this.advancedRetrieval;
-      const obligations: (() => void)[] = [
-        () => navigator?.invalidate(),
-        ...paths.map((path) => () => engine?.changed(path)),
-        () => dense?.invalidateSources(paths),
-        ...paths.flatMap((path) => [
-          () => ingestion.invalidate(path),
-          () => retrieval.invalidate(path),
-        ]),
-      ];
+      const obligations = nativeSourceObligations(paths, {
+        navigator,
+        engine,
+        dense,
+        ingestion,
+        retrieval,
+      });
       if (fixtureChange) {
         const affectsFixture = paths.some(
           (path) => path === FIXTURE_PATH || FIXTURE_PATH.startsWith(path + '/'),
@@ -543,19 +542,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
       this.searchController.invalidateSource(obligations);
       this.settingsTab?.invalidateEffectivePreview();
     };
-    this.registerEvent(
-      this.app.vault.on('create', (file) => nativeChange(file, undefined, false, 'create')),
-    );
-    this.registerEvent(
-      this.app.vault.on('modify', (file) => nativeChange(file, undefined, true, 'modify')),
-    );
-    this.registerEvent(
-      this.app.vault.on('delete', (file) => nativeChange(file, undefined, true, 'delete')),
-    );
-    this.registerEvent(
-      this.app.vault.on('rename', (file, oldPath) => nativeChange(file, oldPath, true, 'rename')),
-    );
-    this.registerEvent(this.app.metadataCache.on('changed', (file) => nativeChange(file)));
+    registerNativeSourceEvents(this, nativeChange);
     // The renderer remains responsive during Obsidian's initial layout/mount.
     // A full reconciliation covers all source changes before layout readiness.
     this.app.workspace.onLayoutReady(() => {
