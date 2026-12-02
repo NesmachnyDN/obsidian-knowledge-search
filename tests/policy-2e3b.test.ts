@@ -1,39 +1,56 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { BoundedVaultReader, privateIndexPath, type DescriptorLifecycleProof } from '../plugin/src/standalone/source';
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { BoundedVaultReader, type DescriptorLifecycleProof } from '../plugin/src/standalone/source';
 import { BOUNDS, hash } from '../plugin/src/standalone/contracts';
 import { DurableLifecycleLedger } from '../plugin/src/ai/lifecycle-ledger';
 import { NewMaterialTracker, type LifecycleContext } from '../plugin/src/ai/new-material-tracker';
 import type { LedgerEntry } from '../plugin/src/ai/lifecycle-ledger-schema';
+import { withLifecycleLedgerFixture } from './helpers/lifecycle-ledger-fixture';
 
 const pluginId='oks-restore-test';
 type Fixture={root:string;reader:BoundedVaultReader;ledger:DurableLifecycleLedger;context:LifecycleContext;
   owner:object;anchor:string;reopen:()=>Promise<void>;commit:(entries:readonly LedgerEntry[],baseline?:boolean)=>Promise<void>};
-async function fixture(action:(f:Fixture)=>Promise<void>){
-  const base=await mkdtemp(join(tmpdir(),'oks-restore-')),previous=process.env.XDG_DATA_HOME;
-  const stores:DurableLifecycleLedger[]=[];
-  try{
-    const root=join(base,'vault'),xdg=join(base,'xdg');
-    await mkdir(root,{mode:0o700});await mkdir(xdg,{mode:0o700});
-    process.env.XDG_DATA_HOME=xdg;await writeFile(join(root,'a.md'),'synthetic');
-    const reader=await BoundedVaultReader.open(root,()=>['a.md']);
-    const open=async()=>{const store=await DurableLifecycleLedger.open({path:root,rootId:reader.rootId},pluginId);
-      stores.push(store);return store;};
-    let ledger=await open();
-    const context:LifecycleContext={rootId:reader.rootId,scopeId:hash('scope'),rulesRevision:hash('rules'),host:{},session:{}};
-    const owner={},anchor=join(dirname(privateIndexPath(root,reader.rootId,pluginId)),'lifecycle-authority','CURRENT');
-    await action({root,reader,context,owner,anchor,get ledger(){return ledger;},
-      reopen:async()=>{await ledger.close();ledger=await open();},
-      commit:async(entries,baseline=entries.some(e=>e.state==='existing'))=>{
-        const initial=await ledger.initializeEmptyEpoch();
-        await ledger.commit(initial.anchor.snapshotSha256,baseline,[...entries].sort((a,b)=>a.sourceId<b.sourceId?-1:1));
-      }});
-  }finally{await Promise.all(stores.map(s=>s.close()));
-    if(previous===undefined)delete process.env.XDG_DATA_HOME;else process.env.XDG_DATA_HOME=previous;
-    await rm(base,{recursive:true,force:true});}
+async function fixture(action: (f: Fixture) => Promise<void>) {
+  await withLifecycleLedgerFixture(
+    async (f) => {
+      const root = f.root.path;
+      const reader = f.reader;
+      let ledger = await f.open();
+      const context: LifecycleContext = {
+        rootId: reader.rootId,
+        scopeId: hash('scope'),
+        rulesRevision: hash('rules'),
+        host: {},
+        session: {},
+      };
+      const owner = {};
+      await action({
+        root,
+        reader,
+        context,
+        owner,
+        anchor: join(f.anchor, 'CURRENT'),
+        get ledger() {
+          return ledger;
+        },
+        reopen: async () => {
+          await ledger.close();
+          ledger = await f.open();
+        },
+        commit: async (entries, baseline = entries.some((e) => e.state === 'existing')) => {
+          const initial = await ledger.initializeEmptyEpoch();
+          await ledger.commit(
+            initial.anchor.snapshotSha256,
+            baseline,
+            [...entries].sort((a, b) => (a.sourceId < b.sourceId ? -1 : 1)),
+          );
+        },
+      });
+    },
+    { pluginId, prefix: 'oks-restore-' },
+  );
 }
 function active(proof:DescriptorLifecycleProof,state:'existing'|'verified-new'='existing'):LedgerEntry{
   return {sourceId:proof.version.sourceId,state,origin:state==='existing'?'baseline':'native-create',originVersionId:proof.version.versionId,proof};
