@@ -1,3 +1,4 @@
+import { HostPlugin, TestElement, createChatFixtureServer } from './chat-host-fixture';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, copyFile, rm, writeFile, readFile, rename } from 'node:fs/promises';
@@ -25,33 +26,8 @@ import { DurableLifecycleLedger } from '../plugin/src/ai/lifecycle-ledger';
 const TEST_PYTHON = '/usr/bin/python3.12';
 // Controlled Node-only host adapter. Actual DOM/editor acceptance remains host smoke.
 const Module = require('node:module') as { _load: (name: string, ...args: unknown[]) => unknown };
-class HostPlugin {
-  app: unknown; manifest = { id: 'oks-synthetic-evidence' }; saved: unknown = null;
-  loadData(): Promise<unknown> { return Promise.resolve(this.saved); }
-  async saveData(value: unknown): Promise<void> { this.saved = value; }
-  views=new Map<string,(leaf:unknown)=>unknown>();
-  registerView(type:string,factory:(leaf:unknown)=>unknown):void {this.views.set(type,factory);}
-  addRibbonIcon():void {} addCommand(): void {} addSettingTab(): void {} registerEvent(): void {} register(_callback: () => void): void {}
-}
 class FileSystemAdapter { constructor(private root: string) {} getBasePath(): string { return this.root; } }
 class Empty {}
-class TestElement {
-  children:TestElement[]=[];textContent='';value='';type='';placeholder='';checked=false;disabled=false;hidden=false;open=false;className='';
-  attributes=new Map<string,string>();onclick?:()=>void;oninput?:()=>void;onchange?:()=>void;
-  ownerDocument={createElement:(tag:string)=>new TestElement(tag)};
-  constructor(readonly tagName:string='section'){}
-  appendChild(child:TestElement):TestElement {
-    this.children.push(child);if(this.tagName==='select'&&this.children.length===1)this.value=child.value;return child;
-  }
-  replaceChildren(...children:TestElement[]):void{this.children=children;}
-  addClass():void{}
-  focus():void{}
-  setAttribute(key:string,value:string):void{this.attributes.set(key,value);}
-  contains(el:TestElement):boolean{return this===el||this.children.some(child=>child.contains(el));}
-  all():TestElement[]{return [this,...this.children.flatMap(child=>child.all())];}
-  querySelectorAll(selector:string):TestElement[]{const type=selector.includes('password')?'password':'checkbox';
-    return this.all().filter(el=>el.tagName==='input'&&el.type===type);}
-}
 class HostItemView {
   contentEl=new TestElement();
   constructor(_leaf:unknown){}
@@ -2240,116 +2216,255 @@ test('HS3 native create, edit and rename remain searchable while legacy preview 
   }finally{await f.cleanup();}
 });
 
-for(const nativeScopeChange of [false,true])test('06H.2 native registered chat separates retrieve, classify, preview and one-shot generation; stale controls cannot send; nativeScopeChange='+nativeScopeChange,async()=>{
-  const f=await fixture();
-  const file=Object.assign(new Empty(),{path:'fixture.md'});
-  Object.assign(f.plugin.app.vault,{getMarkdownFiles:()=>[file],getAbstractFileByPath:(path:string)=>path===file.path?file:null});
-  let sends=0;
-  const server=createServer((req,res)=>{
-    let body='';req.on('data',chunk=>body+=chunk);
-    req.on('end',()=>{
-      sends++;
-      assert.equal(req.url,'/v1/chat/completions');assert.equal(req.headers.authorization,'Bearer fixture-token');
-      const payload=JSON.parse(body) as {model:string;messages:{content:string}[]};
-      const input=JSON.parse(payload.messages[1]!.content) as {question:string;passages:{id:number;text:string}[]};
-      assert.equal(input.question,'REQ-LIFE-1');assert.ok(input.passages.length>0);
-      res.writeHead(200,{'content-type':'application/json'});
-      res.end(JSON.stringify({model:payload.model,usage:{completion_tokens:5},choices:[{index:0,finish_reason:'stop',
-        message:{role:'assistant',content:JSON.stringify({claims:[{kind:'quotation',text:'REQ-LIFE-1',citationIds:[0]}]})}}]}));
-    });
-  });
-  let view:({contentEl:TestElement;onOpen():Promise<void>;onClose():Promise<void>})|undefined;
-  const wait=async<T>(read:()=>T|undefined):Promise<T>=>{
-    const until=Date.now()+3000;
-    while(Date.now()<until){const value=read();if(value!==undefined)return value;await new Promise(r=>setTimeout(r,5));}
-    assert.fail('native synthetic UI did not reach expected phase: '+view?.contentEl.all().map(el=>el.textContent).join(' | '));
+async function verifyNativeChatRetirement(
+  f: Awaited<ReturnType<typeof fixture>>,
+  view: { contentEl: TestElement; onClose(): Promise<void> },
+  nativeScopeChange: boolean,
+  question: TestElement,
+  scope: TestElement,
+  confirm: TestElement,
+  button: (text: string) => TestElement,
+  sends: () => number,
+): Promise<void> {
+  const root = view.contentEl;
+  const find = (text: string) => root.all().find((el) => el.textContent === text);
+
+  // B-03: an ordinary lexical lifecycle publication is not a source change.
+  const chat = view as unknown as {
+    session: Parameters<typeof f.plugin.searchController.readRetainedChatHistory>[0];
   };
-  try{
-    await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
-    const addr=server.address();assert.ok(addr&&typeof addr!=='string');
-    await f.plugin.onload();f.layout();await f.internal.initializing;await f.plugin.standalone!.whenIdle();
-    await f.plugin.patchSettings(settings=>{settings.ai.generation={state:'configured',transport:'local',
-      origin:'http://127.0.0.1:'+addr.port,identity:{model:'fixture',revision:'v1'},
-      limits:{timeoutMs:1500,maxInputBytes:4096,maxCandidates:8,maxOutputTokens:32,maxConcurrent:1}};});
-    const factory=(f.plugin as unknown as HostPlugin).views.get('oks-native-chat');assert.ok(factory);
-    view=factory({}) as NonNullable<typeof view>;await view.onOpen();
-    const root=view.contentEl;
-    const find=(text:string)=>root.all().find(el=>el.textContent===text);
-    const button=(text:string)=>{const el=find(text);assert.ok(el,'button '+text);assert.equal(typeof el.onclick,'function');return el;};
-    const control=(label:string)=>{const el=root.all().find(el=>el.attributes.get('aria-label')===label);assert.ok(el,label);return el;};
-    const question=control('Question');question.value='REQ-LIFE-1';question.oninput?.();
-    button('Find sources').onclick!();assert.equal(sends,0);
-    assert.ok(find('Choose and apply a valid search scope.'));
-    const scope=control('Scope');
-    const scopePanel=root.all().find(el=>el.tagName==='details');assert.ok(scopePanel?.open);
-    const fields=root.all().find(el=>el.className==='oks-chat-fields');assert.ok(fields?.hidden);
-    scope.value='properties';scope.oninput?.();assert.equal(fields.hidden,false);
-    scope.value='vault-wide';scope.oninput?.();assert.equal(fields.hidden,true);
-    button('Apply scope').onclick!();assert.equal(scopePanel.open,false);
-    const retrieve=button('Find sources'), bind=async()=>{
-      retrieve.onclick!();
-      const password=await wait(()=>root.all().find(el=>el.type==='password'));
-      const coverage=root.all().find(el=>el.className==='oks-chat-coverage'&&el.textContent);assert.ok(coverage);assert.ok(coverage.textContent.includes('Eligible sources:'));
-      const coverageText=coverage.textContent;
-      assert.equal(sends,0);password.value='fixture-token';button('Review data for AI answer').onclick!();
-      assert.equal(password.value,'');
-      const prepare=await wait(()=>find('Review request'));
-      assert.equal(coverage.textContent,coverageText);
-      for(const select of root.all().filter(el=>el.attributes.get('aria-label')==='Classification'))select.value='synthetic';
-      prepare.onclick!();const send=await wait(()=>find('Send once'));assert.equal(coverage.textContent,coverageText);return send;
-    };
-    const stale=await bind();assert.equal(sends,0);
-    question.oninput?.();stale.onclick!();assert.equal(sends,0);
-    const confirm=await bind();assert.equal(sends,0);
-    confirm.onclick!();confirm.onclick!();
-    await wait(()=>find('Answer ready.'));
-    assert.equal(sends,1);assert.ok(find('Quotation'));assert.ok(find('REQ-LIFE-1'));
-    assert.ok(root.all().some(el=>el.className==='oks-chat-coverage'&&el.textContent.includes('Eligible sources:')));
-    confirm.onclick!();assert.equal(sends,1);
-    // B-03: an ordinary lexical lifecycle publication is not a source change.
-    const chat=view as unknown as {session:Parameters<typeof f.plugin.searchController.readRetainedChatHistory>[0]};
-    const session=chat.session, controller=f.plugin.searchController;
-    const history=controller.readRetainedChatHistory(session), revision=controller.sourceAuthorityRevision();
-    assert.equal(history.length,1);
-    const assertRetained=()=>{
-      assert.ok(root.all().some(el=>el.tagName==='summary'&&el.textContent==='Entire vault'));
-      assert.ok(find('Quotation'));assert.ok(find('REQ-LIFE-1'));
-      assert.equal(chat.session,session);assert.deepEqual(controller.readRetainedChatHistory(session),history);
-      assert.equal(controller.sourceAuthorityRevision(),revision);assert.equal(sends,1);
-    };
-    assert.equal((await controller.search(uiRequest('REQ-LIFE-1',1))).ok,true);assertRetained();
-    if(nativeScopeChange){
-      const old=f.plugin.standalone,lease=nativeOwner(f.plugin).nativeExclusions!;
-      f.setNative(['fixture.md'],path=>path==='fixture.md');
-      assert.equal(lease.scope.current(),false);
-      assert.ok(find('No scope selected'));assert.equal(find('Quotation'),undefined);
-      assert.ok(!root.all().some(el=>el.className==='oks-chat-coverage'&&el.textContent));
-      assert.throws(()=>controller.readRetainedChatHistory(session));
-      confirm.onclick!();assert.equal(sends,1);
-      const replacement=await nativeReady(f);
-      assert.notEqual(replacement,old);assert.equal(replacement.status().sources,0);
-      assert.equal((await replacement.search(uiRequest('REQ-LIFE-1',1))).hits.length,0);
-      return;
-    }
-    const selected=root.all().find(el=>el.type==='checkbox');assert.ok(selected);selected.checked=true;selected.onchange?.();
-    question.oninput?.();assert.equal(selected.checked,false);
-    // Explicit shared revocation historically clears retained history, but
-    // it does not change source identity or erase the user's selected scope.
-    controller.invalidate();
-    assert.ok(root.all().some(el=>el.tagName==='summary'&&el.textContent==='Entire vault'));
-    assert.equal(chat.session,session);assert.deepEqual(controller.readRetainedChatHistory(session),[]);
-    assert.equal(find('Quotation'),undefined);assert.equal(controller.sourceAuthorityRevision(),revision);
-    controller.invalidateSource([]);
-    assert.ok(find('No scope selected'));assert.equal(find('Quotation'),undefined);
-    assert.throws(()=>controller.readRetainedChatHistory(session));
-    scope.value='vault-wide';scope.oninput?.();button('Apply scope').onclick!();
-    assert.ok(root.all().some(el=>el.tagName==='summary'&&el.textContent==='Entire vault'));
-    await f.plugin.patchSettings(settings=>{settings.ai.generation={state:'disabled'};});
+  const session = chat.session,
+    controller = f.plugin.searchController;
+  const history = controller.readRetainedChatHistory(session),
+    revision = controller.sourceAuthorityRevision();
+  assert.equal(history.length, 1);
+  const assertRetained = () => {
+    assert.ok(
+      root.all().some((el) => el.tagName === 'summary' && el.textContent === 'Entire vault'),
+    );
+    assert.ok(find('Quotation'));
+    assert.ok(find('REQ-LIFE-1'));
+    assert.equal(chat.session, session);
+    assert.deepEqual(controller.readRetainedChatHistory(session), history);
+    assert.equal(controller.sourceAuthorityRevision(), revision);
+    assert.equal(sends(), 1);
+  };
+  assert.equal((await controller.search(uiRequest('REQ-LIFE-1', 1))).ok, true);
+  assertRetained();
+  if (nativeScopeChange) {
+    const old = f.plugin.standalone,
+      lease = nativeOwner(f.plugin).nativeExclusions!;
+    f.setNative(['fixture.md'], (path) => path === 'fixture.md');
+    assert.equal(lease.scope.current(), false);
     assert.ok(find('No scope selected'));
-    await view.onClose();assert.equal(root.children.length,0);
-    confirm.onclick!();assert.equal(sends,1);
-  }finally{await view?.onClose();await new Promise<void>(r=>server.close(()=>r()));await f.cleanup();}
-});
+    assert.equal(find('Quotation'), undefined);
+    assert.ok(!root.all().some((el) => el.className === 'oks-chat-coverage' && el.textContent));
+    assert.throws(() => controller.readRetainedChatHistory(session));
+    confirm.onclick!();
+    assert.equal(sends(), 1);
+    const replacement = await nativeReady(f);
+    assert.notEqual(replacement, old);
+    assert.equal(replacement.status().sources, 0);
+    assert.equal((await replacement.search(uiRequest('REQ-LIFE-1', 1))).hits.length, 0);
+    return;
+  }
+  const selected = root.all().find((el) => el.type === 'checkbox');
+  assert.ok(selected);
+  selected.checked = true;
+  selected.onchange?.();
+  question.oninput?.();
+  assert.equal(selected.checked, false);
+  // Explicit shared revocation historically clears retained history, but
+  // it does not change source identity or erase the user's selected scope.
+  controller.invalidate();
+  assert.ok(root.all().some((el) => el.tagName === 'summary' && el.textContent === 'Entire vault'));
+  assert.equal(chat.session, session);
+  assert.deepEqual(controller.readRetainedChatHistory(session), []);
+  assert.equal(find('Quotation'), undefined);
+  assert.equal(controller.sourceAuthorityRevision(), revision);
+  controller.invalidateSource([]);
+  assert.ok(find('No scope selected'));
+  assert.equal(find('Quotation'), undefined);
+  assert.throws(() => controller.readRetainedChatHistory(session));
+  scope.value = 'vault-wide';
+  scope.oninput?.();
+  button('Apply scope').onclick!();
+  assert.ok(root.all().some((el) => el.tagName === 'summary' && el.textContent === 'Entire vault'));
+  await f.plugin.patchSettings((settings) => {
+    settings.ai.generation = { state: 'disabled' };
+  });
+  assert.ok(find('No scope selected'));
+  await view.onClose();
+  assert.equal(root.children.length, 0);
+  confirm.onclick!();
+  assert.equal(sends(), 1);
+}
+
+for (const nativeScopeChange of [false, true])
+  test(
+    '06H.2 native registered chat separates retrieve, classify, preview and one-shot generation; stale controls cannot send; nativeScopeChange=' +
+      nativeScopeChange,
+    async () => {
+      const f = await fixture();
+      const file = Object.assign(new Empty(), { path: 'fixture.md' });
+      Object.assign(f.plugin.app.vault, {
+        getMarkdownFiles: () => [file],
+        getAbstractFileByPath: (path: string) => (path === file.path ? file : null),
+      });
+      let sends = 0;
+      const server = createChatFixtureServer(() => {
+        sends++;
+      });
+      let view:
+        | {
+            contentEl: TestElement;
+            onOpen(): Promise<void>;
+            onClose(): Promise<void>;
+          }
+        | undefined;
+      const wait = async <T>(read: () => T | undefined): Promise<T> => {
+        const until = Date.now() + 3000;
+        while (Date.now() < until) {
+          const value = read();
+          if (value !== undefined) return value;
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.fail(
+          'native synthetic UI did not reach expected phase: ' +
+            view?.contentEl
+              .all()
+              .map((el) => el.textContent)
+              .join(' | '),
+        );
+      };
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(0, '127.0.0.1', resolve);
+        });
+        const addr = server.address();
+        assert.ok(addr && typeof addr !== 'string');
+        await f.plugin.onload();
+        f.layout();
+        await f.internal.initializing;
+        await f.plugin.standalone!.whenIdle();
+        await f.plugin.patchSettings((settings) => {
+          settings.ai.generation = {
+            state: 'configured',
+            transport: 'local',
+            origin: 'http://127.0.0.1:' + addr.port,
+            identity: { model: 'fixture', revision: 'v1' },
+            limits: {
+              timeoutMs: 1500,
+              maxInputBytes: 4096,
+              maxCandidates: 8,
+              maxOutputTokens: 32,
+              maxConcurrent: 1,
+            },
+          };
+        });
+        const factory = (f.plugin as unknown as HostPlugin).views.get('oks-native-chat');
+        assert.ok(factory);
+        view = factory({}) as NonNullable<typeof view>;
+        await view.onOpen();
+        const root = view.contentEl;
+        const find = (text: string) => root.all().find((el) => el.textContent === text);
+        const button = (text: string) => {
+          const el = find(text);
+          assert.ok(el, 'button ' + text);
+          assert.equal(typeof el.onclick, 'function');
+          return el;
+        };
+        const control = (label: string) => {
+          const el = root.all().find((el) => el.attributes.get('aria-label') === label);
+          assert.ok(el, label);
+          return el;
+        };
+        const question = control('Question');
+        question.value = 'REQ-LIFE-1';
+        question.oninput?.();
+        button('Find sources').onclick!();
+        assert.equal(sends, 0);
+        assert.ok(find('Choose and apply a valid search scope.'));
+        const scope = control('Scope');
+        const scopePanel = root.all().find((el) => el.tagName === 'details');
+        assert.ok(scopePanel?.open);
+        const fields = root.all().find((el) => el.className === 'oks-chat-fields');
+        assert.ok(fields?.hidden);
+        scope.value = 'properties';
+        scope.oninput?.();
+        assert.equal(fields.hidden, false);
+        scope.value = 'vault-wide';
+        scope.oninput?.();
+        assert.equal(fields.hidden, true);
+        button('Apply scope').onclick!();
+        assert.equal(scopePanel.open, false);
+        const retrieve = button('Find sources'),
+          bind = async () => {
+            retrieve.onclick!();
+            const password = await wait(() => root.all().find((el) => el.type === 'password'));
+            const coverage = root
+              .all()
+              .find((el) => el.className === 'oks-chat-coverage' && el.textContent);
+            assert.ok(coverage);
+            assert.ok(coverage.textContent.includes('Eligible sources:'));
+            const coverageText = coverage.textContent;
+            assert.equal(sends, 0);
+            password.value = 'fixture-token';
+            button('Review data for AI answer').onclick!();
+            assert.equal(password.value, '');
+            const prepare = await wait(() => find('Review request'));
+            assert.equal(coverage.textContent, coverageText);
+            for (const select of root
+              .all()
+              .filter((el) => el.attributes.get('aria-label') === 'Classification'))
+              select.value = 'synthetic';
+            prepare.onclick!();
+            const send = await wait(() => find('Send once'));
+            assert.equal(coverage.textContent, coverageText);
+            return send;
+          };
+        const stale = await bind();
+        assert.equal(sends, 0);
+        question.oninput?.();
+        stale.onclick!();
+        assert.equal(sends, 0);
+        const confirm = await bind();
+        assert.equal(sends, 0);
+        confirm.onclick!();
+        confirm.onclick!();
+        await wait(() => find('Answer ready.'));
+        assert.equal(sends, 1);
+        assert.ok(find('Quotation'));
+        assert.ok(find('REQ-LIFE-1'));
+        assert.ok(
+          root
+            .all()
+            .some(
+              (el) =>
+                el.className === 'oks-chat-coverage' &&
+                el.textContent.includes('Eligible sources:'),
+            ),
+        );
+        confirm.onclick!();
+        assert.equal(sends, 1);
+        await verifyNativeChatRetirement(
+          f,
+          view,
+          nativeScopeChange,
+          question,
+          scope,
+          confirm,
+          button,
+          () => sends,
+        );
+      } finally {
+        await view?.onClose();
+        await new Promise<void>((r) => server.close(() => r()));
+        await f.cleanup();
+      }
+    },
+  );
 
 test('06B.2c graph configuration retirement precedes persistence; failure closes graph and explicit retry restores only committed mapping',async()=>{
   const {parseGraphDraft}=await import('../plugin/src/search/graph-settings');
@@ -2478,47 +2593,84 @@ test('P0.3 effective preview is read-only, scope-bound and survives reload',asyn
   }finally{replacement?.onunload();await f.cleanup();}
 });
 
-for(const route of ['reset','basic','source','settings','generation'] as const)
-test('B-03 native ChatView observes identity without opening lifecycle admission: '+route,async t=>{
-  const f=await fixture();
-  let view:{contentEl:TestElement;onOpen():Promise<void>;onClose():Promise<void>;applyHostScope(scope:{mode:'vault-wide'}):void}|undefined;
-  let off=()=>{};
-  try{
-    await f.plugin.onload();f.layout();await f.internal.initializing;await f.plugin.standalone!.whenIdle();
-    const factory=(f.plugin as unknown as HostPlugin).views.get('oks-native-chat');assert.ok(factory);
-    view=factory({}) as NonNullable<typeof view>;await view.onOpen();view.applyHostScope({mode:'vault-wide'});
-    const root=view.contentEl,controller=f.plugin.searchController;
-    const find=(text:string)=>root.all().find(el=>el.textContent===text);
-    const question=root.all().find(el=>el.attributes.get('aria-label')==='Question');
-    const retrieve=find('Find sources');assert.ok(question&&retrieve?.onclick);
-    question.value='REQ-LIFE-1';question.oninput?.();
-    const revision=controller.sourceAuthorityRevision(),scope='Entire vault';
-    assert.ok(root.all().some(el=>el.tagName==='summary'&&el.textContent===scope));
-    const admission=t.mock.method(controller,'startRetainedChatTurn');
-    const observed:boolean[]=[];
-    off=controller.subscribe(()=>{
-      observed.push(!controller.sourceAuthorityCurrent(controller.sourceAuthorityRevision())&&controller.captureSourceAuthority()===null);
-      retrieve.onclick!();
-    });
-    if(route==='reset')controller.invalidate();
-    else if(route==='basic')assert.equal((await controller.search(uiRequest('REQ-LIFE-1',1))).ok,true);
-    else if(route==='source')controller.invalidateSource([]);
-    else if(route==='settings')await f.plugin.patchSettings(settings=>{settings.propertiesEnabled=!settings.propertiesEnabled;});
-    else{
-      const engine=f.plugin.standalone!,status=engine.status.bind(engine);
-      t.mock.method(engine,'status',()=>({...status(),generationId:hash('different-synthetic-generation')}));
-      controller.invalidate();
-    }
-    assert.ok(observed.length>0&&observed.every(Boolean));
-    assert.equal(admission.mock.callCount(),0,'observer must not admit a retained turn');
-    if(route==='reset'||route==='basic'){
-      assert.ok(root.all().some(el=>el.tagName==='summary'&&el.textContent===scope));assert.equal(controller.sourceAuthorityRevision(),revision);
-      assert.equal(controller.sourceAuthorityCurrent(revision),true);
-    }else{
-      assert.ok(find('No scope selected'));assert.equal(controller.sourceAuthorityCurrent(revision),route==='generation');
-    }
-  }finally{off();await view?.onClose();await f.cleanup();}
-});
+for (const route of ['reset', 'basic', 'source', 'settings', 'generation'] as const)
+  test(
+    'B-03 native ChatView observes identity without opening lifecycle admission: ' + route,
+    async (t) => {
+      const f = await fixture();
+      let view:
+        | {
+            contentEl: TestElement;
+            onOpen(): Promise<void>;
+            onClose(): Promise<void>;
+            applyHostScope(scope: { mode: 'vault-wide' }): void;
+          }
+        | undefined;
+      let off = () => {};
+      try {
+        await f.plugin.onload();
+        f.layout();
+        await f.internal.initializing;
+        await f.plugin.standalone!.whenIdle();
+        const factory = (f.plugin as unknown as HostPlugin).views.get('oks-native-chat');
+        assert.ok(factory);
+        view = factory({}) as NonNullable<typeof view>;
+        await view.onOpen();
+        view.applyHostScope({ mode: 'vault-wide' });
+        const root = view.contentEl,
+          controller = f.plugin.searchController;
+        const find = (text: string) => root.all().find((el) => el.textContent === text);
+        const question = root.all().find((el) => el.attributes.get('aria-label') === 'Question');
+        const retrieve = find('Find sources');
+        assert.ok(question && retrieve?.onclick);
+        question.value = 'REQ-LIFE-1';
+        question.oninput?.();
+        const revision = controller.sourceAuthorityRevision(),
+          scope = 'Entire vault';
+        assert.ok(root.all().some((el) => el.tagName === 'summary' && el.textContent === scope));
+        const admission = t.mock.method(controller, 'startRetainedChatTurn');
+        const observed: boolean[] = [];
+        off = controller.subscribe(() => {
+          observed.push(
+            !controller.sourceAuthorityCurrent(controller.sourceAuthorityRevision()) &&
+              controller.captureSourceAuthority() === null,
+          );
+          retrieve.onclick!();
+        });
+        if (route === 'reset') controller.invalidate();
+        else if (route === 'basic')
+          assert.equal((await controller.search(uiRequest('REQ-LIFE-1', 1))).ok, true);
+        else if (route === 'source') controller.invalidateSource([]);
+        else if (route === 'settings')
+          await f.plugin.patchSettings((settings) => {
+            settings.propertiesEnabled = !settings.propertiesEnabled;
+          });
+        else {
+          const engine = f.plugin.standalone!,
+            status = engine.status.bind(engine);
+          t.mock.method(engine, 'status', () => ({
+            ...status(),
+            generationId: hash('different-synthetic-generation'),
+          }));
+          controller.invalidate();
+        }
+        assert.ok(observed.length > 0 && observed.every(Boolean));
+        assert.equal(admission.mock.callCount(), 0, 'observer must not admit a retained turn');
+        if (route === 'reset' || route === 'basic') {
+          assert.ok(root.all().some((el) => el.tagName === 'summary' && el.textContent === scope));
+          assert.equal(controller.sourceAuthorityRevision(), revision);
+          assert.equal(controller.sourceAuthorityCurrent(revision), true);
+        } else {
+          assert.ok(find('No scope selected'));
+          assert.equal(controller.sourceAuthorityCurrent(revision), route === 'generation');
+        }
+      } finally {
+        off();
+        await view?.onClose();
+        await f.cleanup();
+      }
+    },
+  );
 
 // GS4: real main -> Obsidian navigator adapter; only Basic uses the narrow
 // fence. The default navigator entry remains strict for every other caller.
