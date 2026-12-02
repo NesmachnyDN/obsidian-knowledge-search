@@ -1,3 +1,4 @@
+import { literalScore, matchedTermScore } from './lexical-scoring';
 import {
   BOUNDS,
   StandaloneError,
@@ -83,18 +84,7 @@ function scoreBlock(
   selectedRange: boolean,
 ): number | null {
   if (query.literal) {
-    if (block.kind === 'property' || block.kind === 'blank') return null;
-    const text = block.originalText.toLowerCase();
-    const start = text.indexOf(query.needle);
-    if (start < 0) return null;
-    let occurrences = 0;
-    for (
-      let offset = start;
-      offset >= 0 && occurrences < 16;
-      offset = text.indexOf(query.needle, offset + query.needle.length)
-    )
-      occurrences++;
-    return 5 + occurrences;
+    return literalScore(block, query.needle);
   }
   // Selected-range ranking must not use heading context outside that range.
   const rankedTerms = selectedRange && block.terms.length ? terms(block.originalText) : block.terms;
@@ -102,13 +92,7 @@ function scoreBlock(
     return null;
   const matched = query.tokens.filter((term) => rankedTerms.includes(term));
   if (!matched.length) return null;
-  return (
-    matched.reduce(
-      (sum, term) => sum + (term.includes('-') || term.includes('/') || term.includes('.') ? 8 : 2),
-      0,
-    ) +
-    matched.length / query.tokens.length
-  );
+  return matchedTermScore(matched, query.tokens.length);
 }
 
 function documentAdmitted(
