@@ -7,9 +7,9 @@
  * Markdown documents and attachment descriptors. Selected evidence records are
  * random-read from JSONL; no corpus-sized attachment object is parsed.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, unlink } from 'node:fs/promises';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { canonical } from '../advanced/protocol';
 import { segmentedMarkdownBlockCount } from './segmented-markdown';
@@ -36,7 +36,9 @@ import type { AttachmentFormat } from './document-formats';
 import type { ExtractionProfile } from '../advanced/extraction-protocol';
 import type { AttachmentIdentity } from './attachment-extraction';
 import {
+  atomicFile,
   decodeGenerationPointer,
+  readBounded,
   samePointer,
   syncDir,
   type GenerationPointer,
@@ -184,69 +186,6 @@ async function privateDir(path: string): Promise<void> {
   const s = await lstat(path);
   if (!s.isDirectory() || s.isSymbolicLink() || (s.mode & 0o077) !== 0)
     throw new StandaloneError('CACHE_PATH_REJECTED');
-}
-async function readBounded(path: string, max: number): Promise<Buffer | null> {
-  let fd;
-  try {
-    fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (e) {
-    if (absent(e)) return null;
-    throw e;
-  }
-  try {
-    const before = await fd.stat();
-    if (!before.isFile() || before.nlink !== 1 || before.size < 1 || before.size > max)
-      throw new StandaloneError('INDEX_CORRUPT');
-    const out = Buffer.alloc(before.size);
-    let offset = 0;
-    while (offset < out.length) {
-      const r = await fd.read(out, offset, out.length - offset, offset);
-      if (!r.bytesRead) break;
-      offset += r.bytesRead;
-    }
-    const after = await fd.stat();
-    if (
-      offset !== out.length ||
-      before.mtimeMs !== after.mtimeMs ||
-      before.ctimeMs !== after.ctimeMs
-    )
-      throw new StandaloneError('INDEX_CORRUPT');
-    return out;
-  } finally {
-    await fd.close();
-  }
-}
-async function atomic(
-  dir: string,
-  name: string,
-  data: Buffer,
-  beforeRename?: () => void,
-  afterRename?: () => void,
-): Promise<void> {
-  const stage = join(dir, '.stage-' + randomUUID());
-  const fd = await open(
-    stage,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-    0o600,
-  );
-  try {
-    try {
-      await fd.writeFile(data);
-      await fd.sync();
-    } finally {
-      await fd.close();
-    }
-    // No await may separate this cancellation boundary from rename.
-    beforeRename?.();
-    await rename(stage, join(dir, name));
-    // Rename is already visible. Promote before directory durability can fail.
-    afterRename?.();
-    await syncDir(dir);
-  } catch (e) {
-    await fd.close().catch(() => {});
-    await unlink(stage).catch(() => {});
-    throw e;
-  }
 }
 function gramSet(text: string): Set<string> {
   const result = new Set<string>();
@@ -403,8 +342,33 @@ function descriptor(
 }
 function generationIdentity(rootId: string, documents: MixedDocument[]): string {
   return hash(
-    canonical({ schemaVersion: MIXED_SCHEMA, manifestSchema: MANIFEST_SCHEMA, rootId, documents }),
+    canonical({
+      schemaVersion: MIXED_SCHEMA,
+      manifestSchema: MANIFEST_SCHEMA,
+      rootId,
+      documents,
+    }),
   );
+}
+
+function createManifest(rootId: string, docs: MixedDocument[]): SegmentedGeneration {
+  const generationId = generationIdentity(rootId, docs);
+  const generation: SegmentedGeneration = {
+    schemaVersion: MIXED_SCHEMA,
+    manifestSchema: MANIFEST_SCHEMA,
+    rootId: rootId,
+    generationId,
+    publishedAt: new Date().toISOString(),
+    sourceVersionSet: docs.map((d) => ({
+      sourceId: d.sourceId,
+      sha256: d.sha256,
+    })),
+    lexicalIndexId: MIXED_SCHEMA,
+    readiness: 'ready',
+    documents: docs,
+  };
+  validateSegmentedGeneration(generation, rootId);
+  return generation;
 }
 export function segmentedGenerationId(rootId: string, documents: MixedDocument[]): string {
   return generationIdentity(
@@ -751,10 +715,10 @@ export class SegmentedGenerationStore {
     } catch (error) {
       if (!absent(error)) throw error;
     }
-    // atomic() writes a staged copy before rename, so admission is against the
+    // atomicFile() writes a staged copy before rename, so admission is against the
     // complete current directory plus the transient write, not merely net growth.
     segmentedDiskAdmission(this.diskBytes, data.length);
-    await atomic(this.dir, name, data, undefined, () => {
+    await atomicFile(this.dir, name, data, undefined, () => {
       this.diskBytes = this.diskBytes - prior + data.length;
     });
   }
@@ -816,19 +780,8 @@ export class SegmentedGenerationStore {
       if (blocks > BOUNDS.practicalBlocks) throw new StandaloneError('INDEX_LIMIT');
       docs.push(d);
     }
-    const generationId = generationIdentity(this.rootId, docs);
-    const generation: SegmentedGeneration = {
-      schemaVersion: MIXED_SCHEMA,
-      manifestSchema: MANIFEST_SCHEMA,
-      rootId: this.rootId,
-      generationId,
-      publishedAt: new Date().toISOString(),
-      sourceVersionSet: docs.map((d) => ({ sourceId: d.sourceId, sha256: d.sha256 })),
-      lexicalIndexId: MIXED_SCHEMA,
-      readiness: 'ready',
-      documents: docs,
-    };
-    validateSegmentedGeneration(generation, this.rootId);
+    const generation = createManifest(this.rootId, docs);
+    const generationId = generation.generationId;
     const generationName = `generation-${generationId}.json`;
     let body: Buffer<ArrayBufferLike> = Buffer.from(JSON.stringify(generation), 'utf8');
     segmentedManifestAdmission(body.length);
@@ -910,7 +863,7 @@ export class SegmentedGenerationStore {
       } catch (error) {
         if (!absent(error)) throw error;
       }
-      await atomic(this.dir, 'CURRENT', currentBytes, begin, () => {
+      await atomicFile(this.dir, 'CURRENT', currentBytes, begin, () => {
         renamed = true;
         this.diskBytes = this.diskBytes - priorCurrent + currentBytes.length;
         promote(actual);
@@ -1056,7 +1009,11 @@ export class SegmentedGenerationStore {
     documents: SegmentedAttachmentSource[],
     query: SegmentedQuery,
   ): Promise<SegmentedCandidate[]> {
-    const refs: { doc: SegmentedAttachmentSource; order: number; score: number }[] = [];
+    const refs: {
+      doc: SegmentedAttachmentSource;
+      order: number;
+      score: number;
+    }[] = [];
     const literalGrams = query.literal ? [...gramSet(query.needle)] : [];
     for (const doc of documents.sort((a, b) => order(a.sourceId, b.sourceId))) {
       if (!['ok', 'partial'].includes(doc.extractionStatus)) continue;

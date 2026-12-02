@@ -1,6 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, readdir, unlink } from 'node:fs/promises';
 import { basename, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import {
   BOUNDS,
@@ -16,7 +14,9 @@ import {
 } from './contracts';
 
 import {
+  atomicFile,
   decodeGenerationPointer,
+  readBounded,
   samePointer,
   syncDir,
   type GenerationPointer,
@@ -70,70 +70,6 @@ async function generationCapacity(dir: string, extra: number): Promise<void> {
   const count = (await readdir(dir)).filter((name) => /^gen-[0-9a-f]{64}\.json$/.test(name)).length;
   // Two retained generations plus at most two abandoned crash candidates.
   if (count + extra > 4) throw new StandaloneError('INDEX_LIMIT');
-}
-async function readBounded(path: string, max: number): Promise<Buffer | null> {
-  let fd;
-  try {
-    fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
-  }
-  try {
-    const before = await fd.stat();
-    if (!before.isFile() || before.nlink !== 1 || before.size < 1 || before.size > max)
-      throw new StandaloneError('INDEX_CORRUPT');
-    const content = Buffer.alloc(before.size);
-    let count = 0;
-    while (count < content.length) {
-      const { bytesRead } = await fd.read(content, count, content.length - count, count);
-      if (!bytesRead) break;
-      count += bytesRead;
-    }
-    const after = await fd.stat();
-    if (
-      count !== content.length ||
-      after.mtimeMs !== before.mtimeMs ||
-      after.ctimeMs !== before.ctimeMs
-    )
-      throw new StandaloneError('INDEX_CORRUPT');
-    return content;
-  } finally {
-    await fd.close();
-  }
-}
-async function atomicFile(
-  dir: string,
-  dest: string,
-  data: Buffer,
-  beforeRename?: () => void,
-  afterRename?: () => void,
-): Promise<void> {
-  const temporary = join(dir, '.stage-' + randomUUID());
-  const handle = await open(
-    temporary,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-    0o600,
-  );
-  try {
-    try {
-      await handle.writeFile(data);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    // Last cancellable boundary: no await between the guard and starting rename.
-    // A rename already started cannot be safely revoked by a later cancel.
-    beforeRename?.();
-    await rename(temporary, join(dir, dest));
-    // A successful rename is already visible; notify the owner before any
-    // subsequent awaited fsync or garbage collection can fail or be delayed.
-    afterRename?.();
-    await syncDir(dir);
-  } catch (error) {
-    await unlink(temporary).catch(() => {});
-    throw error;
-  }
 }
 function generationByteLimit(schema: GenerationSchema): number {
   return schema === MIXED_SCHEMA ? BOUNDS.practicalGenerationBytes : BOUNDS.generationBytes;
