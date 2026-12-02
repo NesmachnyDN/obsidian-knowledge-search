@@ -49,6 +49,8 @@ fi
 # The targeted native-chat scenario is independent of cumulative host acceptance.
 # Require the verified package and a fresh isolated no-route profile.
 if [[ "${OKS_NATIVE_CHAT_TEST:-0}" == 1 ]]; then
+  [[ "${OKS_CHAT_EXPECTED_LOCALE:-}" == en || "${OKS_CHAT_EXPECTED_LOCALE:-}" == ru ]] ||
+    { echo "HOST_SMOKE_FAILURE: native chat requires an explicit expected locale (en or ru)" >&2; exit 2; }
   [[ "${OKS_HOST_NO_ROUTE:-0}" == 1 && -n "${OKS_STANDALONE_PACKAGE_DIR:-}" && -z "${OKS_STANDALONE_PREVIOUS_PACKAGE_DIR:-}" &&
      -z "${OKS_06UX_VISUAL_DIR:-}" && -z "${OKS_06UX_L10N_RU_VISUAL_DIR:-}" && "${OKS_AI_RERANK_TEST:-0}" == 0 && "${OKS_ADVANCED_HEALTH_TEST:-0}" == 0 &&
      "${OKS_ADVANCED_INGESTION_TEST:-0}" == 0 && "${OKS_ADVANCED_RETRIEVAL_TEST:-0}" == 0 && "${OKS_06UX_TEST:-0}" == 0 &&
@@ -105,6 +107,14 @@ if [[ "${OKS_POLICY_2E3A_TEST:-0}" == 1 ]]; then
     { echo "HOST_SMOKE_FAILURE: lifecycle requires isolated verified package and separate mode" >&2; exit 2; }
   export OKS_POLICY_2E3A_TEST
   umask 077
+fi
+chat_visual_dir="${OKS_NATIVE_CHAT_VISUAL_DIR:-}"
+if [[ -n "$chat_visual_dir" ]]; then
+  [[ "$chat_visual_dir" = /* && ! -e "$chat_visual_dir" && ! -L "$chat_visual_dir" &&
+     "${OKS_NATIVE_CHAT_TEST:-0}" == 1 && "${OKS_HOST_NO_ROUTE:-0}" == 1 &&
+     -n "${OKS_STANDALONE_PACKAGE_DIR:-}" ]] ||
+    { echo "HOST_SMOKE_FAILURE: chat visuals require fresh absolute output directory and isolated packaged chat" >&2; exit 2; }
+  mkdir -m 700 "$chat_visual_dir"
 fi
 tmp="$(mktemp -d /tmp/oks-native-host-XXXXXXXX)"
 # Chromium helpers may finish writing a disposable cache just after the
