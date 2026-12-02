@@ -1,7 +1,23 @@
 import { Setting, getLanguage } from 'obsidian';
-import { translateSettings } from './settings-i18n';
+import {
+  translateSettings,
+  formatSettings,
+  localizeSettingsState,
+  type SettingsDisplayState,
+} from './settings-i18n';
 
-const t = (source: string): string => translateSettings(source, getLanguage());
+export const t = (source: string): string => translateSettings(source, getLanguage());
+export const f = (source: string, values: Record<string, string | number>): string =>
+  formatSettings(source, values, getLanguage());
+export const st = (state?: SettingsDisplayState): string =>
+  localizeSettingsState(state, getLanguage());
+
+export const heading = (root: HTMLElement, name: string): HTMLElement => {
+  const section = root.createEl('section');
+  section.setAttribute('aria-label', t(name));
+  section.createEl('h3', { text: t(name) });
+  return section;
+};
 
 // Scope all overrides to OKS. Settings can live in a separate Electron document.
 const layout = `

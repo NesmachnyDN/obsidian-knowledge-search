@@ -1,5 +1,6 @@
 import { reloadBarrierMap, publishDrain, trackReloadDrain } from './reload-barrier';
 import { randomUUID } from 'node:crypto';
+import { join, resolve } from 'node:path';
 import {
   GenerationPolicyHost,
   ProcessingPolicyHost,
@@ -49,15 +50,14 @@ import {
   FileSystemAdapter,
   getLanguage,
   MarkdownView,
-  Modal,
   Notice,
   Plugin,
   TFile,
-  type App,
   type TAbstractFile,
 } from 'obsidian';
 import { ProbeController } from './controller';
-import { FIXTURE_PATH, type Response } from './protocol';
+import { ResultModal } from './search/probe-result-modal';
+import { FIXTURE_PATH } from './protocol';
 import { Supervisor } from './supervisor';
 import { StandaloneEngine } from './standalone/engine';
 import { createVerifiedAttachmentPort, type AttachmentPort } from './standalone/attachment-port';
@@ -65,7 +65,6 @@ import { BoundedVaultReader, privateIndexPath } from './standalone/source';
 import { GenerationStore } from './standalone/storage';
 import { WorkerMarkdownParser } from './standalone/worker';
 import { hash, StandaloneError, validDocumentPath, type EvidenceHit } from './standalone/contracts';
-import { join, resolve } from 'node:path';
 import { SearchController, StandaloneApi } from './search/controller';
 import { purgeDerivedIndex } from './search/purge';
 import { defaultSettings, parseSettings, type SearchSettings } from './search/settings';
@@ -73,10 +72,9 @@ import { configuredGraph } from './search/graph-settings';
 import { SearchSettingsTab } from './search/settings-tab';
 import { SearchView, SEARCH_VIEW } from './search/view';
 import { ChatView, CHAT_VIEW } from './search/chat-view';
+import { ChatSettingsModal } from './search/chat-settings-modal';
 import { editorChatScope } from './search/chat-native-scope';
 import { settingsLocale } from './search/settings-i18n';
-import { renderProviderSettings, type AiDrafts } from './ai/settings-ui';
-import { applySettingsLayout } from './search/settings-layout';
 import { obsidianNavigator, obsidianAttachmentLinks } from './search/obsidian-navigation';
 import { verifySpan, type SourceNavigator } from './search/navigation';
 import {
@@ -93,31 +91,10 @@ const ingestionBarriers = reloadBarrierMap('oks.ingestion.close-barriers.v1');
 const lifecycleBarriers = reloadBarrierMap('oks.policy.lifecycle-owner.close-barriers.v1');
 const settingsBarriers = reloadBarrierMap('oks.settings.close-barriers.v1');
 
-class ResultModal extends Modal {
-  constructor(
-    app: App,
-    private readonly response: Response,
-  ) {
-    super(app);
-  }
-  onOpen(): void {
-    const node = document.createElement('pre');
-    const r = this.response;
-    node.textContent = !r.ok
-      ? `Probe error: ${r.error.code}`
-      : r.evidence === null
-        ? 'No matching evidence.'
-        : `${r.evidence.excerpt}\n\n${FIXTURE_PATH}:${r.evidence.line}\nSHA-256: ${r.evidence.digest}\nRequest: ${r.id}`;
-    this.contentEl.appendChild(node);
-  }
-  onClose(): void {
-    this.contentEl.replaceChildren();
-  }
-}
 export default class SyntheticEvidencePlugin extends Plugin {
   settings: SearchSettings = defaultSettings();
   private navigator?: SourceNavigator<TFile>;
-  private chatSettings?: Modal;
+  private chatSettings?: ChatSettingsModal;
   private settingsTab?: SearchSettingsTab;
   private chatOpenEpoch = 0;
   private retiringNavigator?: SourceNavigator<TFile>;
@@ -853,47 +830,16 @@ export default class SyntheticEvidencePlugin extends Plugin {
   private openChatSettings(): void {
     if (this.unloaded) return;
     this.chatSettings?.close();
-    const plugin = this,
-      drafts: AiDrafts = {},
-      openEditors = new Set<string>(['ai-generation']);
-    const modal = new (class extends Modal {
-      private active = false;
-      private release?: () => void;
-      onOpen(): void {
-        this.active = true;
-        this.render();
-      }
-      private render(): void {
-        if (!this.active || plugin.unloaded) return;
-        this.release?.();
-        this.contentEl.replaceChildren();
-        applySettingsLayout(this.contentEl);
-        this.release = renderProviderSettings(
-          this.contentEl,
-          plugin.app,
-          plugin.settings.ai,
-          drafts,
-          openEditors,
-          plugin.settings.presentationMode === 'expert',
-          async (role, pref) => {
-            if (!this.active || plugin.unloaded || role !== 'generation')
-              throw new StandaloneError('CANCELLED');
-            await plugin.patchSettings((settings) => {
-              settings.ai[role] = pref;
-            });
-          },
-          () => this.render(),
-          undefined,
-          ['generation'],
-        );
-      }
-      onClose(): void {
-        this.active = false;
-        this.release?.();
-        this.release = undefined;
-        this.contentEl.replaceChildren();
-      }
-    })(this.app);
+    const modal = new ChatSettingsModal(
+      this.app,
+      () => this.settings,
+      () => this.unloaded,
+      async (pref) => {
+        await this.patchSettings((settings) => {
+          settings.ai.generation = pref;
+        });
+      },
+    );
     this.chatSettings = modal;
     modal.open();
   }

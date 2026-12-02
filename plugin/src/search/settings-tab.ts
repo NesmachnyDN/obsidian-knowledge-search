@@ -34,12 +34,15 @@ import {
   type OperationStatusReader,
 } from '../ai/settings-ui';
 import {
-  translateSettings,
-  formatSettings,
-  localizeSettingsState,
-  type SettingsDisplayState,
-} from './settings-i18n';
-import { applySettingsLayout, restoreSettingsFocus, settingsDisclosure } from './settings-layout';
+  applySettingsLayout,
+  restoreSettingsFocus,
+  settingsDisclosure,
+  t,
+  f,
+  st,
+  heading,
+} from './settings-layout';
+import { renderOverview, renderIndexStatus, type BasicResponse } from './settings-status-sections';
 import {
   advancedDraft,
   ingestionDraft,
@@ -52,21 +55,8 @@ import {
 import { validAttachmentSettings, type IngestionConfig, type SearchSettings } from './settings';
 import type { ExtractionConfig } from '../advanced/extraction-protocol';
 import { configuredGraph, parseGraphDraft } from './graph-settings';
-import type { SearchResponse } from '../standalone/contracts';
 import type { SearchStatus } from './status';
 
-const t = (source: string): string => translateSettings(source, getLanguage());
-const f = (source: string, values: Record<string, string | number>): string =>
-  formatSettings(source, values, getLanguage());
-const st = (state?: SettingsDisplayState): string => localizeSettingsState(state, getLanguage());
-
-type BasicResponse = Pick<SearchResponse, 'requestedMode' | 'executedMode' | 'status'>;
-const heading = (root: HTMLElement, name: string): HTMLElement => {
-  const section = root.createEl('section');
-  section.setAttribute('aria-label', t(name));
-  section.createEl('h3', { text: t(name) });
-  return section;
-};
 const alert = (root: HTMLElement): HTMLElement => {
   const error = root.createEl('p');
   error.setAttribute('role', 'alert');
@@ -187,66 +177,11 @@ export class SearchSettingsTab extends PluginSettingTab {
   }
 
   private showOverview(root: HTMLElement): void {
-    const section = heading(root, 'Overview');
-    const s = this.searchStatus?.();
-    new Setting(section).setName(t('Offline Markdown search')).setDesc(
-      s
-        ? f('Status: {status}; {enabled}; {paused}; error: {error}.', {
-            status: st(s.status),
-            enabled: t(s.enabled ? 'enabled' : 'disabled'),
-            paused: t(s.paused ? 'paused' : 'not paused'),
-            error: s.error ?? t('none'),
-          })
-        : t('State not yet available. No AI service is required.'),
-    );
-    const roles = this.current().ai;
-    const active = (Object.keys(roles) as (keyof typeof roles)[]).filter(
-      (role) => roles[role].state !== 'disabled',
-    );
-    new Setting(section).setName(t('Optional AI capabilities')).setDesc(
-      active.length
-        ? active
-            .map((role) =>
-              f('{role}: {status}', {
-                role: t(role),
-                status: t(
-                  roles[role].state === 'configured'
-                    ? 'configured, not verified'
-                    : 'invalid / unavailable',
-                ),
-              }),
-            )
-            .join('; ') +
-            '. ' +
-            t('Configuration is not execution authorization.')
-        : t('All optional AI roles are disabled. Basic search works without an API.'),
-    );
-    const settings = this.current();
-    const health = this.health();
-    const ingestion = this.ingestionStatus?.();
-    new Setting(section).setName(t('Optional local capabilities')).setDesc(
-      f(
-        'Health-only backend: {backend}; document ingestion: {ingestion}; legacy synthetic probe: {probe}. Health and processing state do not imply AI readiness. Backend and probe setup: Expert.',
-        {
-          backend: settings.advanced.enabled
-            ? f('enabled; transport state: {status}', { status: st(health.status) }) +
-              (health.error ? ' (' + health.error + ')' : '')
-            : t('disabled'),
-          ingestion: settings.ingestion.enabled
-            ? f('enabled; processing state: {status}', {
-                status: st(ingestion?.status ?? 'unavailable'),
-              })
-            : t('disabled'),
-          probe: settings.probe.fixtureMode
-            ? t('enabled for manual use; not a running-state indicator')
-            : t('disabled'),
-        },
-      ),
-    );
-    section.createEl('p', {
-      text: t(
-        'Basic search works offline with no Python, API key, model or download. Other formats and AI operations require their own independently accepted capability.',
-      ),
+    renderOverview(root, {
+      current: () => this.current(),
+      searchStatus: () => this.searchStatus?.(),
+      health: () => this.health(),
+      ingestionStatus: () => this.ingestionStatus?.(),
     });
   }
 
@@ -508,67 +443,12 @@ export class SearchSettingsTab extends PluginSettingTab {
   }
 
   private showIndex(root: HTMLElement): void {
-    const section = heading(root, 'Index & maintenance');
-    const basic = this.searchStatus?.();
-    new Setting(section).setName(t('Offline index')).setDesc(
-      basic
-        ? f(
-            'Status: {status}; indexed sources: {sources}; records: {records}; busy: {busy}; warning: {warning}; error: {error}. Counts are not an estimate of total Vault coverage.',
-            {
-              status: st(basic.status),
-              sources: basic.sources,
-              records: basic.records,
-              busy: t(basic.busy ? 'yes' : 'no'),
-              warning: basic.maintenanceWarning ?? t('none'),
-              error: basic.error ?? t('none'),
-            },
-          )
-        : t('Index state not available.'),
-    );
-    const last = this.lastBasic?.();
-    new Setting(section).setName(t('Last verified basic search')).setDesc(
-      last
-        ? f('Requested: {requested}; executed: {executed}; result: {result}.', {
-            requested: st(last.requestedMode),
-            executed: st(last.executedMode),
-            result: st(last.status),
-          })
-        : t('No current search response. Requested and executed modes appear in search results.'),
-    );
-    const embedding = this.current().ai.embedding;
-    const apiState =
-      embedding.state === 'disabled'
-        ? 'Provider disabled.'
-        : embedding.state === 'invalid'
-          ? 'Unavailable: invalid saved provider preferences.'
-          : embedding.state === 'configured' && embedding.transport === 'cloud'
-            ? 'Unavailable: cloud execution is not supported by the current local API pilot.'
-            : 'Local provider configured; not verified by preferences.';
-    new Setting(section)
-      .setName(t('API dense index (selected Markdown corpus)'))
-      .setDesc(
-        t(apiState) +
-          ' ' +
-          t(
-            'Index readiness and coverage are not verified in Settings. Use Open Standalone search → Optional local API dense / hybrid search → Prepare explicit dense index rebuild. Select exact corpus paths and vector dimension, then authorize the operation. No automatic rebuild.',
-          ),
-      );
-    const retrieval = this.retrievalStatus?.();
-    new Setting(section).setName(t('Legacy local BGE-M3 index (documents)')).setDesc(
-      retrieval
-        ? f(
-            'State: {status}; lexical: {lexical}; dense: {dense}; indexed sources: {sources}; chunks: {chunks}; error: {error}. This is not the API dense index.',
-            {
-              status: st(retrieval.status),
-              lexical: st(retrieval.lexical),
-              dense: st(retrieval.dense),
-              sources: retrieval.indexedSources,
-              chunks: retrieval.indexedChunks,
-              error: retrieval.error ?? t('none'),
-            },
-          )
-        : t('Unavailable / not verified. This is not the API dense index.'),
-    );
+    const section = renderIndexStatus(root, {
+      current: () => this.current(),
+      searchStatus: () => this.searchStatus?.(),
+      lastBasic: () => this.lastBasic?.(),
+      retrievalStatus: () => this.retrievalStatus?.(),
+    });
     if (this.indexActive && this.rebuildActive && this.cancelAdvanced) {
       const error = alert(section);
       const action = async (task: () => Promise<void>): Promise<void> => {
