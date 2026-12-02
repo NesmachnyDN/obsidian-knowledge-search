@@ -35,6 +35,7 @@ import {
 import type { AttachmentFormat } from './document-formats';
 import type { ExtractionProfile } from '../advanced/extraction-protocol';
 import type { AttachmentIdentity } from './attachment-extraction';
+import { samePointer, syncDir, type GenerationPointer } from './generation-storage-primitives';
 
 const MANIFEST_SCHEMA = 'oks-p15-segmented-generation-v3' as const;
 const EVIDENCE_INDEX_SCHEMA = 'oks-p15-source-evidence-index-v1' as const;
@@ -148,12 +149,7 @@ export type SegmentedQuery = {
   limit: number;
 };
 
-type Pointer = {
-  schemaVersion: typeof MIXED_SCHEMA;
-  rootId: string;
-  generationId: string;
-  contentSha256: string;
-};
+type Pointer = GenerationPointer<typeof MIXED_SCHEMA>;
 type ManifestBody = Omit<SegmentedGeneration, 'publishedAt' | 'generationId'>;
 export type SegmentedLoadResult = {
   generation: SegmentedGeneration | null;
@@ -169,13 +165,6 @@ export type SegmentedCommitOutcome = {
 const absent = (e: unknown) => (e as NodeJS.ErrnoException)?.code === 'ENOENT';
 const exact = (v: unknown, keys: string[]): v is Record<string, unknown> =>
   isRecord(v) && Object.keys(v).length === keys.length && keys.every((k) => Object.hasOwn(v, k));
-const samePointer = (a: Pointer | null, b: Pointer | null): boolean =>
-  a === null || b === null
-    ? a === b
-    : a.schemaVersion === b.schemaVersion &&
-      a.rootId === b.rootId &&
-      a.generationId === b.generationId &&
-      a.contentSha256 === b.contentSha256;
 const order = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const attachment = (d: MixedDocument): d is SegmentedAttachmentSource =>
   d.sourceType !== 'markdown';
@@ -190,14 +179,6 @@ async function privateDir(path: string): Promise<void> {
   const s = await lstat(path);
   if (!s.isDirectory() || s.isSymbolicLink() || (s.mode & 0o077) !== 0)
     throw new StandaloneError('CACHE_PATH_REJECTED');
-}
-async function syncDir(path: string): Promise<void> {
-  const fd = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try {
-    await fd.sync();
-  } finally {
-    await fd.close();
-  }
 }
 async function readBounded(path: string, max: number): Promise<Buffer | null> {
   let fd;
@@ -299,6 +280,22 @@ function bloomHas(encoded: string, value: string): boolean {
   }
   return true;
 }
+function serializePostings(
+  doc: AttachmentSourceVersion,
+  schema: PostingsShard['schema'],
+  postings: Map<string, number[]>,
+): Buffer {
+  return Buffer.from(
+    JSON.stringify({
+      schema,
+      sourceId: doc.sourceId,
+      sha256: doc.sha256,
+      blockCount: doc.blocks.length,
+      postings: [...postings].sort((a, b) => order(a[0], b[0])),
+    } satisfies PostingsShard),
+    'utf8',
+  );
+}
 function segmentedBytes(doc: AttachmentSourceVersion): {
   evidence: Buffer;
   evidenceIndex: Buffer;
@@ -349,26 +346,8 @@ function segmentedBytes(doc: AttachmentSourceVersion): {
     } satisfies EvidenceIndex),
     'utf8',
   );
-  const termBytes = Buffer.from(
-    JSON.stringify({
-      schema: TERM_SCHEMA,
-      sourceId: doc.sourceId,
-      sha256: doc.sha256,
-      blockCount: doc.blocks.length,
-      postings: [...terms].sort((a, b) => order(a[0], b[0])),
-    } satisfies PostingsShard),
-    'utf8',
-  );
-  const gramBytes = Buffer.from(
-    JSON.stringify({
-      schema: GRAM_SCHEMA,
-      sourceId: doc.sourceId,
-      sha256: doc.sha256,
-      blockCount: doc.blocks.length,
-      postings: [...grams].sort((a, b) => order(a[0], b[0])),
-    } satisfies PostingsShard),
-    'utf8',
-  );
+  const termBytes = serializePostings(doc, TERM_SCHEMA, terms);
+  const gramBytes = serializePostings(doc, GRAM_SCHEMA, grams);
   if (
     evidence.length > MAX_EVIDENCE_BYTES ||
     evidenceIndex.length > MAX_EVIDENCE_INDEX_BYTES ||
@@ -428,6 +407,9 @@ export function segmentedGenerationId(rootId: string, documents: MixedDocument[]
     [...documents].sort((a, b) => order(a.sourceId, b.sourceId)),
   );
 }
+function boundedInteger(value: unknown, min: number, max: number): boolean {
+  return Number.isSafeInteger(value) && Number(value) >= min && Number(value) <= max;
+}
 function validateDescriptor(v: unknown, rootId: string): asserts v is SegmentedAttachmentSource {
   if (
     !exact(v, [
@@ -474,9 +456,7 @@ function validateDescriptor(v: unknown, rootId: string): asserts v is SegmentedA
     v.wikiLinks.length !== 0 ||
     !Array.isArray(v.diagnostics) ||
     !v.diagnostics.every((x) => typeof x === 'string') ||
-    !Number.isSafeInteger(v.blockCount) ||
-    Number(v.blockCount) < 0 ||
-    Number(v.blockCount) > BOUNDS.practicalBlocksPerSource ||
+    !boundedInteger(v.blockCount, 0, BOUNDS.practicalBlocksPerSource) ||
     !validBloom(v.termBloom, TERM_BLOOM_BYTES) ||
     !validBloom(v.gramBloom, GRAM_BLOOM_BYTES) ||
     !isDigest(v.evidenceSha256) ||
@@ -487,18 +467,10 @@ function validateDescriptor(v: unknown, rootId: string): asserts v is SegmentedA
     v.termFile !== `terms-${v.termSha256}.json` ||
     !isDigest(v.gramSha256) ||
     v.gramFile !== `grams-${v.gramSha256}.json` ||
-    !Number.isSafeInteger(v.evidenceBytes) ||
-    Number(v.evidenceBytes) < 1 ||
-    Number(v.evidenceBytes) > MAX_EVIDENCE_BYTES ||
-    !Number.isSafeInteger(v.evidenceIndexBytes) ||
-    Number(v.evidenceIndexBytes) < 1 ||
-    Number(v.evidenceIndexBytes) > MAX_EVIDENCE_INDEX_BYTES ||
-    !Number.isSafeInteger(v.termBytes) ||
-    Number(v.termBytes) < 1 ||
-    Number(v.termBytes) > MAX_POSTINGS_BYTES ||
-    !Number.isSafeInteger(v.gramBytes) ||
-    Number(v.gramBytes) < 1 ||
-    Number(v.gramBytes) > MAX_POSTINGS_BYTES
+    !boundedInteger(v.evidenceBytes, 1, MAX_EVIDENCE_BYTES) ||
+    !boundedInteger(v.evidenceIndexBytes, 1, MAX_EVIDENCE_INDEX_BYTES) ||
+    !boundedInteger(v.termBytes, 1, MAX_POSTINGS_BYTES) ||
+    !boundedInteger(v.gramBytes, 1, MAX_POSTINGS_BYTES)
   )
     throw new StandaloneError('INDEX_INCOMPATIBLE');
 }

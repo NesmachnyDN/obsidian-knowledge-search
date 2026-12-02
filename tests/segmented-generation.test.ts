@@ -26,6 +26,8 @@ import {
   SegmentedGenerationStore,
   segmentedDiskAdmission,
   segmentedManifestAdmission,
+  segmentedGenerationId,
+  validateSegmentedGeneration,
   type SegmentedAttachmentSource,
 } from '../plugin/src/standalone/segmented-generation';
 
@@ -188,6 +190,59 @@ test('P1.5 segmented mixed generation persists attachment evidence and searches 
     const descriptor = loaded.generation!.documents[0]! as SegmentedAttachmentSource;
     assert.equal(descriptor.sourceType, 'txt');
     assert.equal((await reopened.readBlock(descriptor, 1)).originalText, 'literal needle here');
+  });
+});
+
+test('segmented postings preserve the exact schema, key order, bytes and digest', async () => {
+  await fixture(async (parent) => {
+    const store = await SegmentedGenerationStore.open(parent, ROOT);
+    const input = document('a.txt', ['beta alpha', 'alpha']);
+    const doc = await store.stageAttachment(input);
+    const term =
+      '{"schema":"oks-p15-source-term-postings-v1","sourceId":"a.txt","sha256":"' +
+      input.sha256 +
+      '","blockCount":2,"postings":[["alpha",[0,1]],["beta",[0]]]}';
+    const gram =
+      '{"schema":"oks-p15-source-gram-postings-v1","sourceId":"a.txt","sha256":"' +
+      input.sha256 +
+      '","blockCount":2,"postings":[[" al",[0]],["a a",[0]],["alp",[0,1]],["bet",[0]],["eta",[0]],["lph",[0,1]],["pha",[0,1]],["ta ",[0]]]}';
+    assert.equal(await readFile(join(store.dir, doc.termFile), 'utf8'), term);
+    assert.equal(await readFile(join(store.dir, doc.gramFile), 'utf8'), gram);
+    assert.equal(doc.termSha256, hash(term));
+    assert.equal(doc.gramSha256, hash(gram));
+  });
+});
+
+test('segmented descriptor rejects invalid numeric bounds even with matching generation identity', async () => {
+  await fixture(async (parent) => {
+    const store = await SegmentedGenerationStore.open(parent, ROOT);
+    const doc = await store.stageAttachment(document('a.txt', ['alpha']));
+    const { generation } = await store.commit([doc]);
+    assert.doesNotThrow(() => validateSegmentedGeneration(generation, ROOT));
+    const invalid = [
+      { blockCount: -1 },
+      { blockCount: 0.5 },
+      { evidenceBytes: 0 },
+      { evidenceIndexBytes: SEGMENTED_RESOURCE_LIMITS.evidenceIndexBytes + 1 },
+      { termBytes: '1' },
+      { gramBytes: SEGMENTED_RESOURCE_LIMITS.postingsBytes + 1 },
+    ];
+    for (const patch of invalid) {
+      const changed = { ...doc, ...patch } as SegmentedAttachmentSource;
+      const documents = [changed];
+      assert.throws(
+        () =>
+          validateSegmentedGeneration(
+            {
+              ...generation,
+              documents,
+              generationId: segmentedGenerationId(ROOT, documents),
+            },
+            ROOT,
+          ),
+        /INDEX_INCOMPATIBLE/,
+      );
+    }
   });
 });
 
