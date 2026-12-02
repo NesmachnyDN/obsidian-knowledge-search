@@ -3,12 +3,26 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import { basename, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import {
-  BOUNDS, SCHEMA, MIXED_SCHEMA, StandaloneError, hash, isDigest, isRecord,
-  validateGeneration, type IndexGeneration, type GenerationSchema,
+  BOUNDS,
+  SCHEMA,
+  MIXED_SCHEMA,
+  StandaloneError,
+  hash,
+  isDigest,
+  isRecord,
+  validateGeneration,
+  type IndexGeneration,
+  type GenerationSchema,
 } from './contracts';
 
-type Pointer = { schemaVersion: GenerationSchema; rootId: string; generationId: string; contentSha256: string };
-export type LoadResult = { generation: IndexGeneration | null; recovered: boolean; error: string | null };
+import { samePointer, syncDir, type GenerationPointer } from './generation-storage-primitives';
+
+type Pointer = GenerationPointer<GenerationSchema>;
+export type LoadResult = {
+  generation: IndexGeneration | null;
+  recovered: boolean;
+  error: string | null;
+};
 export type CommitOutcome = {
   generation: IndexGeneration;
   publication: 'rename-confirmed' | 'rename-authenticated-after-error';
@@ -21,20 +35,23 @@ async function secureDir(path: string): Promise<void> {
   let current = parse(absolute).root;
   for (const component of absolute.slice(current.length).split(sep).filter(Boolean)) {
     current = join(current, component);
-    try { await mkdir(current, { mode: 0o700 }); }
-    catch (e) {
+    try {
+      await mkdir(current, { mode: 0o700 });
+    } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
     }
     const info = await lstat(current);
-    if (!info.isDirectory() || info.isSymbolicLink()) throw new StandaloneError('CACHE_PATH_REJECTED');
+    if (!info.isDirectory() || info.isSymbolicLink())
+      throw new StandaloneError('CACHE_PATH_REJECTED');
   }
 }
 // Crash-interrupted temp files are derived-only. A short grace period avoids
 // touching a stage from another concurrently starting instance. Never follow
 // symlinks or remove unknown filenames. Excess orphans fail admission.
 async function pruneOldStages(dir: string): Promise<void> {
-  const names = (await readdir(dir)).filter(name =>
-    /^\.stage-[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(name));
+  const names = (await readdir(dir)).filter((name) =>
+    /^\.stage-[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(name),
+  );
   if (names.length > 8) throw new StandaloneError('INDEX_LIMIT');
   for (const name of names) {
     const path = join(dir, name);
@@ -45,18 +62,15 @@ async function pruneOldStages(dir: string): Promise<void> {
   }
 }
 async function generationCapacity(dir: string, extra: number): Promise<void> {
-  const count = (await readdir(dir)).filter(name => /^gen-[0-9a-f]{64}\.json$/.test(name)).length;
+  const count = (await readdir(dir)).filter((name) => /^gen-[0-9a-f]{64}\.json$/.test(name)).length;
   // Two retained generations plus at most two abandoned crash candidates.
   if (count + extra > 4) throw new StandaloneError('INDEX_LIMIT');
 }
-async function syncDir(dir: string): Promise<void> {
-  const handle = await open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try { await handle.sync(); } finally { await handle.close(); }
-}
 async function readBounded(path: string, max: number): Promise<Buffer | null> {
   let fd;
-  try { fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
-  catch (error) {
+  try {
+    fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
@@ -72,18 +86,37 @@ async function readBounded(path: string, max: number): Promise<Buffer | null> {
       count += bytesRead;
     }
     const after = await fd.stat();
-    if (count !== content.length || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs)
+    if (
+      count !== content.length ||
+      after.mtimeMs !== before.mtimeMs ||
+      after.ctimeMs !== before.ctimeMs
+    )
       throw new StandaloneError('INDEX_CORRUPT');
     return content;
-  } finally { await fd.close(); }
+  } finally {
+    await fd.close();
+  }
 }
-async function atomicFile(dir: string, dest: string, data: Buffer,
-  beforeRename?: () => void, afterRename?: () => void): Promise<void> {
+async function atomicFile(
+  dir: string,
+  dest: string,
+  data: Buffer,
+  beforeRename?: () => void,
+  afterRename?: () => void,
+): Promise<void> {
   const temporary = join(dir, '.stage-' + randomUUID());
-  const handle = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  const handle = await open(
+    temporary,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600,
+  );
   try {
-    try { await handle.writeFile(data); await handle.sync(); }
-    finally { await handle.close(); }
+    try {
+      await handle.writeFile(data);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     // Last cancellable boundary: no await between the guard and starting rename.
     // A rename already started cannot be safely revoked by a later cancel.
     beforeRename?.();
@@ -100,19 +133,19 @@ async function atomicFile(dir: string, dest: string, data: Buffer,
 function generationByteLimit(schema: GenerationSchema): number {
   return schema === MIXED_SCHEMA ? BOUNDS.practicalGenerationBytes : BOUNDS.generationBytes;
 }
-function samePointer(a: Pointer | null, b: Pointer | null): boolean {
-  return a === null || b === null ? a === b
-    : a.schemaVersion === b.schemaVersion && a.rootId === b.rootId
-      && a.generationId === b.generationId && a.contentSha256 === b.contentSha256;
-}
 export class GenerationStore {
   private publicationUncertain = false;
   // A concurrent search can resume before the engine's commit-catch executes.
   // Query-side fail-closed checks observe the store's immediate uncertainty.
-  isPublicationUncertain(): boolean { return this.publicationUncertain; }
+  isPublicationUncertain(): boolean {
+    return this.publicationUncertain;
+  }
   private currentPointer: Pointer | null = null;
   private previousPointer: Pointer | null = null;
-  private constructor(readonly dir: string, readonly rootId: string) {}
+  private constructor(
+    readonly dir: string,
+    readonly rootId: string,
+  ) {}
   static async open(dir: string, rootId: string): Promise<GenerationStore> {
     if (!isDigest(rootId) || !isAbsolute(dir)) throw new StandaloneError('CACHE_PATH_INVALID');
     await secureDir(dir);
@@ -120,28 +153,48 @@ export class GenerationStore {
     await generationCapacity(resolve(dir), 0);
     return new GenerationStore(resolve(dir), rootId);
   }
-  private async readPointer(name: 'CURRENT' | 'PREVIOUS' | 'INFLIGHT_PREVIOUS'): Promise<Pointer | null> {
+  private async readPointer(
+    name: 'CURRENT' | 'PREVIOUS' | 'INFLIGHT_PREVIOUS',
+  ): Promise<Pointer | null> {
     const bytes = await readBounded(join(this.dir, name), 4096);
     if (!bytes) return null;
     let value: unknown;
-    try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
-    catch { throw new StandaloneError('INDEX_CORRUPT'); }
+    try {
+      value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    } catch {
+      throw new StandaloneError('INDEX_CORRUPT');
+    }
     if (isRecord(value) && value.rootId !== this.rootId)
       throw new StandaloneError('VAULT_IDENTITY_CHANGED');
-    if (!isRecord(value) || value.schemaVersion !== SCHEMA && value.schemaVersion !== MIXED_SCHEMA
-      || !isDigest(value.generationId) || !isDigest(value.contentSha256)
-      || Object.keys(value).length !== 4) throw new StandaloneError('INDEX_INCOMPATIBLE');
+    if (
+      !isRecord(value) ||
+      (value.schemaVersion !== SCHEMA && value.schemaVersion !== MIXED_SCHEMA) ||
+      !isDigest(value.generationId) ||
+      !isDigest(value.contentSha256) ||
+      Object.keys(value).length !== 4
+    )
+      throw new StandaloneError('INDEX_INCOMPATIBLE');
     return value as Pointer;
   }
   private async generation(pointer: Pointer): Promise<IndexGeneration> {
-    const contents = await readBounded(join(this.dir, 'gen-' + pointer.generationId + '.json'),
-      generationByteLimit(pointer.schemaVersion));
-    if (!contents || hash(contents) !== pointer.contentSha256) throw new StandaloneError('INDEX_CORRUPT');
+    const contents = await readBounded(
+      join(this.dir, 'gen-' + pointer.generationId + '.json'),
+      generationByteLimit(pointer.schemaVersion),
+    );
+    if (!contents || hash(contents) !== pointer.contentSha256)
+      throw new StandaloneError('INDEX_CORRUPT');
     let parsed: unknown;
-    try { parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(contents)); }
-    catch { throw new StandaloneError('INDEX_CORRUPT'); }
+    try {
+      parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(contents));
+    } catch {
+      throw new StandaloneError('INDEX_CORRUPT');
+    }
     validateGeneration(parsed, this.rootId);
-    if (parsed.generationId !== pointer.generationId || parsed.schemaVersion !== pointer.schemaVersion) throw new StandaloneError('INDEX_INCOMPATIBLE');
+    if (
+      parsed.generationId !== pointer.generationId ||
+      parsed.schemaVersion !== pointer.schemaVersion
+    )
+      throw new StandaloneError('INDEX_INCOMPATIBLE');
     return parsed;
   }
   private async validFallback(current: Pointer): Promise<Pointer | null> {
@@ -179,25 +232,43 @@ export class GenerationStore {
         // older authenticated rollback rather than turning PREVIOUS into a
         // self-reference and garbage-collecting the only recovery candidate.
         this.previousPointer = await this.validFallback(pointer);
-        return { generation, recovered: name !== 'CURRENT', error: name !== 'CURRENT' ? currentError : null };
+        return {
+          generation,
+          recovered: name !== 'CURRENT',
+          error: name !== 'CURRENT' ? currentError : null,
+        };
       } catch (error) {
-        if (error instanceof StandaloneError && error.code === 'VAULT_IDENTITY_CHANGED') throw error;
+        if (error instanceof StandaloneError && error.code === 'VAULT_IDENTITY_CHANGED')
+          throw error;
         currentError = error instanceof StandaloneError ? error.code : 'INDEX_IO_ERROR';
       }
     }
     this.currentPointer = null;
     this.previousPointer = null;
     const directory = await readdir(this.dir);
-    const existing = directory.some(x => x === 'CURRENT' || x === 'PREVIOUS' || x === 'INFLIGHT_PREVIOUS' || /^gen-[0-9a-f]{64}\.json$/.test(x));
-    return { generation: null, recovered: false, error: currentError ?? (existing ? 'INDEX_CORRUPT' : null) };
+    const existing = directory.some(
+      (x) =>
+        x === 'CURRENT' ||
+        x === 'PREVIOUS' ||
+        x === 'INFLIGHT_PREVIOUS' ||
+        /^gen-[0-9a-f]{64}\.json$/.test(x),
+    );
+    return {
+      generation: null,
+      recovered: false,
+      error: currentError ?? (existing ? 'INDEX_CORRUPT' : null),
+    };
   }
-  async commit(generation: IndexGeneration,
+  async commit(
+    generation: IndexGeneration,
     beginPublication?: () => void,
-    onPublished?: (generation: IndexGeneration) => void): Promise<CommitOutcome> {
+    onPublished?: (generation: IndexGeneration) => void,
+  ): Promise<CommitOutcome> {
     if (this.publicationUncertain) throw new StandaloneError('INDEX_PUBLICATION_UNCERTAIN');
     validateGeneration(generation, this.rootId);
     let serialized: Buffer<ArrayBufferLike> = Buffer.from(JSON.stringify(generation), 'utf8');
-    if (serialized.length > generationByteLimit(generation.schemaVersion)) throw new StandaloneError('INDEX_LIMIT');
+    if (serialized.length > generationByteLimit(generation.schemaVersion))
+      throw new StandaloneError('INDEX_LIMIT');
     const target = join(this.dir, 'gen-' + generation.generationId + '.json');
     const existing = await readBounded(target, generationByteLimit(generation.schemaVersion));
     let actual = generation;
@@ -206,8 +277,11 @@ export class GenerationStore {
       // The canonical ID is over source records, not the publication timestamp.
       // Re-adopting an identical committed generation must preserve its original timestamp.
       let parsed: unknown;
-      try { parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(existing)); }
-      catch { throw new StandaloneError('INDEX_CORRUPT'); }
+      try {
+        parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(existing));
+      } catch {
+        throw new StandaloneError('INDEX_CORRUPT');
+      }
       validateGeneration(parsed, this.rootId);
       if (parsed.generationId !== generation.generationId)
         throw new StandaloneError('INDEX_INCOMPATIBLE');
@@ -215,7 +289,9 @@ export class GenerationStore {
       actual = parsed;
     } else await atomicFile(this.dir, basename(target), serialized);
     const pointer: Pointer = {
-      schemaVersion: generation.schemaVersion, rootId: this.rootId, generationId: generation.generationId,
+      schemaVersion: generation.schemaVersion,
+      rootId: this.rootId,
+      generationId: generation.generationId,
       contentSha256: hash(serialized),
     };
     // PREVIOUS is the *last completed* publication's rollback, and must NOT
@@ -226,10 +302,14 @@ export class GenerationStore {
       // generation bytes have become corrupt since the store was loaded.
       await this.generation(this.currentPointer);
       let inFlight: Pointer | null;
-      try { inFlight = await this.readPointer('INFLIGHT_PREVIOUS'); }
-      catch (error) {
-        if (!(error instanceof StandaloneError &&
-          (error.code === 'INDEX_CORRUPT' || error.code === 'INDEX_INCOMPATIBLE'))) throw error;
+      try {
+        inFlight = await this.readPointer('INFLIGHT_PREVIOUS');
+      } catch (error) {
+        if (!(
+          error instanceof StandaloneError &&
+          (error.code === 'INDEX_CORRUPT' || error.code === 'INDEX_INCOMPATIBLE')
+        ))
+          throw error;
         // A malformed derived in-flight pointer is not a usable rollback.
         // Keep the authenticated CURRENT and do not overwrite PREVIOUS.
         inFlight = null;
@@ -239,16 +319,24 @@ export class GenerationStore {
         // finalize PREVIOUS. Only a still-authentic rollback may replace it.
         // A corrupt candidate (e.g. B after recovery of valid A) must not
         // permanently block republishing A or destroy the older PREVIOUS.
-        try { await this.generation(inFlight); }
-        catch (error) {
-          if (!(error instanceof StandaloneError &&
-            (error.code === 'INDEX_CORRUPT' || error.code === 'INDEX_INCOMPATIBLE'))) throw error;
+        try {
+          await this.generation(inFlight);
+        } catch (error) {
+          if (!(
+            error instanceof StandaloneError &&
+            (error.code === 'INDEX_CORRUPT' || error.code === 'INDEX_INCOMPATIBLE')
+          ))
+            throw error;
           inFlight = null;
         }
       }
       if (inFlight && !samePointer(inFlight, this.currentPointer)) {
         let saved: Pointer | null;
-        try { saved = await this.readPointer('PREVIOUS'); } catch { saved = null; }
+        try {
+          saved = await this.readPointer('PREVIOUS');
+        } catch {
+          saved = null;
+        }
         if (!samePointer(saved, inFlight))
           await atomicFile(this.dir, 'PREVIOUS', Buffer.from(JSON.stringify(inFlight)));
       }
@@ -256,10 +344,12 @@ export class GenerationStore {
       // empty slot with the current valid generation, never overwrite an
       // existing PREVIOUS before a later CURRENT is published.
       if (!(await this.readPointer('PREVIOUS')))
-        await atomicFile(this.dir, 'PREVIOUS',
-          Buffer.from(JSON.stringify(this.currentPointer)));
-      await atomicFile(this.dir, 'INFLIGHT_PREVIOUS',
-        Buffer.from(JSON.stringify(this.currentPointer)));
+        await atomicFile(this.dir, 'PREVIOUS', Buffer.from(JSON.stringify(this.currentPointer)));
+      await atomicFile(
+        this.dir,
+        'INFLIGHT_PREVIOUS',
+        Buffer.from(JSON.stringify(this.currentPointer)),
+      );
     }
     // The only cancellable boundary is immediately before the CURRENT rename.
     // Once rename succeeds, both store and engine switch in memory synchronously;
@@ -277,10 +367,16 @@ export class GenerationStore {
       onPublished?.(verified);
     };
     try {
-      await atomicFile(this.dir, 'CURRENT', Buffer.from(JSON.stringify(pointer)), beginPublication, () => {
-        renamed = true;
-        promote(actual);
-      });
+      await atomicFile(
+        this.dir,
+        'CURRENT',
+        Buffer.from(JSON.stringify(pointer)),
+        beginPublication,
+        () => {
+          renamed = true;
+          promote(actual);
+        },
+      );
     } catch (error) {
       if (!renamed) {
         // A rejected rename Promise is NOT proof that the filesystem rename
@@ -314,8 +410,12 @@ export class GenerationStore {
             // owned generation is NOT published; remove it after authentication
             // so a reloaded plugin can safely build its first index. Do not
             // touch preexisting, foreign or ambiguously published generations.
-            if (!this.currentPointer && !existing
-              && error instanceof StandaloneError && error.code === 'CANCELLED') {
+            if (
+              !this.currentPointer &&
+              !existing &&
+              error instanceof StandaloneError &&
+              error.code === 'CANCELLED'
+            ) {
               try {
                 await this.generation(pointer);
                 await unlink(target);
@@ -343,8 +443,7 @@ export class GenerationStore {
     // visible as degraded durability and MUST leave the in-flight slot intact.
     if (this.previousPointer) {
       try {
-        await atomicFile(this.dir, 'PREVIOUS',
-          Buffer.from(JSON.stringify(this.previousPointer)));
+        await atomicFile(this.dir, 'PREVIOUS', Buffer.from(JSON.stringify(this.previousPointer)));
       } catch {
         warning = 'INDEX_DURABILITY_UNCERTAIN';
       }
@@ -354,8 +453,11 @@ export class GenerationStore {
       // Leave unreachable generations for the bounded quota/recovery policy if
       // cleanup fails. Never delete CURRENT, PREVIOUS or any Vault source.
       try {
-        const live = new Set([this.currentPointer!.generationId, this.previousPointer?.generationId,
-          (await this.readPointer('INFLIGHT_PREVIOUS'))?.generationId]);
+        const live = new Set([
+          this.currentPointer!.generationId,
+          this.previousPointer?.generationId,
+          (await this.readPointer('INFLIGHT_PREVIOUS'))?.generationId,
+        ]);
         for (const file of await readdir(this.dir)) {
           const match = /^gen-([0-9a-f]{64})\.json$/.exec(file);
           if (match && !live.has(match[1])) await unlink(join(this.dir, file));
