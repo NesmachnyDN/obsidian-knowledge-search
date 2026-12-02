@@ -19,6 +19,13 @@ export const heading = (root: HTMLElement, name: string): HTMLElement => {
   return section;
 };
 
+export const settingsAlert = (root: HTMLElement): HTMLElement => {
+  const error = root.createEl('p');
+  error.setAttribute('role', 'alert');
+  error.setAttribute('aria-live', 'polite');
+  return error;
+};
+
 // Scope all overrides to OKS. Settings can live in a separate Electron document.
 const layout = `
 .oks-settings-layout [hidden] { display: none !important; }

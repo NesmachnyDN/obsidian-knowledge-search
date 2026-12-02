@@ -1,8 +1,8 @@
-import { Modal, Setting, getLanguage, type App } from 'obsidian';
+import { Setting, type App } from 'obsidian';
 import { preferenceStatus } from './config';
 import { renderConnectionCheck } from './connection-check-ui';
-import { translateSettings, formatSettings } from '../search/settings-i18n';
-import { applySettingsLayout, settingsDisclosure } from '../search/settings-layout';
+import { t, f, settingsDisclosure } from '../search/settings-layout';
+import { SettingsConfirmationModal } from '../search/settings-confirmation-modal';
 import {
   AI_ROLES,
   type AiRole,
@@ -17,10 +17,6 @@ import {
   providerDraft,
   type ProviderDraft,
 } from '../search/settings-draft';
-
-const t = (source: string): string => translateSettings(source, getLanguage());
-const f = (source: string, values: Record<string, string | number>): string =>
-  formatSettings(source, values, getLanguage());
 
 export type AiDrafts = Partial<Record<AiRole, ProviderDraft>>;
 const titles: Record<AiRole, string> = {
@@ -222,26 +218,16 @@ export function renderProviderSettings(
           error.textContent = '';
           if (role === 'embedding' && embeddingSpaceChanged(pref, result.value)) {
             const next = result.value;
-            const confirm = new (class extends Modal {
-              onOpen(): void {
-                applySettingsLayout(this.contentEl);
-                this.contentEl.createEl('h3', { text: t('Embedding space change') });
-                this.contentEl.createEl('p', {
-                  text: t(
-                    'The existing dense generation is not compatible with a new model identity. No automatic rebuild will run. Preserve the previous verified generation until an explicit, staged rebuild is accepted.',
-                  ),
-                });
-                new Setting(this.contentEl)
-                  .addButton((b) => b.setButtonText(t('Cancel')).onClick(() => this.close()))
-                  .addButton((b) =>
-                    b.setButtonText(t('Save preferences only')).onClick(async () => {
-                      this.close();
-                      await persist(next);
-                    }),
-                  );
-              }
-            })(app);
-            confirm.open();
+            new SettingsConfirmationModal(app, {
+              title: 'Embedding space change',
+              description:
+                'The existing dense generation is not compatible with a new model identity. No automatic rebuild will run. Preserve the previous verified generation until an explicit, staged rebuild is accepted.',
+              label: 'Save preferences only',
+              confirm: async (close) => {
+                close();
+                await persist(next);
+              },
+            }).open();
           } else await persist(result.value);
         }),
       )

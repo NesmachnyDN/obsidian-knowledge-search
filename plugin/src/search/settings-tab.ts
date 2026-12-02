@@ -18,15 +18,7 @@ import type { AdvancedHealth, AdvancedConfig } from '../advanced/health';
 import type { IngestionStatus } from '../advanced/manager';
 import type { RetrievalStatus } from '../advanced/retrieval-manager';
 import type { ProbeConfig } from '../controller';
-import {
-  Modal,
-  PluginSettingTab,
-  Setting,
-  Notice,
-  getLanguage,
-  type App,
-  type Plugin,
-} from 'obsidian';
+import { PluginSettingTab, Setting, Notice, getLanguage, type App, type Plugin } from 'obsidian';
 import {
   renderProviderSettings,
   refreshProviderOperationStatus,
@@ -41,8 +33,10 @@ import {
   f,
   st,
   heading,
+  settingsAlert as alert,
 } from './settings-layout';
-import { renderOverview, renderIndexStatus, type BasicResponse } from './settings-status-sections';
+import { renderOverview, type BasicResponse } from './settings-status-sections';
+import { renderIndexMaintenance } from './settings-index-maintenance';
 import {
   advancedDraft,
   ingestionDraft,
@@ -56,13 +50,6 @@ import { validAttachmentSettings, type IngestionConfig, type SearchSettings } fr
 import type { ExtractionConfig } from '../advanced/extraction-protocol';
 import { configuredGraph, parseGraphDraft } from './graph-settings';
 import type { SearchStatus } from './status';
-
-const alert = (root: HTMLElement): HTMLElement => {
-  const error = root.createEl('p');
-  error.setAttribute('role', 'alert');
-  error.setAttribute('aria-live', 'polite');
-  return error;
-};
 
 function draftTextRow(
   form: HTMLElement,
@@ -443,116 +430,20 @@ export class SearchSettingsTab extends PluginSettingTab {
   }
 
   private showIndex(root: HTMLElement): void {
-    const section = renderIndexStatus(root, {
+    renderIndexMaintenance(root, {
+      app: this.app,
       current: () => this.current(),
       searchStatus: () => this.searchStatus?.(),
       lastBasic: () => this.lastBasic?.(),
       retrievalStatus: () => this.retrievalStatus?.(),
+      purge: this.purge,
+      indexActive: this.indexActive,
+      rebuildActive: this.rebuildActive,
+      cancelAdvanced: this.cancelAdvanced,
+      openAdvanced: this.openAdvanced ? () => this.openAdvanced?.() : undefined,
+      redraw: () => this.display(),
+      refreshReadOnly: () => this.refreshReadOnly(),
     });
-    if (this.indexActive && this.rebuildActive && this.cancelAdvanced) {
-      const error = alert(section);
-      const action = async (task: () => Promise<void>): Promise<void> => {
-        try {
-          await task();
-          this.display();
-        } catch {
-          error.textContent = t('Index operation failed or was refused. Check diagnostics.');
-        }
-      };
-      new Setting(section)
-        .setName(t('Legacy document index operations'))
-        .setDesc(
-          t(
-            'Local BGE-M3, active document only. These actions do not rebuild the API dense index. Verified previous generations remain protected by storage contracts.',
-          ),
-        )
-        .addButton((button) =>
-          button
-            .setButtonText(t('Index legacy source'))
-            .setDisabled(!this.current().ingestion.enabled)
-            .onClick(() => action(this.indexActive!)),
-        )
-        .addButton((button) =>
-          button
-            .setButtonText(t('Rebuild legacy source'))
-            .setDisabled(!this.current().ingestion.enabled)
-            .onClick(() => action(this.rebuildActive!)),
-        )
-        .addButton((button) =>
-          button
-            .setButtonText(t('Cancel legacy operation'))
-            .onClick(() => action(this.cancelAdvanced!)),
-        );
-    }
-    if (this.openAdvanced)
-      new Setting(section)
-        .setName(t('Legacy document search'))
-        .setDesc(
-          t(
-            'Local BGE-M3 document search, separate from the API dense / hybrid search in Standalone.',
-          ),
-        )
-        .addButton((button) =>
-          button
-            .setButtonText(t('Open legacy search'))
-            .setDisabled(!this.current().ingestion.enabled)
-            .onClick(() => this.openAdvanced?.()),
-        );
-    this.showPurge(section);
-    new Setting(section)
-      .setName(t('Refresh status'))
-      .setDesc(t('Manually reread existing state; does not trigger indexing or network access.'))
-      .addButton((button) => {
-        button.buttonEl.dataset.oksFocus = 'refresh';
-        return button.setButtonText(t('Refresh')).onClick(() => this.refreshReadOnly());
-      });
-  }
-
-  private showPurge(section: HTMLElement): void {
-    const purge = this.purge;
-    new Setting(section)
-      .setName(t('Delete derived offline index'))
-      .setDesc(
-        t(
-          'Only when offline indexing is disabled. Removes recognized host-private index files, never notes.',
-        ),
-      )
-      .addButton((button) =>
-        button
-          .setButtonText(t('Clear derived files'))
-          .setWarning()
-          .setDisabled(this.current().enabled)
-          .onClick(() => {
-            const confirm = new (class extends Modal {
-              onOpen(): void {
-                applySettingsLayout(this.contentEl);
-                this.contentEl.createEl('h3', { text: t('Confirm derived-index cleanup') });
-                this.contentEl.createEl('p', {
-                  text: t(
-                    'Only recognized host-private index files will be deleted. Original Vault notes will not be touched. Indexing must remain disabled.',
-                  ),
-                });
-                new Setting(this.contentEl)
-                  .addButton((b) => b.setButtonText(t('Cancel')).onClick(() => this.close()))
-                  .addButton((b) =>
-                    b
-                      .setButtonText(t('Delete derived files'))
-                      .setWarning()
-                      .onClick(async () => {
-                        try {
-                          const count = await purge();
-                          new Notice(f('OKS: cleared {count} derived files.', { count }));
-                        } catch {
-                          new Notice(t('OKS: cleanup refused or failed.'));
-                        }
-                        this.close();
-                      }),
-                  );
-              }
-            })(this.app);
-            confirm.open();
-          }),
-      );
   }
 
   private showExpert(root: HTMLElement): void {
