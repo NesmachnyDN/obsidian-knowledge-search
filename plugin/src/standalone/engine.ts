@@ -37,12 +37,11 @@ import {
 } from '../ai/processing-policy';
 import { ProviderFailure, type CallContext } from '../ai/contracts';
 import { captureCallContext, deadlineFailure } from '../ai/active-deadline';
-import { MARKDOWN_PROFILE, type PolicyMetadataProof } from './shared';
+import { type PolicyMetadataProof } from './shared';
 import { verifiedOriginalDigest, type SourceProvider } from './source';
 import type { GenerationStore } from './storage';
 import {
   SegmentedGenerationStore,
-  mixedBlockCount,
   segmentedAttachment,
   segmentedGenerationId,
   type MixedInput,
@@ -79,6 +78,12 @@ import {
   type LocalGraphResult,
 } from './graph-retrieval';
 import { projectEngineState } from './engine-state';
+import {
+  ReconciliationInventory,
+  auditExistingSources,
+  currentProjection,
+  reusableProjection,
+} from './reconciliation-inventory';
 import { collectVerifiedEvidence, finalizeEvidenceHits } from './search-evidence';
 
 function loadedStatus(
@@ -92,19 +97,6 @@ function loadedStatus(
   if (!hasGeneration && error) return 'failed';
   if (loadError || recovered) return 'degraded';
   return hasGeneration ? 'ready' : 'initializing';
-}
-function currentProjection(
-  document: Pick<SourceVersion, 'sourceType' | 'profileId'> | undefined,
-): boolean {
-  return (
-    !!document && (document.sourceType !== 'markdown' || document.profileId === MARKDOWN_PROFILE)
-  );
-}
-function reusableProjection(
-  document: Pick<SourceVersion, 'sourceType' | 'profileId' | 'sha256'> | undefined,
-  digest: string | null,
-): boolean {
-  return !!document && document.sha256 === digest && currentProjection(document);
 }
 export type {
   AttachmentCoverage,
@@ -1120,13 +1112,11 @@ export class StandaloneEngine {
       const beforeHints = await this.provider.versionHints(paths);
       this.requireScope();
       if (this.reconciliationRetired(revision)) return;
-      const live = new Set(paths);
-      const prior = new Map<string, MixedInput>(
-        (this.generation?.documents ?? []).map((doc) => [doc.sourceId, doc as MixedInput]),
+      const draft = new ReconciliationInventory(
+        paths,
+        this.generation?.documents ?? [],
+        unavailable,
       );
-      for (const path of [...prior.keys()]) if (!live.has(path)) prior.delete(path);
-      for (const path of unavailable) if (!live.has(path)) unavailable.delete(path);
-      let blocks = [...prior.values()].reduce((count, doc) => count + mixedBlockCount(doc), 0);
       // A periodic full-content audit must still authenticate every source at
       // the accepted 30-second query-driven boundary.  Reading a multi-GiB real
       // corpus serially made that safety check occupy a large fraction of active
@@ -1134,62 +1124,25 @@ export class StandaloneEngine {
       // Only changed/new sources enter the parse/extraction path below.  This is
       // not sampling: every admitted path is byte-read and compared with its
       // authenticated generation before verifiedAt advances.
-      let fullChanged: Set<string> | null = null,
-        fullUnchanged = 0;
-      if (full && this.generation) {
-        fullChanged = new Set<string>();
-        const auditConcurrency = 4;
-        for (let offset = 0; offset < paths.length; offset += auditConcurrency) {
-          this.requireScope();
-          const batch = paths.slice(offset, offset + auditConcurrency);
-          const observed = await Promise.all(
-            batch.map(async (path) => {
-              this.requireScope();
-              const previous = prior.get(path);
-              try {
-                const bytes = await this.provider.read(path);
-                return { path, previous, digest: hash(bytes), error: null as unknown };
-              } catch (error) {
-                return { path, previous, digest: null, error };
-              }
-            }),
-          );
-          this.requireScope();
-          if (this.reconciliationRetired(revision)) return;
-          for (const item of observed) {
-            if (item.error) {
-              if (!this.attachments || validPath(item.path)) throw item.error;
-              if (item.previous) blocks -= mixedBlockCount(item.previous);
-              prior.delete(item.path);
-              unavailable.add(item.path);
-              continue;
-            }
-            if (!reusableProjection(item.previous, item.digest)) fullChanged.add(item.path);
-            else fullUnchanged++;
-          }
-          // provider.read() is already asynchronous; do not introduce an extra
-          // physical lifecycle yield before the existing parse/publication cuts.
-          this.requireScope();
-          if (this.reconciliationRetired(revision)) return;
-        }
-      }
-      const targets = full
-        ? fullChanged
-          ? [...fullChanged]
-          : paths
-        : paths.filter((path) => {
-            const previous = prior.get(path);
-            return changes.has(path) || !currentProjection(previous);
-          });
+      const audit =
+        full && this.generation
+          ? await auditExistingSources(paths, draft, {
+              provider: this.provider,
+              requireScope: () => this.requireScope(),
+              retired: () => this.reconciliationRetired(revision),
+              attachmentsEnabled: !!this.attachments,
+            })
+          : undefined;
+      if (audit === null || this.reconciliationRetired(revision)) return;
+      const targets = draft.targets(paths, full, changes, audit?.changed);
       // Sources parsed in this run need a second byte check before publication.
       // Reused authenticated versions were already byte-verified above; the
       // before/after version-hint fence detects ordinary concurrent drift, while
       // query-time verification and the periodic full audit preserve stale-hit
       // suppression without rereading the entire corpus for one-source updates.
-      const reverify = new Set<string>();
       for (const path of targets) {
         if (this.reconciliationRetired(revision)) return;
-        const previous = prior.get(path);
+        const previous = draft.previous(path);
         this.requireScope();
         let bytes: Uint8Array;
         try {
@@ -1198,9 +1151,7 @@ export class StandaloneEngine {
           this.requireScope();
           if (!active()) return;
           if (!this.attachments || validPath(path)) throw error;
-          if (previous) blocks -= mixedBlockCount(previous);
-          prior.delete(path);
-          unavailable.add(path);
+          draft.dropUnreadable(path, previous);
           continue;
         }
         this.requireScope();
@@ -1209,7 +1160,7 @@ export class StandaloneEngine {
           this.requireScope();
           continue; // Full audit reuses unchanged, already authenticated documents.
         }
-        if (previous) blocks -= mixedBlockCount(previous);
+        draft.removePreviousBlocks(previous);
         let doc: MixedInput;
         if (validPath(path)) doc = await this.parser.parse(path, bytes, this.provider.rootId);
         else {
@@ -1220,8 +1171,7 @@ export class StandaloneEngine {
           } catch {
             this.requireScope();
             if (!active()) return;
-            prior.delete(path);
-            unavailable.add(path);
+            draft.markUnavailable(path);
             continue;
           }
           if (!active()) return;
@@ -1235,19 +1185,15 @@ export class StandaloneEngine {
         }
         unavailable.delete(path);
         this.requireScope();
-        blocks += mixedBlockCount(doc);
-        if (blocks > (this.attachments ? BOUNDS.practicalBlocks : BOUNDS.markdownBlocks))
-          throw new StandaloneError('INDEX_LIMIT');
-        prior.set(path, doc);
-        reverify.add(path);
+        draft.stage(path, doc, !!this.attachments);
         await this.yieldJob(); // bounded per-source cooperative scheduling
         this.requireScope();
       }
       // Preserve the established physical cancellation/revocation checkpoints
       // for every unchanged source. Reads are concurrent, but lifecycle yields
       // remain source-count equivalent to the serial audit they replace.
-      if (fullChanged)
-        for (let i = 0; i < fullUnchanged; i++) {
+      if (audit)
+        for (let i = 0; i < audit.unchanged; i++) {
           await this.yieldJob();
           this.requireScope();
           if (this.reconciliationRetired(revision)) return;
@@ -1258,8 +1204,8 @@ export class StandaloneEngine {
       // documents were authenticated by the target read (full audit) or by the
       // previous generation (incremental update); the global hint fence below
       // covers detectable drift in every participating source.
-      for (const path of reverify) {
-        const doc = prior.get(path);
+      for (const path of draft.reverify) {
+        const doc = draft.previous(path);
         if (!doc) throw new StandaloneError('SOURCE_CHANGED');
         this.requireScope();
         const bytes = await this.provider.read(path);
@@ -1287,8 +1233,8 @@ export class StandaloneEngine {
       if (this.reconciliationRetired(revision)) return;
       const next = this.segmentedStore
         ? null
-        : makeGeneration(this.provider.rootId, [...prior.values()] as SourceVersion[]);
-      const allowedDocuments = [...prior.values()];
+        : makeGeneration(this.provider.rootId, draft.documents() as SourceVersion[]);
+      const allowedDocuments = draft.documents();
       if (
         this.hardSearchScope &&
         allowedDocuments.some((doc) => !this.hardSearchScope!.allows(doc.sourceId))
