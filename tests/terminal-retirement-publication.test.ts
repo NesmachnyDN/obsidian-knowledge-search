@@ -42,6 +42,40 @@ function fixture(callback:()=>void,hook:()=>void,navigation=false){
   return {c,read,dispatches:()=>dispatches};
 }
 
+type ArtificialRolePin = {
+  kind: 'role';
+  role: 'reranking';
+  revision: number;
+  owner: AbortController;
+  run: () => void;
+  attempted: boolean;
+  failed: boolean;
+};
+type ArtificialLedger = {
+  retirement: { enqueue(pin: ArtificialRolePin): boolean };
+  revision: number;
+};
+function enqueueArtificialRolePins(internal: ArtificialLedger, counts: number[]): void {
+  for (let i = 0; i < 8; i++) {
+    const owner = new AbortController();
+    assert.equal(
+      internal.retirement.enqueue({
+        kind: 'role',
+        role: 'reranking',
+        revision: internal.revision,
+        owner,
+        run: () => {
+          counts[i] = counts[i]! + 1;
+          owner.abort();
+        },
+        attempted: true,
+        failed: true,
+      }),
+      true,
+    );
+  }
+}
+
 for(const route of ['graph','navigation','scoped','reset','source','settings'] as const)
 for(const sourceEvent of ['none','resolve','reject'] as const)
 test('B-02 terminal publication after '+route+' retirement, physical source drain '+sourceEvent,async()=>{
@@ -446,16 +480,11 @@ test('completion protocol publishes standalone '+route+' retirement failure and 
  * reachable through public operations. Test the admission invariant itself. */
 test('concrete reservation counts detached owners and does not spend source capacity',async t=>{
   const f=fixture(()=>{},()=>{}),c=f.c;
-  type Pin={kind:'role';role:'reranking';revision:number;owner:AbortController;run:()=>void;attempted:boolean;failed:boolean};
-  const internal=c as unknown as {retirement:{obligations:Pin[]};revision:number};
+  const internal = c as unknown as ArtificialLedger;
   const counts=Array<number>(8).fill(0);
   t.mock.method(console,'warn',()=>{});
   try{
-    for(let i=0;i<8;i++){
-      const owner=new AbortController();
-      internal.retirement.obligations.push({kind:'role',role:'reranking',revision:internal.revision,owner,
-        run:()=>{counts[i]=counts[i]!+1;owner.abort();},attempted:true,failed:true});
-    }
+    enqueueArtificialRolePins(internal, counts);
     const graphTurn=c.graphSearch(request);
     let graphSettled=false;void graphTurn.then(()=>{graphSettled=true;});
     await tick();assert.equal(graphSettled,true,'capacity denial must settle without invoking the gated graph');
@@ -475,19 +504,14 @@ test('concrete reservation counts detached owners and does not spend source capa
 
 test('defensive concrete transfer overflow retains every already owned abort',async t=>{
   let aborted=0;const f=fixture(()=>{aborted++;},()=>{}),c=f.c;
-  type Pin={kind:'role';role:'reranking';revision:number;owner:AbortController;run:()=>void;attempted:boolean;failed:boolean};
-  const internal=c as unknown as {retirement:{obligations:Pin[]};revision:number};
+  const internal = c as unknown as ArtificialLedger;
   const counts=Array<number>(8).fill(0);
   t.mock.method(console,'warn',()=>{});
   try{
     const pending=c.graphSearch(request);
     // Deliberately violate the admission invariant with synthetic injection.
     // The fallback must fail closed but not discard the ninth existing owner.
-    for(let i=0;i<8;i++){
-      const owner=new AbortController();
-      internal.retirement.obligations.push({kind:'role',role:'reranking',revision:internal.revision,owner,
-        run:()=>{counts[i]=counts[i]!+1;owner.abort();},attempted:true,failed:true});
-    }
+    enqueueArtificialRolePins(internal, counts);
     c.invalidate();assert.equal((await pending).ok,false);
     assert.equal(aborted,1);assert.equal(c.captureSourceAuthority(),null);
     assert.equal(c.control('rebuild').ok,false);
