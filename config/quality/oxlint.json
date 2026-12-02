@@ -8,13 +8,13 @@
   },
   "overrides": [
     {
-      "files": ["plugin/src/**/*.ts"],
+      "files": ["plugin/src/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}"],
       "rules": {
         "eslint/no-restricted-imports": ["warn", {"patterns": ["**/tests/**", "**/benchmarks/**"]}]
       }
     },
     {
-      "files": ["plugin/src/standalone/**/*.ts"],
+      "files": ["plugin/src/standalone/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}"],
       "rules": {
         "eslint/no-restricted-imports": ["warn", {"paths": ["obsidian"], "patterns": ["**/tests/**", "**/benchmarks/**", "../search/**"]}]
       }

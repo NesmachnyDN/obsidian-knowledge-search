@@ -2,6 +2,7 @@
 
 import importlib
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -90,6 +91,28 @@ class QualityRatchetTest(unittest.TestCase):
         self.assertEqual(gate.paths_from_git("engine/a.py\0README.md\0"), ["engine/a.py"])
         with self.assertRaises(ValueError):
             gate.paths_from_git("new-directory/a.ts\0")
+
+    def test_all_supported_extensions_enter_inventory(self):
+        names = [f"scripts/new{suffix}" for suffix in sorted(checks.SUFFIXES)]
+        self.assertEqual(gate.paths_from_git("\0".join(names)), sorted(names))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            for name in names:
+                (root / name).write_text("value = 1\n", encoding="utf-8")
+            self.assertEqual(sorted(checks.source_files(root)), sorted(names))
+        for extension in (".cjs", ".mts", ".cts", ".pyi"):
+            with self.subTest(extension=extension), self.assertRaises(ValueError):
+                gate.paths_from_git("outside/new" + extension)
+
+    def test_over_limit_source_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            with (root / "scripts/large.cjs").open("wb") as stream:
+                stream.truncate(checks.MAX_SOURCE_BYTES + 1)
+            with self.assertRaisesRegex(ValueError, "scanner size limit"):
+                checks.source_files(root)
 
 
 if __name__ == "__main__":

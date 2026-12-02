@@ -13,8 +13,10 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 SOURCE_ROOTS = ("plugin/src", "engine", "scripts", "tests", "benchmarks")
-SUFFIXES = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".py"}
-JS_SUFFIXES = SUFFIXES - {".py"}
+PY_SUFFIXES = {".py", ".pyi"}
+JS_SUFFIXES = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
+SUFFIXES = JS_SUFFIXES | PY_SUFFIXES
+MAX_SOURCE_BYTES = 16_000_000
 SUPPRESSION = re.compile(
     r"(?i)^\s*(?:noqa\b|ruff:\s*noqa\b|fmt:\s*(?:off|skip)\b|"
     r"(?:eslint|oxlint)-(?:disable|ignore)\b|prettier-ignore\b|"
@@ -45,6 +47,8 @@ def source_files(root: Path) -> dict[str, str]:
                 continue
             if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
                 raise ValueError(f"Unsafe source path: {path.relative_to(root)}")
+            if path.stat().st_size > MAX_SOURCE_BYTES:
+                raise ValueError(f"Source exceeds scanner size limit: {path.relative_to(root)}")
             files[path.relative_to(root).as_posix()] = path.read_bytes().decode("utf-8")
     return files
 
@@ -75,7 +79,7 @@ def size_excess(path: str, source: str) -> int:
 
 
 def symbol_sizes(path: str, text: str) -> dict[tuple[str, str], int]:
-    if not path.endswith(".py"):
+    if Path(path).suffix not in PY_SUFFIXES:
         return {}
     result = {}
 
@@ -150,7 +154,7 @@ def clone_pairs(report: dict) -> Counter:
 
 def suppression_lines(path: str, source: str) -> set[int]:
     """Recognize directive comments, not ordinary mentions of lint rules."""
-    if path.endswith(".py"):
+    if Path(path).suffix in PY_SUFFIXES:
         return {
             token.start[0] - 1
             for token in tokenize.generate_tokens(io.StringIO(source).readline)

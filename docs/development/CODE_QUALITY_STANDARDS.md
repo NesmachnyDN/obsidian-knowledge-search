@@ -50,7 +50,7 @@ Existing debt may remain but must not increase per file, symbol, diagnostic or
 clone pair. New/changed lines must match the pinned formatter; reduce old debt
 in separate focused PRs. The gate must fail if a tool, source inventory or base
 is unavailable. Generated build output, installed dependencies and ignored local
-artifacts are not source. New source roots require explicit reviewed admission.
+artifacts are not source. The inventory covers JS/TS module extensions and Python stubs; sources above the scanner size limit fail closed. New source roots require explicit reviewed admission.
 No inline bypass or unreviewed exclusions. Exceptional justified policy changes
 must be scoped, independently reviewed and documented; never relax the gate just
 to make CI green.
@@ -89,7 +89,7 @@ and inspect actual writers before edits. For an inventory without source
 fragments, add `--audit` and redirect to an ignored local artifact. Audit locations
 refer to formatter-normalized code, not necessarily working-tree lines.
 
-CI keeps the existing validation job and all functional/security checks. A green
+The dedicated engineering-quality job runs for PRs to develop and pushes to develop. CI keeps the existing validation job and all functional/security checks. A green
 quality gate is not independent SDD review or a release/operational acceptance.
 
 ## Tool selection and provenance

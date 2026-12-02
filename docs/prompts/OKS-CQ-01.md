@@ -7,7 +7,7 @@ References: AGENTS, SECURITY, SDD, ADR-0023/0024/0025/0027, SPEC/ARCHITECTURE/RO
 
 Deliver a reproducible repository-wide source inventory, pinned developer-only
 format/lint/clone tooling, exact-base non-regression check, deterministic
-contract tests and CI integration with the existing validation job. Use the same
+contract tests and a dedicated CI quality job alongside existing validation. Use the same
 tools/configuration on base and candidate; no editable waiver ledger. Validate
 source scope and tool failures. Do not permit new violations or inline bypasses.
 Record measured baseline and limitations, tool/license rationale, commands and

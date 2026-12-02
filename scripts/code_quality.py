@@ -16,6 +16,7 @@ from pathlib import Path
 
 from quality_checks import (
     JS_SUFFIXES,
+    PY_SUFFIXES,
     SOURCE_ROOTS,
     SUFFIXES,
     audit_report,
@@ -119,7 +120,7 @@ def lint(root: Path, sources: dict[str, str], ruff: str) -> dict:
     shutil.copyfile(ROOT / "tsconfig.json", root / "tsconfig.json")
     shutil.copyfile(CONFIG / "ruff.toml", root / ".ruff.toml")
     js = [path for path in sources if Path(path).suffix in JS_SUFFIXES]
-    py = [path for path in sources if path.endswith(".py")]
+    py = [path for path in sources if Path(path).suffix in PY_SUFFIXES]
     ox = json.loads(
         run(
             [
@@ -150,7 +151,7 @@ def lint(root: Path, sources: dict[str, str], ruff: str) -> dict:
 
 def format_snapshot(root: Path, sources: dict[str, str], ruff: str) -> dict[str, str]:
     js = [path for path in sources if Path(path).suffix in JS_SUFFIXES]
-    py = [path for path in sources if path.endswith(".py")]
+    py = [path for path in sources if Path(path).suffix in PY_SUFFIXES]
     run(
         [
             npm_tool("prettier"),
@@ -173,7 +174,9 @@ def clones(root: Path, output: Path, baseline: Path, create: bool) -> dict:
         npm_tool("jscpd"),
         ".",
         "--pattern",
-        "**/*.{ts,tsx,js,jsx,mjs,py}",
+        "**/*.{" + ",".join(sorted(suffix[1:] for suffix in SUFFIXES)) + "}",
+        "--formats-exts",
+        "typescript:ts,mts,cts;javascript:js,mjs,cjs;python:py,pyi",
         "--format",
         "typescript,tsx,javascript,jsx,python",
         "--max-size",

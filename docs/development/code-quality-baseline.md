@@ -55,7 +55,7 @@ Vault content.
 ## Bounded continuation (independent review for each PR)
 
 1. CQ-01–03: establish and independently accept the standards, baseline and
-   deterministic quality gate; require the validation job on develop.
+   deterministic quality gate; require the dedicated engineering-quality job on develop.
 2. CQ-04: triage the 60 runtime pairs by owner/contract and exact evidence.
    Separate justified repeated declarations/localization from real duplication.
    Converge proven shared behavior with characterization tests, not generic
