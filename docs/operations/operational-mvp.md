@@ -126,3 +126,9 @@ These recovery paths do not fetch external targets, execute embedded content, al
 ## Operational limitations
 
 The accepted practical profile claims only formats and extraction coverage proven by its exact acceptance evidence. OCR, embedded objects, formulas evaluated at runtime, image semantics and unaccepted platform profiles are not implied. Partial extraction and typed unsupported/unavailable states remain visible. Exact support and measured resource/latency figures belong to the acceptance report for the exact release candidate, not to this stable procedure.
+
+### Markdown Properties compatibility update
+
+The Basic local-search Markdown projection admits indentationless flat YAML lists and bounded nonempty folded scalar continuations emitted by Obsidian. The stricter original-source processing-policy and graph completeness checks remain unchanged; Basic metadata recognition is not authorization for AI processing or external transfer. Existing Markdown v1 projections are refreshed once as v2 during reconciliation, while compatible attachment descriptors and extraction cache entries are reused. Subsequent unchanged restarts must retain the new generation without re-extraction.
+
+Basic scalar resolution recognizes YAML 1.2 core boolean/null and finite numeric spellings in the supported flat subset. Ambiguous legacy leading-zero integers, nonfinite values and unsafe integers are rejected rather than silently converted to strings. Quoted values remain strings. The original strict processing-policy grammar is unchanged.
