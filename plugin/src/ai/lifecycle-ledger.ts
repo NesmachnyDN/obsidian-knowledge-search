@@ -4,6 +4,7 @@ import { renameSync } from 'node:fs';
 import { lstat, opendir, realpath, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { BoundedVaultReader, privateIndexPath } from '../standalone/source';
+import { sameLifecycleProof, type DescriptorLifecycleProof } from '../standalone/source-proof';
 import { hash, isDigest, StandaloneError, validPath } from '../standalone/contracts';
 import { canonical } from '../advanced/protocol';
 import { withPrivateDerivedDirectory } from '../advanced/private-directory';
@@ -11,7 +12,6 @@ import { parseCanonical, persist, strictFile, syncDirectory } from '../advanced/
 import { LifecycleLock, ledgerUnavailable as bad, lifecycleLockName } from './lifecycle-lock';
 import { immutableLedgerSnapshot, MAX_LEDGER_BYTES, validateLedgerAnchor, validateLedgerSnapshot,
   type LedgerAnchor, type LedgerEntry, type LedgerSnapshot } from './lifecycle-ledger-schema';
-import type { DescriptorLifecycleProof } from '../standalone/source';
 
 const CURRENT='CURRENT',snapshotName=/^[a-f0-9]{64}\.json$/,stageName=/^\.stage-[a-f0-9-]{36}$/;
 const MAX_ANCHOR_BYTES=2048,MAX_ARTIFACTS=8;
@@ -53,11 +53,6 @@ export class LifecycleLedgerStateError extends StandaloneError {
 const invalidState=(reason:LifecycleLedgerStateError['reason']):never=>{throw new LifecycleLedgerStateError(reason);};
 const snapshotFile=(digest:string)=>digest+'.json';
 
-function sameProof(a:DescriptorLifecycleProof,b:DescriptorLifecycleProof):boolean {
-  return a.stableIdentity===b.stableIdentity&&a.version.rootId===b.version.rootId
-    &&a.version.sourceId===b.version.sourceId&&a.version.sha256===b.version.sha256
-    &&a.version.versionId===b.version.versionId;
-}
 function copyProof(p:DescriptorLifecycleProof):DescriptorLifecycleProof {
   return Object.freeze({stableIdentity:p.stableIdentity,version:Object.freeze({...p.version})});
 }
@@ -99,7 +94,7 @@ function applyLiveTransition(snapshot:LedgerSnapshot,delta:LiveTransitionDelta,r
     replace(Object.freeze({...next,proof:copyProof(next.proof)}));
   }else{
     const prior=delta.prior,old=entries.get(prior.version.sourceId);
-    if(!admitted(old)||!sameProof(old.proof,prior))return bad();
+    if (!admitted(old) || !sameLifecycleProof(old.proof, prior)) return bad();
     if(delta.kind==='delete')replace(Object.freeze({sourceId:prior.version.sourceId,state:'deleted'}));
     else {
       const next=delta.next,samePath=next.version.sourceId===prior.version.sourceId;
