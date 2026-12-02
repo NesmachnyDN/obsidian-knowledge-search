@@ -17,7 +17,7 @@ import {
   type SourceVersion,
 } from './contracts';
 import type { AttachmentPort } from './attachment-port';
-import { attachmentRoute, type AttachmentAuthority } from './attachment-extraction';
+import type { AttachmentAuthority } from './attachment-extraction';
 import {
   collectAttachmentCards,
   filterAttachmentCards,
@@ -79,6 +79,8 @@ import {
   type LocalGraphLease,
   type LocalGraphResult,
 } from './graph-retrieval';
+import { assembleEvidenceHit, markdownEvidenceExcerpt } from './evidence-projection';
+import { projectEngineState } from './engine-state';
 
 function loadedStatus(
   excluded: boolean,
@@ -111,12 +113,7 @@ export type {
   SelectedCorpus,
   ChatScopeLease,
 } from './engine-contracts';
-import type {
-  AttachmentCoverage,
-  EngineState,
-  SelectedCorpus,
-  ChatScopeLease,
-} from './engine-contracts';
+import type { EngineState, SelectedCorpus, ChatScopeLease } from './engine-contracts';
 
 // Query-driven bounded audit; no recurring timer or hidden background scanner.
 // Every search checks the complete path catalog and lstat-based version hints.
@@ -240,60 +237,21 @@ export class StandaloneEngine {
     this.graphRevision++;
     this.graphCache = null;
   }
-  private attachmentCoverage(): AttachmentCoverage {
-    const counts = () => ({
-      ok: 0,
-      partial: 0,
-      empty: 0,
-      failed: 0,
-      unsupported: 0,
-      unavailable: 0,
-    });
-    const result: AttachmentCoverage = {
-      pdf: counts(),
-      docx: counts(),
-      xlsx: counts(),
-      pptx: counts(),
-      archimate: counts(),
-      csv: counts(),
-      txt: counts(),
-      ocr: 'unavailable',
-    };
-    for (const doc of this.generation?.documents ?? []) {
-      if (doc.sourceType !== 'markdown') result[doc.sourceType][doc.extractionStatus]++;
-    }
-    if (!this.scopeRetired)
-      for (const path of this.unavailableAttachments) {
-        const format = attachmentRoute(path)?.sourceType;
-        if (!format) continue;
-        result[format].unavailable++;
-      }
-    return result;
-  }
   private recordState(status: EngineState['status'], error: string | null): void {
     if (this.scopeRetired) {
       status = 'unavailable';
       error = 'SEARCH_SCOPE_INVALID';
     }
     if (status !== 'ready') this.retireGraph();
-    this.state = {
+    this.state = projectEngineState({
       status,
       error,
       maintenanceWarning: this.maintenanceWarning,
-      generationId: this.generation?.generationId ?? null,
-      sources: this.generation?.documents.length ?? 0,
-      records:
-        this.generation?.documents.reduce(
-          (n, d) =>
-            n +
-            (segmentedAttachment(d)
-              ? d.blockCount
-              : d.blocks.filter((b) => b.terms.length > 0).length),
-          0,
-        ) ?? 0,
+      generation: this.generation,
       busy: this.work !== null,
-      ...(this.attachments ? { attachmentCoverage: this.attachmentCoverage() } : {}),
-    };
+      scopeRetired: this.scopeRetired,
+      unavailableAttachments: this.attachments ? this.unavailableAttachments : undefined,
+    });
   }
   /** Reuse the source owner's immutable predicate, including for recovered data. */
   private generationAllowed(generation: IndexGeneration | SegmentedGeneration): boolean {
@@ -1943,58 +1901,42 @@ export class StandaloneEngine {
             cardRefs.set(row.doc.sourceId, cards);
           }
           if (cardFilter && !cards.refs.length) continue;
-          hits.push({
-            sourceId: row.doc.sourceId,
-            sourceSha256: row.doc.sha256,
-            originalExcerpt: row.block.originalText,
-            sourceLocators: [structuredClone(loc)],
-            rank: hits.length + 1,
-            lexicalRank: hits.length + 1,
-            retrievalMode: 'lexical',
-            indexGenerationId: gen.generationId,
-            score: row.score,
-            headings: [...row.block.headings],
-            wikiLinks: [],
-            properties: [],
-            attachmentStatus: row.doc.extractionStatus,
-            sourceFormat: row.doc.sourceType,
-            linkedCards: structuredClone(cards.refs),
-            linkedCardsOmitted: cards.omitted,
-          });
+          hits.push(
+            assembleEvidenceHit({
+              sourceId: row.doc.sourceId,
+              sourceSha256: row.doc.sha256,
+              originalExcerpt: row.block.originalText,
+              locator: loc,
+              rank: hits.length + 1,
+              indexGenerationId: gen.generationId,
+              score: row.score,
+              headings: row.block.headings,
+              wikiLinks: [],
+              properties: [],
+              attachment: {
+                status: row.doc.extractionStatus,
+                format: row.doc.sourceType,
+                linkedCards: cards.refs,
+                linkedCardsOmitted: cards.omitted,
+              },
+            }),
+          );
           if (hits.length >= req.limit) break;
           continue;
         }
-        const excerptBytes = bytes.subarray(loc.byteStart, loc.byteEnd);
-        const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-        const original = new TextDecoder('utf-8', { fatal: true }).decode(excerptBytes);
-        const prefix = text.slice(
-          0,
-          Buffer.from(bytes).subarray(0, loc.byteStart).toString('utf8').length,
-        );
-        const line = prefix.split(/\r\n|\r|\n/).length;
-        if (
-          original !== row.block.originalText ||
-          line !== loc.lineStart ||
-          [...prefix].length !== loc.charStart ||
-          [...original].length !== loc.charEnd - loc.charStart ||
-          loc.lineEnd !== loc.lineStart
-        ) {
-          throw new StandaloneError('EVIDENCE_INCOMPLETE');
-        }
-        const hit: EvidenceHit = {
+        const original = markdownEvidenceExcerpt(bytes, loc, row.block.originalText);
+        const hit = assembleEvidenceHit({
           sourceId: row.doc.sourceId,
           sourceSha256: row.doc.sha256,
           originalExcerpt: original,
-          sourceLocators: [{ ...loc }],
+          locator: loc,
           rank: hits.length + 1,
-          lexicalRank: hits.length + 1,
-          retrievalMode: 'lexical',
           indexGenerationId: gen.generationId,
           score: row.score,
-          headings: range ? [] : [...row.block.headings],
-          wikiLinks: [...row.block.wikiLinks],
-          properties: range ? [] : structuredClone(row.doc.properties),
-        };
+          headings: range ? [] : row.block.headings,
+          wikiLinks: row.block.wikiLinks,
+          properties: range ? [] : row.doc.properties,
+        });
         if (range) {
           if (hit.sourceId !== range.sourceId || !containsLocator(range, loc))
             throw new StandaloneError('EVIDENCE_INCOMPLETE');
