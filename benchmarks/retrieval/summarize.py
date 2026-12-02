@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import argparse
-from hashlib import sha256
 import json
-from pathlib import Path
 import sys
+from hashlib import sha256
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from benchmarks.corpus_v1 import ROOT as CORPUS, validate
+from benchmarks.corpus_v1 import ROOT as CORPUS
+from benchmarks.corpus_v1 import validate
 from benchmarks.lexical_metrics import summarize
 
 MODES = ("lexical", "dense", "hybrid")

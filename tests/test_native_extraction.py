@@ -78,8 +78,9 @@ class NativeBoundaryTests(unittest.TestCase):
                 reader.close()
 
     def test_model_artifact_validation(self):
-        from engine.model_artifacts import verify_artifacts, verify_file
         from hashlib import sha256
+
+        from engine.model_artifacts import verify_artifacts, verify_file
 
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

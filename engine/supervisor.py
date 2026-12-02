@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
+import secrets
 import selectors
 import signal
 import subprocess
 import sys
 import threading
 import time
-import secrets
+from pathlib import Path
 
 from engine.persistent import LIMIT, decode, encode, handle
 from engine.probe import exact

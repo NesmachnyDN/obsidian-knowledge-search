@@ -3,12 +3,12 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import resource
 import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from engine.extraction import DOCX, OCR, PDF, extract
@@ -41,8 +41,9 @@ def distance(a, b):
 
 def alternatives(name, data):
     if name.endswith(".docx"):
-        from docx import Document
         from io import BytesIO
+
+        from docx import Document
 
         d = Document(BytesIO(data))
         parts = [p.text for p in d.paragraphs]

@@ -1,10 +1,10 @@
 """Explicit local Tesseract OCR profile; no inferred PDF byte locators."""
 
 import csv
-from io import BytesIO, StringIO
-from pathlib import Path
 import re
 import subprocess
+from io import BytesIO, StringIO
+from pathlib import Path
 
 from engine.document import NativeAnchor, NativeLocation, ParsedBlock, ParsedDocument
 

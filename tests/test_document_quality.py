@@ -1,8 +1,8 @@
 """Synthetic-only canonical extraction and lexical baseline behavior."""
 
 import dataclasses
-import tempfile
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 

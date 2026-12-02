@@ -7,10 +7,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmarks.multiformat.practical_format_fixtures import (
-    documents,
     archive,
-    workbook_parts,
+    documents,
     presentation_parts,
+    workbook_parts,
 )
 from engine.advanced_protocol import project_bound_document
 from engine.document_profiles import PRACTICAL_PROFILES

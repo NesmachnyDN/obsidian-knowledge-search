@@ -10,8 +10,8 @@ from zipfile import ZipFile
 from benchmarks.multiformat.practical_format_fixtures import archive, presentation_parts
 from engine.extraction import (
     DOCX_OPERATIONAL_LIMITS,
-    PDF_OPERATIONAL_LIMITS,
     PDF_NATIVE_MAX_PAGE_POINTS,
+    PDF_OPERATIONAL_LIMITS,
     _docx_external_is_sanitizable,
     _docx_preflight,
     _docx_relationship_is_inert,

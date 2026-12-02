@@ -15,9 +15,9 @@ from engine.chunking import (
     Chunk,
     ChunkPolicy,
     SourceSlice,
-    make_chunk,
     _tail_overlap,
     _validate_document,
+    make_chunk,
 )
 from engine.document import ParsedBlock, ParsedDocument
 from engine.token_budget import ExactTokenizer

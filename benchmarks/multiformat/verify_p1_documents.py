@@ -4,10 +4,10 @@ Not a candidate extraction benchmark or a runtime acceptance test.
 Run explicitly in the existing pinned synthetic fixture environment.
 """
 
+import json
 from hashlib import sha256
 from importlib.metadata import version
 from io import BytesIO
-import json
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont

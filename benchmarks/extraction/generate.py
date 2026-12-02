@@ -1,18 +1,18 @@
 """Regenerate purely synthetic fixtures, independently of extraction."""
 
+import json
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
-import json
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from docx import Document
 from PIL import Image, ImageDraw, ImageFont
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
-from reportlab.lib.utils import ImageReader
 
 ROOT = Path(__file__).resolve().parent
 FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")

@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
 import json
-from pathlib import Path
 import sys
 import unittest
+from hashlib import sha256
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from benchmarks.corpus_v1 import ROOT as CORPUS, validate
+from benchmarks.corpus_v1 import ROOT as CORPUS
+from benchmarks.corpus_v1 import validate
 from benchmarks.lexical_metrics import summarize
 
 ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "retrieval"

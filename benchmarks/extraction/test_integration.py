@@ -1,12 +1,12 @@
 """Run actual optional extraction dependency integration tests offline."""
 
 import hashlib
-from io import BytesIO
-from pathlib import Path
 import socket
 import sys
 import tempfile
 import unittest
+from io import BytesIO
+from pathlib import Path
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -58,6 +58,7 @@ class ExtractionIntegration(unittest.TestCase):
 
     def test_native_list_marker_and_clause_label_conflict(self):
         from docling_core.types.doc import DoclingDocument
+
         from engine.native_document import map_document
 
         doc = DoclingDocument(name="synthetic")
@@ -77,6 +78,7 @@ class ExtractionIntegration(unittest.TestCase):
 
     def test_structured_pdf_missing_page_location_is_partial(self):
         from docling_core.types.doc import DocItemLabel, DoclingDocument
+
         from engine.native_document import map_document
 
         document = DoclingDocument(name="synthetic")
@@ -90,8 +92,10 @@ class ExtractionIntegration(unittest.TestCase):
         self.assertFalse(parsed.blocks[0].native.locations)
 
     def test_blank_scanned_pdf_is_empty_not_failed(self):
-        from pypdf import PdfWriter
         from unittest.mock import patch
+
+        from pypdf import PdfWriter
+
         from engine.extraction import OCR
 
         output = BytesIO()
@@ -150,8 +154,9 @@ class ExtractionIntegration(unittest.TestCase):
                 reader.close()
 
     def test_archive_expansion_and_pdf_page_bounds(self):
-        from pypdf import PdfWriter
         from zipfile import ZIP_DEFLATED
+
+        from pypdf import PdfWriter
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

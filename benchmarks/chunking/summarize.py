@@ -1,11 +1,12 @@
 """Deterministically split the full guarded benchmark into reviewable evidence files."""
 
 from __future__ import annotations
+
 import argparse
-from hashlib import sha256
 import json
-from pathlib import Path
 import statistics
+from hashlib import sha256
+from pathlib import Path
 
 
 def summarize(raw: dict, cases: list[dict], case_sha256: str):

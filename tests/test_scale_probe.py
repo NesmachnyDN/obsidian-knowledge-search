@@ -1,24 +1,24 @@
+import unittest
 from dataclasses import replace
 from hashlib import sha256
-import unittest
 
-from engine.document_limits import SCOPED_READER_HARD_MAX, source_bytes
-from engine.extraction import (
-    DOCX,
-    OCR,
-    PDF,
-    PILOT_LIMITS,
-    SCALE_EXPERIMENT_V1,
-    DOCX_OPERATIONAL_LIMITS,
-    PDF_OPERATIONAL_LIMITS,
-    extract_verified,
-    _docx_relationship_is_inert,
-)
-from engine.practical_ooxml import MAX_ENTRIES, MAX_EXPANDED
-from engine.scope import Source
 from benchmarks.multiformat.scale_fixtures import CASES, rows
 from benchmarks.multiformat.scale_probe import score
 from engine.document import NativeAnchor, NativeLocation, ParsedBlock, ParsedDocument
+from engine.document_limits import SCOPED_READER_HARD_MAX, source_bytes
+from engine.extraction import (
+    DOCX,
+    DOCX_OPERATIONAL_LIMITS,
+    OCR,
+    PDF,
+    PDF_OPERATIONAL_LIMITS,
+    PILOT_LIMITS,
+    SCALE_EXPERIMENT_V1,
+    _docx_relationship_is_inert,
+    extract_verified,
+)
+from engine.practical_ooxml import MAX_ENTRIES, MAX_EXPANDED
+from engine.scope import Source
 
 
 class ScaleProbeTest(unittest.TestCase):

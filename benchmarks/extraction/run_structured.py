@@ -1,22 +1,22 @@
 """Run one structured extraction case in a bounded, offline process."""
 
 import argparse
-from contextlib import redirect_stdout
 import hashlib
 import json
 import os
-from pathlib import Path
 import resource
 import socket
 import sys
 import time
+from contextlib import redirect_stdout
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from benchmarks.extraction.run import evaluate
+from benchmarks.extraction.structural_oracle import ORACLE, score_layout
 from engine.extraction import STRUCTURED_PDF, STRUCTURED_SCAN, extract
 from engine.model_artifacts import MANIFEST
 from engine.scope import ScopedReader
-from benchmarks.extraction.run import evaluate
-from benchmarks.extraction.structural_oracle import ORACLE, score_layout
 
 ROOT = Path(__file__).resolve().parent
 

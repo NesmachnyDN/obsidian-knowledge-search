@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmarks.corpus_v1 import ROOT, read_json, sha, validate
 from benchmarks.lexical_metrics import score, summarize
-from engine.lexical import LexicalIndex, MAX_RESULTS
+from engine.lexical import MAX_RESULTS, LexicalIndex
 from engine.markdown import read_markdown
 from engine.scope import ScopedReader
 

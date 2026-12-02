@@ -7,13 +7,13 @@ candidate may be passed as a successful production model.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from datetime import date
-from hashlib import sha256
 import json
 import math
 import re
 import sqlite3
+from dataclasses import asdict, dataclass
+from datetime import date
+from hashlib import sha256
 from typing import Literal
 
 from engine.document import ParsedBlock, ParsedDocument
@@ -22,7 +22,7 @@ from engine.embedding import (
     OfflineDenseReference,
     validate_dense_vector,
 )
-from engine.lexical import LexicalIndex, MAX_QUERY_BYTES, MAX_RESULTS, searchable_blocks
+from engine.lexical import MAX_QUERY_BYTES, MAX_RESULTS, LexicalIndex, searchable_blocks
 from engine.scope import ScopedReader
 
 Mode = Literal["lexical", "dense", "hybrid"]

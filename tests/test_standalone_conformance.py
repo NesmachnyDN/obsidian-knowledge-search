@@ -1,13 +1,13 @@
-import json
 import hashlib
+import json
 import pathlib
-import unittest
 import sys
+import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from engine.markdown import parse_markdown
-from engine.retrieval import parse_typed_properties, RetrievalError
+from engine.retrieval import RetrievalError, parse_typed_properties
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FIXTURE = json.loads((ROOT / "contracts/fixtures/standalone-v2.json").read_text(encoding="utf-8"))

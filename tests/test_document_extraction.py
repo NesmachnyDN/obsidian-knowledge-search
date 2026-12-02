@@ -1,12 +1,12 @@
 """Extraction-only contract; synthetic sources and controlled parser boundary."""
 
 import hashlib
+import io
 import pathlib
 import sys
 import tempfile
 import time
 import unittest
-import io
 from types import SimpleNamespace
 from unittest.mock import patch
 

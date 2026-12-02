@@ -1,17 +1,17 @@
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine.persistent import LIMIT, decode, encode, handle
-from engine.supervisor import Supervisor, WORKER
-from engine.resources import Budget, Job, MIB, PROPERTIES, admit, command, verify_limits
+from engine.resources import MIB, PROPERTIES, Budget, Job, admit, command, verify_limits
+from engine.supervisor import WORKER, Supervisor
 
 
 class RuntimeTests(unittest.TestCase):

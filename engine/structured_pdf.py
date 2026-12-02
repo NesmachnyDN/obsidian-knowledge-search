@@ -1,8 +1,8 @@
 """Explicit CPU-only native layout/table pipeline; no model provisioning."""
 
-from pathlib import Path
 import os
 import socket
+from pathlib import Path
 
 from engine.model_artifacts import verify_artifacts, verify_file
 

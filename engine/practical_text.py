@@ -1,10 +1,10 @@
 """Deterministic bounded text and CSV adapters; no spreadsheet interpretation."""
 
 import csv
-from io import StringIO
 import re
+from io import StringIO
 
-from engine.practical_common import Evidence, FormatError, MAX_COLUMNS, MAX_FIELD, MAX_ROWS
+from engine.practical_common import MAX_COLUMNS, MAX_FIELD, MAX_ROWS, Evidence, FormatError
 
 
 def decode_text(data: bytes, *, allow_form_feed: bool = False) -> str:

@@ -1,15 +1,15 @@
 """OKS-05C production v3 canonical contract + local trust boundary regressions."""
 
 import base64
-from dataclasses import replace
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))

@@ -3,7 +3,7 @@
 import re
 from xml.etree import ElementTree as ET
 
-from engine.practical_common import Evidence, FormatError, MAX_COLUMNS, MAX_ROWS, namespace
+from engine.practical_common import MAX_COLUMNS, MAX_ROWS, Evidence, FormatError, namespace
 from engine.practical_ooxml import Package, relationship_id, tag
 
 SHEET_NS = (

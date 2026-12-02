@@ -8,7 +8,6 @@ import hashlib
 import hmac
 import json
 import multiprocessing
-from pathlib import Path
 import platform
 import secrets
 import socket
@@ -18,11 +17,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from engine.storage import Store
 from engine.persistent import LIMIT, decode, encode, handle
-from engine.supervisor import Supervisor, WORKER
+from engine.storage import Store
+from engine.supervisor import WORKER, Supervisor
 
 COUNT = 20
 IDENTITY = dict(

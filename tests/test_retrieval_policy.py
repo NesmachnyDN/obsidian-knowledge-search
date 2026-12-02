@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from pathlib import Path
 import sys
 import unittest
+from dataclasses import replace
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmarks.retrieval.chunk_policy_run import (
+    MAX_TOKENS,
+    POLICIES,
     decode_line_key,
     line_anchors,
     line_key,
-    POLICIES,
-    MAX_TOKENS,
 )
-from engine.chunking import ChunkPolicy, plan_chunks, coverage_report
+from engine.chunking import ChunkPolicy, coverage_report, plan_chunks
 from engine.markdown import parse_markdown
 
 

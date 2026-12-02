@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import contextlib
 import os
-from pathlib import Path
 import socket
 import sys
 import time
+from pathlib import Path
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -85,12 +85,12 @@ def ingest(value: dict) -> dict:
         now = time.time_ns() // 1_000_000
         if not now < deadline <= now + 120_000:
             raise TimeoutError("invalid deadline window")
-        from engine.scope import ScopedReader
+        from engine.chunking import ChunkPolicy, coverage_report, plan_chunks
         from engine.document import ParsedDocument
-        from engine.token_budget import ExactTokenizer, TokenBudgetError
-        from engine.chunking import ChunkPolicy, plan_chunks, coverage_report
         from engine.extraction import extract_verified
         from engine.markdown import parse_markdown
+        from engine.scope import ScopedReader
+        from engine.token_budget import ExactTokenizer, TokenBudgetError
 
         root = Path(req["rootPath"])
         reader = ScopedReader(root)

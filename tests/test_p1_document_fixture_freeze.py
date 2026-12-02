@@ -1,12 +1,12 @@
 """Verify frozen synthetic originals and oracle, not parser acceptance."""
 
+import json
+import unittest
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile, BadZipFile
-import json
-import unittest
+from zipfile import BadZipFile, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "multiformat"
 FIXTURES = ROOT / "fixtures-p1-documents"

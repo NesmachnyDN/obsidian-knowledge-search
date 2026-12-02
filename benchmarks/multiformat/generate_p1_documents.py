@@ -1,10 +1,10 @@
 """Generate inert P1 document fixtures; independent of candidate extractors."""
 
+import json
 from argparse import ArgumentParser
 from hashlib import sha256
 from importlib.metadata import version
 from io import BytesIO
-import json
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 

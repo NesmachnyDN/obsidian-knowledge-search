@@ -1,13 +1,13 @@
 """Bounded read-only OPC package admission shared by XLSX and PPTX."""
 
+import stat
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import PurePosixPath
-import stat
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-from engine.practical_common import FormatError, MAX_XML_DEPTH, MAX_XML_NODES, xml
+from engine.practical_common import MAX_XML_DEPTH, MAX_XML_NODES, FormatError, xml
 
 MAX_ENTRIES = 1024
 MAX_EXPANDED = 128 * 1024 * 1024

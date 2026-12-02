@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
 import json
 import math
 import os
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from hashlib import sha256
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -24,6 +24,8 @@ from engine.embedding import (
 )
 from scripts.run_embedding_bounded import (
     run as guarded_runner,
+)
+from scripts.run_embedding_bounded import (
     validate_cancel_ready,
 )
 from scripts.run_embedding_recovery import exercise as recovery_runner

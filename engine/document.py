@@ -1,7 +1,7 @@
 """Neutral source blocks; original evidence is distinct from derived metadata."""
 
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 from typing import Literal
 
 

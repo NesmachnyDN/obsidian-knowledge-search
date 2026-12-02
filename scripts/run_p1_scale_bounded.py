@@ -5,17 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from benchmarks.multiformat.run_p1_experiment import MAX_RESPONSE, committed_bytes
 from benchmarks.multiformat.scale_fixtures import CASES, NEGATIVES
 from engine.resources import admit, available
-from scripts.run_p1_bounded import BUDGET, ensure_idle, scope_active, UNIT
-from benchmarks.multiformat.run_p1_experiment import MAX_RESPONSE, committed_bytes
+from scripts.run_p1_bounded import BUDGET, UNIT, ensure_idle, scope_active
 
 ROOT = Path(__file__).resolve().parents[1]
 

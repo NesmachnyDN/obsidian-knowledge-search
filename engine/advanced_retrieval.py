@@ -7,12 +7,12 @@ records in the Obsidian adapter, never generated or guessed by this worker.
 
 from __future__ import annotations
 
-from dataclasses import asdict
 import math
-from pathlib import Path
 import re
 import sys
 import time
+from dataclasses import asdict
+from pathlib import Path
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -113,9 +113,9 @@ def embed(v: dict) -> dict:
         if not now < deadline <= now + 120_000:
             return response(nonce, "failed", error="MODEL_TIMEOUT")
         from engine.embedding import (
-            OfflineDenseReference,
-            EmbeddingUnavailable,
             ADVANCED_MAX_TOKENS,
+            EmbeddingUnavailable,
+            OfflineDenseReference,
         )
         from engine.token_budget import ExactTokenizer
 

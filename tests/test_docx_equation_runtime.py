@@ -15,6 +15,7 @@ class DocxEquationRuntimeTests(unittest.TestCase):
     def test_omml_equation_does_not_fail_conversion(self):
         from docx import Document
         from docx.oxml import OxmlElement
+
         from engine.extraction import DOCX, extract
         from engine.scope import ScopedReader
 

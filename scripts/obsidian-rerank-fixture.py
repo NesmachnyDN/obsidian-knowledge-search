@@ -1,11 +1,11 @@
 """Deterministic protocol fixture only; never a model or production endpoint."""
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import sys
 import time
-from threading import Lock
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Lock
 
 
 class Fixture(BaseHTTPRequestHandler):

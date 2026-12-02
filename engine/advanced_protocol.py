@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import date
-from decimal import Decimal
 import hashlib
 import json
 import math
 import re
+from datetime import date
+from decimal import Decimal
 from typing import Any
 
 from engine.document_profiles import PRACTICAL_PROFILES

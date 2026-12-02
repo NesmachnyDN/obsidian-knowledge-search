@@ -1,14 +1,14 @@
 """Bounded local-only source adapters for P1.3b; one canonical evidence route."""
 
+import csv
 from collections.abc import Callable
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile
-import csv
 
 from engine.document import ParsedDocument
+from engine.document_limits import source_bytes
 from engine.document_profiles import PRACTICAL_PROFILES
 from engine.practical_archimate import archimate
-from engine.document_limits import source_bytes
 from engine.practical_common import Evidence, FormatError
 from engine.practical_pptx import pptx
 from engine.practical_text import csv_text, plain_text

@@ -3,28 +3,30 @@
 from __future__ import annotations
 
 import argparse
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
+from hashlib import sha256
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from benchmarks.multiformat.p1_profile_oracle import summarize_trials
 from benchmarks.multiformat.run_p1_experiment import (
-    ROOT as CORPUS,
-    MARKDOWN,
     DOCX,
-    PDF,
+    MARKDOWN,
+    MAX_RESPONSE,
     OCR,
     OCR_RUS_FIRST,
-    MAX_RESPONSE,
-    frozen_case,
+    PDF,
     committed_bytes,
+    frozen_case,
 )
-from benchmarks.multiformat.p1_profile_oracle import summarize_trials
+from benchmarks.multiformat.run_p1_experiment import (
+    ROOT as CORPUS,
+)
 from engine.resources import Budget, admit, available
 from scripts.run_structured_bounded import scope_active
 

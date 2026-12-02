@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
-import hashlib
 import os
-import stat
-from pathlib import Path
 import sqlite3
+import stat
 import struct
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 
-from engine.scope import root_identity
 from engine.probe import digest, exact, utf8
+from engine.scope import root_identity
 
 IDENTITY_KEYS = (
     "schema",

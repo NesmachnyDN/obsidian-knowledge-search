@@ -4,11 +4,11 @@ Run in an isolated supervised process tree. No profile is a fallback for
 another, and no model is downloaded by this module.
 """
 
+import stat
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 from pathlib import PurePosixPath
-import stat
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
@@ -206,8 +206,8 @@ def _docling(data, path, digest, profile, artifacts=None, tessdata=None, *, limi
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import NativePdfPipelineOptions
     from docling.document_converter import DocumentConverter, NativePdfFormatOption
-    from docling_core.types.io import DocumentStream
     from docling_core.types.doc import ContentLayer
+    from docling_core.types.io import DocumentStream
 
     diagnostics = []
     parse_data = data

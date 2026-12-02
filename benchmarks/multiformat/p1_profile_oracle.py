@@ -1,10 +1,10 @@
 """Pure P1 selection-oracle scoring; no adapter invocation or index mutation."""
 
+import re
+import unicodedata
 from collections import defaultdict
 from math import isfinite
 from statistics import median
-import re
-import unicodedata
 
 from benchmarks.extraction.run import distance
 from engine.lexical import searchable_blocks

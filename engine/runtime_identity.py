@@ -10,10 +10,10 @@ import base64
 import hashlib
 import importlib.metadata as metadata
 import json
-from pathlib import Path
 import platform
 import re
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "extraction"
 MAX_FILES = 100_000

@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
+from dataclasses import dataclass
 from typing import Literal
 
 from engine.document import Cell, NativeAnchor, ParsedBlock, ParsedDocument, Span
 from engine.token_budget import (
+    SERIALIZATION_VERSION,
     TokenBudgetError,
     TokenCounter,
-    SERIALIZATION_VERSION,
     serialize_text,
 )
 

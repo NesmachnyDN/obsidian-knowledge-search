@@ -2,16 +2,16 @@
 
 import hashlib
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from engine.storage import Store, identity_json, IDENTITY_KEYS
 from engine.scope import ScopedReader
+from engine.storage import IDENTITY_KEYS, Store, identity_json
 
 IDENTITY = dict(
     schema=1,

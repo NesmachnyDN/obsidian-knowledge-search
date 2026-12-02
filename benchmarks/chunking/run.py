@@ -1,18 +1,20 @@
 """Reproduce 02C four-policy comparisons under an offline, bounded cgroup."""
 
 from __future__ import annotations
+
 import argparse
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import resource
 import socket
 import sys
 import time
+from hashlib import sha256
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from benchmarks.extraction.run_structured import runtime_cgroup
 from engine.chunking import ChunkPolicy, coverage_report, plan_chunks
 from engine.document import Cell, NativeAnchor, NativeLocation, ParsedBlock, ParsedDocument
 from engine.extraction import DOCX, extract
@@ -20,7 +22,6 @@ from engine.markdown import parse_markdown
 from engine.native_chunking import run_native
 from engine.scope import ScopedReader
 from engine.token_budget import ExactTokenizer
-from benchmarks.extraction.run_structured import runtime_cgroup
 
 CORPUS = ROOT / "benchmarks/corpus/v1"
 EXTRACTION = ROOT / "benchmarks/extraction"

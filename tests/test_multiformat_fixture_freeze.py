@@ -1,15 +1,15 @@
 """Frozen oracle integrity checks, not extractor or runtime tests."""
 
-from hashlib import sha256
-from pathlib import Path
 import base64
 import json
 import sys
 import tempfile
 import unittest
+import zlib
+from hashlib import sha256
+from pathlib import Path
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
-import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))

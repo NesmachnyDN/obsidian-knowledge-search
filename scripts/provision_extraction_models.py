@@ -1,9 +1,9 @@
 """Explicit operator-only download. Run separately from extraction."""
 
 import argparse
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine.model_artifacts import artifact_files, verify_artifacts, verify_file

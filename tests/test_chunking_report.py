@@ -1,10 +1,10 @@
 """Lossless per-case benchmark evidence split with failure checks."""
 
 import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmarks.chunking.summarize import run

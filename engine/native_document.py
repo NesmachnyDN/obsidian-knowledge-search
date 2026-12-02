@@ -3,9 +3,9 @@
 Optional dependency: this module is used only by the extraction experiment.
 """
 
-from dataclasses import replace
 import math
 import re
+from dataclasses import replace
 
 from engine.document import Cell, NativeAnchor, NativeLocation, ParsedBlock, ParsedDocument
 

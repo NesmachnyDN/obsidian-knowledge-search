@@ -31,11 +31,13 @@ def rows(case):
 
 
 def pdf(count):
-    from benchmarks.multiformat.generate_p1_documents import FONT, FONT_HASH, VERSIONS
     from importlib.metadata import version
+
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
     from reportlab.pdfgen.canvas import Canvas
+
+    from benchmarks.multiformat.generate_p1_documents import FONT, FONT_HASH, VERSIONS
 
     if sha256(FONT.read_bytes()).hexdigest() != FONT_HASH or any(
         version(name) != expected for name, expected in VERSIONS.items()

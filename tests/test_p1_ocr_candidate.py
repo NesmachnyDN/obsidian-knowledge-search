@@ -1,16 +1,16 @@
 """Experimental OCR precedence is explicit and not a production profile."""
 
-from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from engine.ocr import _lines
-from engine.extraction import OCR, OCR_RUS_FIRST
 from engine.advanced_protocol import PROFILE
+from engine.extraction import OCR, OCR_RUS_FIRST
+from engine.ocr import _lines
 
 
 class SyntheticImage:

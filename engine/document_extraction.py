@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import os
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from engine import advanced_protocol as wire
-from engine.advanced_ingest import resource_preflight, check_deadline
+from engine.advanced_ingest import check_deadline, resource_preflight
 from engine.document_profiles import EXTRACTION_PROFILES as PROFILES
 
 VERSION = 5
@@ -107,9 +107,9 @@ def extract_document(value: dict) -> dict:
             if any(actual[k] != req[k] for k in ("buildId", "runtimeId")):
                 return response(req, "failed", error="ADVANCED_RESOURCE_REFUSED")
             check_deadline(deadline)
-        from engine.scope import ScopedReader
         from engine.document_limits import source_bytes
         from engine.extraction import extract_verified
+        from engine.scope import ScopedReader
 
         root = Path(req["rootPath"])
         reader = ScopedReader(root)

@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import argparse
 import base64
-from hashlib import sha256
 import json
-from pathlib import Path
 import struct
+from hashlib import sha256
+from pathlib import Path
 from urllib.parse import quote
 from xml.sax.saxutils import quoteattr
 

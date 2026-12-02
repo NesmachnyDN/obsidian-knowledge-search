@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path
 import stat
 import sys
 from dataclasses import dataclass
-
+from pathlib import Path
 
 # This is only a reader hard stop.  Each source-only caller must request its
 # selected profile's smaller finite limit (see document_limits.source_bytes).

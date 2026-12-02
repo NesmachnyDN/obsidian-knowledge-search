@@ -1,8 +1,8 @@
 """Test the scoring logic only; no candidate extraction or product claim."""
 
-from pathlib import Path
 import sys
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmarks.multiformat.p1_profile_oracle import score_document, summarize_trials
