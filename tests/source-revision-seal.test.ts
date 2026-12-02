@@ -267,3 +267,21 @@ test('B-03 source identity survives ordinary lifecycle observation but admission
     assert.equal(c.sourceIdentityCurrent(fresh.revision),false);assert.equal(fresh.retired,true);
   }finally{off();c.dispose();}
 });
+
+test('empty source retirement drain preserves the existing handoff boundary', async () => {
+  const { c } = fixture();
+  try {
+    let handedOff = false;
+    const handoff = c.drainSourceRetirement().then(() => {
+      handedOff = true;
+    });
+    // The host waits on the original allSettled promise, not an extra async wrapper.
+    await Promise.resolve();
+    await Promise.resolve();
+    const completedAtBoundary = handedOff;
+    await handoff;
+    assert.equal(completedAtBoundary, true);
+  } finally {
+    c.dispose();
+  }
+});

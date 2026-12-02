@@ -37,6 +37,7 @@ import {
 } from './status';
 import { assistantResponse, parseAssistantOutput, type AssistantSearchResponse } from './assistant-response';
 import { ObserverDispatcher, type ObserverChannel } from './observer-dispatcher';
+import { SourceAuthority, type SourceRevisionSeal } from './source-authority';
 
 export type ApiError = { apiVersion: 1; ok: false; error: string };
 export type ApiResult<T> = { apiVersion: 1; ok: true; value: T } | ApiError;
@@ -98,9 +99,7 @@ const MAX_SOURCE_RETIREMENT_OBLIGATIONS = 4096;
 // Count distinct concrete owners in existing slots and retirement pins before
 // admitting a new one. Source events never consume concrete reservations.
 const MAX_CONCRETE_RETIREMENT_OWNERS = 8;
-/** Host-internal source constituent only. No listener, operation grant, or
- * provider authority. The frozen seal reads a private, irreversible local bit. */
-export type SourceRevisionSeal = Readonly<{revision:number; retired:boolean}>;
+export type { SourceRevisionSeal } from './source-authority';
 type EvidenceRole = 'reranking' | 'generation';
 export const EVIDENCE_PREVIEW_TTL_MS = 300_000;
 export type RerankPreview = { role: EvidenceRole; sequence: number; revision: number; expiresUnixMs: number; config: ProviderConfig; scopeId: string; query: string; hits: EvidenceHit[]; runtimeProfileBinding?: string; runtimeProfileDigest?: string; credentialStamp?:GenerationCredentialStamp; policy?:GenerationPolicyBinding };
@@ -214,39 +213,44 @@ export class SearchController {
     running: boolean; sourceRunning: boolean; overflow: boolean;
     publication?: 'hook-pending' | 'hook-owned';
   } = {sharedHookFault:false,obligations:[],running:false,sourceRunning:false,overflow:false};
-  private sourceRevision = 0;
-  private sourceSeal?: {seal:SourceRevisionSeal; state:{retired:boolean}};
+  private readonly source = new SourceAuthority(
+    {
+      engine: () => this.engine,
+      disposed: () => this.disposed,
+      externalRetirementPending: () =>
+        this.retirement.sourceRunning ||
+        this.retirement.obligations.some((item) => item.kind === 'source') ||
+        this.retirement.overflow,
+      sourceRetirementRunning: () => this.retirement.running || this.retirement.sourceRunning,
+      authorityCurrent: () => !this.sharedRetirementTransition() && !this.retirement.running,
+      captureAllowed: () => !this.sharedAuthorityTransition() && !this.retirement.running,
+      invalidate: () => this.invalidateSource([]),
+      markOverflow: () => {
+        this.retirement.overflow = true;
+      },
+      retireSealEffects: () => this.revokeLocalPolicyPreview(),
+      emit: () => this.emit(),
+      failRetirement: () => this.failRetirement(),
+    },
+    MAX_SOURCE_RETIREMENT_OBLIGATIONS,
+  );
   /** One local preview owner; the engine retains the existing physical parser slot. */
   private localPolicyPreview?: {abort:AbortController;seal:SourceRevisionSeal;engine:Engine};
-  private sourceDrains = new Set<Promise<void>>();
-  private sourceDrainFailed = false;
   /** An asynchronous owner cannot be considered retired on dispatch alone.
    * A rejected drain is terminal-only; rebuild cannot prove process exit. */
   trackSourceDrain(work:Promise<void>):void {
-    if(this.disposed){void work.catch(()=>{});return;}
-    if(this.sourceDrains.size>=MAX_SOURCE_RETIREMENT_OBLIGATIONS){
-      this.markRetirementOverflow();void work.catch(()=>{});return;
-    }
-    const inWave=this.retirement.running||this.retirement.sourceRunning;
-    // A first source drain inside an ordinary evidence-abort wave still
-    // loses source currency. Do not let the old revision revive after drain.
-    const firstSourceInWave=inWave&&!this.sourceRetirementPending;
-    this.sourceDrains.add(work);
-    // A standalone drain or the first source drain inside an ordinary
-    // retirement wave must also retire the shared publication rights.
-    if(!inWave||firstSourceInWave)this.invalidateSource([]);
-    void work.then(()=>{
-      this.sourceDrains.delete(work);
-      if(!this.disposed)this.emit();
-    },()=>{
-      this.sourceDrains.delete(work);this.sourceDrainFailed=true;
-      if(!this.disposed){this.failRetirement();this.emit();}
-    });
+    this.source.trackDrain(work);
   }
   private get pendingHostRetirement(): RetirementTarget | undefined { return this.retirement.host; }
   private set pendingHostRetirement(value: RetirementTarget | undefined) { this.retirement.host = value; }
   private get sourceRetirementPending(): boolean {
-    return this.retirement.sourceRunning || this.sourceDrains.size>0 || this.sourceDrainFailed || this.retirement.obligations.some(item => item.kind === 'source') || this.retirement.overflow;
+    return this.source.retirementPending;
+  }
+  private get sourceRevision(): number {
+    return this.source.currentRevision;
+  }
+  private observeSourceScope(): boolean {
+    return this.source.scopeCurrent();
   }
   // Only Graph/scoped revocation enqueues role-less evidence with an exact
   // abort owner. A completed failed attempt retains its pin and all physical
@@ -278,48 +282,33 @@ export class SearchController {
   }
   /** Exact host handoff: the outer synchronous retirement wave has returned.
    * Wait for existing source-owned physical drains, not independent roles. */
-  async drainSourceRetirement():Promise<void>{
-    const outcomes=await Promise.allSettled([...this.sourceDrains]);
-    if(outcomes.some(result=>result.status==='rejected'))throw new StandaloneError('INTERNAL_FAILURE');
+  async drainSourceRetirement(): Promise<void> {
+    const outcomes = await this.source.settleCurrentDrains();
+    if (outcomes.some((result) => result.status === 'rejected'))
+      throw new StandaloneError('INTERNAL_FAILURE');
     this.assertSourceRetirementSettled();
   }
   /** Advanced source authorization is independent of ordinary lexical revisions. */
-  sourceAuthorityRevision(): number { return this.sourceRevision; }
-  private observeSourceScope():boolean {
-    const engine=this.engine;
-    return (engine?.sourceScopeCurrent?.()??true)&&this.engine===engine;
+  sourceAuthorityRevision(): number {
+    return this.source.currentRevision;
   }
   /** Observational source identity for presentation only. This is not an
    * admission, read or disclosure grant; ordinary lexical publication can
    * close admission without changing the existing source identity. */
   sourceIdentityCurrent(revision: number): boolean {
-    return this.observeSourceScope() && !this.disposed && revision === this.sourceRevision && !this.sourceRetirementPending;
+    return this.source.identityCurrent(revision);
   }
   sourceAuthorityCurrent(revision: number): boolean {
     // Do not expose a fresh revision for admission inside synchronous
     // retirement, shared host callbacks or publication. The runtime
     // settings transaction retains its own independent gate.
-    return this.sourceIdentityCurrent(revision) && !this.sharedRetirementTransition() && !this.retirement.running;
+    return this.source.authorityCurrent(revision);
   }
   /** Capture the existing revision only outside retirement and shared
    * transitions. This passive constituent is deliberately not an AbortSignal:
    * terminal logical retirement must not invoke arbitrary listeners. */
   captureSourceAuthority():SourceRevisionSeal|null {
-    const revision=this.sourceRevision;
-    if(!this.sourceAuthorityCurrent(revision)||this.sharedAuthorityTransition()||this.retirement.running)return null;
-    if(!this.sourceSeal){
-      const state={retired:false},engine=this.engine;
-      // The exact native owner's passive signal is already sealed when
-      // its synchronous abort observers run, before host retirement callbacks.
-      const seal=Object.freeze({revision,get retired(){return state.retired||engine?.sourceScopeSealCurrent?.()===false;}});
-      this.sourceSeal={seal,state};
-    }
-    return this.sourceSeal.seal;
-  }
-  private retireSourceSeal():void {
-    if(this.sourceSeal)this.sourceSeal.state.retired=true;
-    this.sourceSeal=undefined;
-    this.revokeLocalPolicyPreview();
+    return this.source.capture();
   }
   /** Host-only read-only preview. No processing, disclosure or provider grant. */
   beginLocalPolicyPreview():Readonly<{signal:AbortSignal;current():boolean;release():void}> {
@@ -348,12 +337,10 @@ export class SearchController {
     this.drainRetirements();
   }
   private advanceSourceAuthority():number {
-    this.retireSourceSeal();
-    return ++this.sourceRevision;
+    return this.source.advance();
   }
   private markRetirementOverflow():void {
-    if(!this.disposed&&!this.sourceRetirementPending)this.advanceSourceAuthority();
-    this.retirement.overflow=true;
+    this.source.markOverflow();
   }
   private get deliveringLifecycle(): boolean {
     return this.observers.deliveringLifecycleNotification;
@@ -2296,7 +2283,14 @@ export class SearchController {
     if (this.explicitRetirementPending || (action === 'rebuild' && this.sharedOptionalRetirementPending)) {
       // Rebuild is the explicit source-freshness recovery action; ordinary
       // search, settings changes and observer publication cannot retry it.
-      if (action !== 'rebuild' || this.notifying || this.retirement.sourceRunning || this.sourceDrains.size || this.sourceDrainFailed || this.retirement.overflow)
+      if (
+        action !== 'rebuild' ||
+        this.notifying ||
+        this.retirement.sourceRunning ||
+        this.source.hasActiveDrains ||
+        this.source.hasDrainFailure ||
+        this.retirement.overflow
+      )
         return failure('INTERNAL_FAILURE');
       const revision = this.revision + 1;
       this.transitionSourceRetirement(true);
@@ -2328,7 +2322,7 @@ export class SearchController {
   sealTerminal(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.retireSourceSeal();
+    this.source.retireSeal();
     this.retainedSessions.clear();
     this.generationCredential.seal();
     this.revokeGraphOperation();
