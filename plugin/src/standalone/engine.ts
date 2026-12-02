@@ -27,7 +27,6 @@ import {
 } from './attachment-cards';
 import { containsLocator, verifyOriginalRange } from './selection-range';
 import { freezeScope, parseScopeSelector, resolveScope, type ScopedSearch } from './chat-scope';
-import { metadataAnchor } from './metadata';
 import { verifySpan } from './evidence-verification';
 import type { MarkdownParser, PolicyMetadataParser } from './worker';
 import {
@@ -85,6 +84,7 @@ import {
   reusableProjection,
 } from './reconciliation-inventory';
 import { collectVerifiedEvidence, finalizeEvidenceHits } from './search-evidence';
+import { captureDenseCorpus as captureDenseCorpusLease } from './dense-corpus';
 
 function loadedStatus(
   excluded: boolean,
@@ -1333,131 +1333,35 @@ export class StandaloneEngine {
     signal: AbortSignal,
   ): Promise<SelectedCorpus> {
     this.scopeCurrent();
-    if (
-      !Array.isArray(paths) ||
-      !paths.length ||
-      paths.length > BOUNDS.sources ||
-      paths.some((path) => !validPath(path)) ||
-      new Set(paths).size !== paths.length ||
-      !Number.isSafeInteger(limit) ||
-      limit < 1 ||
-      limit > BOUNDS.blocks
-    )
-      throw new StandaloneError('INVALID_REQUEST');
-    const selected = new Set(paths);
-    const gen = this.generation,
-      revision = this.revision;
-    if (this.attachments || (gen && !markdownGeneration(gen)))
-      throw new StandaloneError('CAPABILITY_UNAVAILABLE');
-    const current = (): boolean =>
-      this.scopeCurrent() &&
-      !signal.aborted &&
-      !this.stopped &&
-      !this.paused &&
-      this.revision === revision &&
-      this.generation === gen &&
-      gen !== null &&
-      this.state.status === 'ready' &&
-      !this.work &&
-      !this.publicationUncertain();
-    const check = (): void => {
-      if (!current()) throw new StandaloneError(signal.aborted ? 'CANCELLED' : 'SOURCE_STALE');
-    };
-    check();
-    const evidence: EvidenceHit[] = [];
-    const docs = gen!.documents.filter((doc) => selected.has(doc.sourceId));
-    if (docs.length !== selected.size) throw new StandaloneError('INVALID_REQUEST');
-    for (const doc of docs) {
-      if (doc.extractionStatus !== 'ok') throw new StandaloneError('EVIDENCE_INCOMPLETE');
-      const before = evidence.length;
-      for (const block of doc.blocks) {
-        if (block.kind === 'property' || block.kind === 'blank' || !block.originalText.trim())
-          continue;
-        if (evidence.length >= limit) throw new StandaloneError('INDEX_LIMIT');
-        // The internal EvidenceHit carrier uses enumeration ordinals, not query ranks.
-        // A consumer must use the retrieval envelope for actual ranking.
-        const rank = evidence.length + 1;
-        evidence.push({
-          sourceId: doc.sourceId,
-          sourceSha256: doc.sha256,
-          originalExcerpt: block.originalText,
-          sourceLocators: [block.locator],
-          rank,
-          lexicalRank: rank,
-          retrievalMode: 'lexical',
-          indexGenerationId: gen!.generationId,
-          score: 0,
-          headings: block.headings,
-          wikiLinks: block.wikiLinks,
-          properties: doc.properties,
-        });
-      }
-      if (evidence.length === before) throw new StandaloneError('EVIDENCE_INCOMPLETE');
-    }
-    try {
-      const live = await this.provider.list();
-      check();
-      if (
-        live.length !== gen!.documents.length ||
-        live.some((path, i) => path !== gen!.documents[i]?.sourceId)
-      )
-        throw new StandaloneError('SOURCE_STALE');
-      for (const doc of docs) {
-        const bytes = await this.provider.read(doc.sourceId);
-        check();
-        for (const hit of evidence) if (hit.sourceId === doc.sourceId) verifySpan(hit, bytes);
-      }
-    } catch (error) {
-      if (!this.scopeCurrent()) check();
-      throw error;
-    }
-    const verify = async (hit: EvidenceHit): Promise<void> => {
-      check();
-      if (!selected.has(hit.sourceId) || hit.indexGenerationId !== gen!.generationId)
-        throw new StandaloneError('EVIDENCE_INCOMPLETE');
-      try {
-        const bytes = await this.provider.read(hit.sourceId);
-        check();
-        verifySpan(hit, bytes);
-        check();
-      } catch (error) {
-        if (!this.scopeCurrent()) check();
-        throw error;
-      }
-    };
-    const metadataPaths = (
-      request: SearchRequest,
-      lexicalGenerationId: string,
-      selectedPaths: readonly string[],
-    ): readonly string[] => {
-      check();
-      validateRequest(request);
-      if (
-        !request.metadata ||
-        lexicalGenerationId !== gen!.generationId ||
-        !Array.isArray(selectedPaths) ||
-        selectedPaths.length !== selected.size ||
-        new Set(selectedPaths).size !== selected.size ||
-        selectedPaths.some((path) => !selected.has(path))
-      )
-        throw new StandaloneError('INVALID_REQUEST');
-      // Use the authoritative parsed document, including frontmatter and fence
-      // semantics; the selected body evidence alone cannot establish eligibility.
-      const paths = docs
-        .filter((doc) => metadataAnchor(doc, request.metadata, []))
-        .map((doc) => doc.sourceId);
-      check();
-      return paths;
-    };
-    check();
-    return {
-      rootId: gen!.rootId,
-      lexicalGenerationId: gen!.generationId,
-      evidence: structuredClone(evidence),
-      current,
-      verify,
-      metadataPaths,
-    };
+    return captureDenseCorpusLease(
+      {
+        provider: this.provider,
+        scopeCurrent: () => this.scopeCurrent(),
+        capture: () => {
+          const gen = this.generation,
+            revision = this.revision;
+          if (this.attachments || (gen && !markdownGeneration(gen)))
+            throw new StandaloneError('CAPABILITY_UNAVAILABLE');
+          return {
+            generation: gen,
+            current: () =>
+              this.scopeCurrent() &&
+              !signal.aborted &&
+              !this.stopped &&
+              !this.paused &&
+              this.revision === revision &&
+              this.generation === gen &&
+              gen !== null &&
+              this.state.status === 'ready' &&
+              !this.work &&
+              !this.publicationUncertain(),
+          };
+        },
+      },
+      paths,
+      limit,
+      signal,
+    );
   }
   /** Capture explicit membership on the same authenticated lexical generation. */
   async captureChatScope(input: unknown, signal: AbortSignal): Promise<ChatScopeLease> {
