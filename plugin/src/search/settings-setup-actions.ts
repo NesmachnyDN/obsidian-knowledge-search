@@ -40,3 +40,45 @@ export type SettingsEditorState = {
   ) => void;
   redraw: () => void;
 };
+
+/** Persist through the tab; only the still-current render may close its draft. */
+export async function commitCurrentDraft(
+  commit: (change: (settings: SearchSettings) => void, error: HTMLElement) => Promise<boolean>,
+  change: (settings: SearchSettings) => void,
+  error: HTMLElement,
+  current: () => boolean,
+  close: () => void,
+): Promise<void> {
+  if ((await commit(change, error)) && current()) close();
+}
+
+type PreviewPorts<C, D> = {
+  message: (source: string) => string;
+  parse: () => C | null;
+  preview?: (config: C) => Promise<D>;
+  invalid: string;
+  error: Pick<HTMLElement, 'textContent'>;
+  result: Pick<HTMLElement, 'textContent'>;
+  begin: () => number;
+  current: (revision: number) => boolean;
+  format: (decision: D) => string;
+};
+
+/** A local dry-run preview publishes only for the render and revision that started it. */
+export async function runLocalPreview<C, D>(ports: PreviewPorts<C, D>): Promise<void> {
+  const config = ports.parse();
+  if (!config || !ports.preview) {
+    ports.error.textContent = ports.message(ports.invalid);
+    return;
+  }
+  const revision = ports.begin();
+  ports.error.textContent = '';
+  ports.result.textContent = ports.message('Checking local original…');
+  try {
+    const decision = await ports.preview(config);
+    if (ports.current(revision)) ports.result.textContent = ports.format(decision);
+  } catch {
+    if (ports.current(revision))
+      ports.result.textContent = ports.message('Local preview unavailable.');
+  }
+}
