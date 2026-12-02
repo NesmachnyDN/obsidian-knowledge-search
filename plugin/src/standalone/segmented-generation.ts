@@ -17,6 +17,9 @@ import {
 } from './native-document';
 import {
   atomicFile,
+  authenticatedFallback,
+  prepareRollback,
+  authenticateRejectedRename,
   decodeGenerationPointer,
   readBounded,
   samePointer,
@@ -167,20 +170,6 @@ export class SegmentedGenerationStore {
       }
     return v;
   }
-  private async fallback(current: Pointer): Promise<Pointer | null> {
-    for (const name of ['INFLIGHT_PREVIOUS', 'PREVIOUS'] as const)
-      try {
-        const pointer = await this.pointer(name);
-        if (pointer && !samePointer(pointer, current)) {
-          await this.generation(pointer);
-          return pointer;
-        }
-      } catch (error) {
-        if (error instanceof StandaloneError && error.code === 'VAULT_IDENTITY_CHANGED')
-          throw error;
-      }
-    return null;
-  }
   async load(): Promise<SegmentedLoadResult> {
     let error: string | null = null;
     for (const name of ['CURRENT', 'INFLIGHT_PREVIOUS', 'PREVIOUS'] as const)
@@ -189,7 +178,11 @@ export class SegmentedGenerationStore {
         if (!p) continue;
         const generation = await this.generation(p);
         this.current = p;
-        this.previous = await this.fallback(p);
+        this.previous = await authenticatedFallback(
+          p,
+          (name) => this.pointer(name),
+          (p) => this.generation(p),
+        );
         return {
           generation,
           recovered: name !== 'CURRENT',
@@ -315,44 +308,13 @@ export class SegmentedGenerationStore {
     };
     // Preserve the last completed publication across the CURRENT rename/fsync
     // window. Do not advance PREVIOUS until CURRENT is authenticated.
-    if (this.current) {
-      await this.generation(this.current);
-      let inFlight: Pointer | null;
-      try {
-        inFlight = await this.pointer('INFLIGHT_PREVIOUS');
-      } catch (error) {
-        if (!(
-          error instanceof StandaloneError &&
-          (error.code === 'INDEX_CORRUPT' || error.code === 'INDEX_INCOMPATIBLE')
-        ))
-          throw error;
-        inFlight = null;
-      }
-      if (inFlight && !samePointer(inFlight, this.current))
-        try {
-          await this.generation(inFlight);
-        } catch (error) {
-          if (!(
-            error instanceof StandaloneError &&
-            (error.code === 'INDEX_CORRUPT' || error.code === 'INDEX_INCOMPATIBLE')
-          ))
-            throw error;
-          inFlight = null;
-        }
-      if (inFlight && !samePointer(inFlight, this.current)) {
-        let saved: Pointer | null;
-        try {
-          saved = await this.pointer('PREVIOUS');
-        } catch {
-          saved = null;
-        }
-        if (!samePointer(saved, inFlight))
-          await this.replaceFile('PREVIOUS', Buffer.from(JSON.stringify(inFlight)));
-      }
-      if (!(await this.pointer('PREVIOUS')))
-        await this.replaceFile('PREVIOUS', Buffer.from(JSON.stringify(this.current)));
-      await this.replaceFile('INFLIGHT_PREVIOUS', Buffer.from(JSON.stringify(this.current)));
-    }
+    if (this.current)
+      await prepareRollback(
+        () => this.current!,
+        (name) => this.pointer(name),
+        (p) => this.generation(p),
+        (name, bytes) => this.replaceFile(name, bytes),
+      );
     let renamed = false;
     let warning: SegmentedCommitOutcome['maintenanceWarning'] = null;
     let publication: SegmentedCommitOutcome['publication'] = 'rename-confirmed';
@@ -378,28 +340,21 @@ export class SegmentedGenerationStore {
         promote(actual);
       });
     } catch (error) {
-      if (!renamed)
-        try {
-          const observed = await this.pointer('CURRENT');
-          if (samePointer(observed, pointer)) {
-            const verified = await this.generation(pointer),
-              rollback = await this.pointer('INFLIGHT_PREVIOUS');
-            if (!samePointer(rollback, this.current))
-              throw new StandaloneError('INDEX_PUBLICATION_UNCERTAIN');
-            if (rollback) await this.generation(rollback);
-            promote(verified);
-            publication = 'rename-authenticated-after-error';
-            warning = 'INDEX_DURABILITY_UNCERTAIN';
-          } else if (samePointer(observed, this.current)) {
-            if (observed) await this.generation(observed);
-            throw error;
-          } else throw new StandaloneError('INDEX_PUBLICATION_UNCERTAIN');
-        } catch (observationError) {
-          if (observationError === error) throw error;
-          this.uncertain = true;
-          throw new StandaloneError('INDEX_PUBLICATION_UNCERTAIN');
-        }
-      else warning = 'INDEX_DURABILITY_UNCERTAIN';
+      if (!renamed) {
+        await authenticateRejectedRename(
+          error,
+          pointer,
+          () => this.current,
+          (name) => this.pointer(name),
+          (p) => this.generation(p),
+          promote,
+          () => {
+            this.uncertain = true;
+          },
+        );
+        publication = 'rename-authenticated-after-error';
+        warning = 'INDEX_DURABILITY_UNCERTAIN';
+      } else warning = 'INDEX_DURABILITY_UNCERTAIN';
     }
     // CURRENT is visible and the in-flight bridge is durable; PREVIOUS can
     // now advance. Keep the bridge when this maintenance step fails.

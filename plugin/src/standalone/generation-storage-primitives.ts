@@ -112,3 +112,107 @@ export async function atomicFile(
     throw e;
   }
 }
+
+type PointerName = 'CURRENT' | 'PREVIOUS' | 'INFLIGHT_PREVIOUS';
+type PointerReader<P> = (name: PointerName) => Promise<P | null>;
+type GenerationReader<P, G> = (pointer: P) => Promise<G>;
+
+function recoverableRollbackError(error: unknown): boolean {
+  return (
+    error instanceof StandaloneError &&
+    (error.code === 'INDEX_CORRUPT' || error.code === 'INDEX_INCOMPATIBLE')
+  );
+}
+
+/** Authenticate an older rollback without adopting it or hiding a foreign root. */
+export async function authenticatedFallback<P extends GenerationPointer<string>>(
+  current: P,
+  read: PointerReader<P>,
+  generation: GenerationReader<P, unknown>,
+): Promise<P | null> {
+  for (const name of ['INFLIGHT_PREVIOUS', 'PREVIOUS'] as const) {
+    try {
+      const fallback = await read(name);
+      if (fallback && !samePointer(fallback, current)) {
+        await generation(fallback);
+        return fallback;
+      }
+    } catch (error) {
+      if (error instanceof StandaloneError && error.code === 'VAULT_IDENTITY_CHANGED') throw error;
+    }
+  }
+  return null;
+}
+
+/** Preserve the last authenticated rollback until the owning store publishes CURRENT.
+ * The writer remains responsible for its own quota, filesystem and durability rules.
+ */
+export async function prepareRollback<P extends GenerationPointer<string>>(
+  current: () => P,
+  read: PointerReader<P>,
+  generation: GenerationReader<P, unknown>,
+  write: (name: 'PREVIOUS' | 'INFLIGHT_PREVIOUS', bytes: Buffer) => Promise<void>,
+): Promise<void> {
+  await generation(current());
+  let inFlight: P | null;
+  try {
+    inFlight = await read('INFLIGHT_PREVIOUS');
+  } catch (error) {
+    if (!recoverableRollbackError(error)) throw error;
+    inFlight = null;
+  }
+  if (inFlight && !samePointer(inFlight, current())) {
+    try {
+      await generation(inFlight);
+    } catch (error) {
+      if (!recoverableRollbackError(error)) throw error;
+      inFlight = null;
+    }
+  }
+  if (inFlight && !samePointer(inFlight, current())) {
+    let saved: P | null;
+    try {
+      saved = await read('PREVIOUS');
+    } catch {
+      saved = null;
+    }
+    if (!samePointer(saved, inFlight))
+      await write('PREVIOUS', Buffer.from(JSON.stringify(inFlight)));
+  }
+  if (!(await read('PREVIOUS'))) await write('PREVIOUS', Buffer.from(JSON.stringify(current())));
+  await write('INFLIGHT_PREVIOUS', Buffer.from(JSON.stringify(current())));
+}
+
+/** A rejected rename may already have published CURRENT. Authenticate both
+ * slots, promote synchronously at the last observation, or seal uncertainty
+ * before yielding to the caller. A confirmed old CURRENT rethrows the exact
+ * original error; only the owning store may clean its staged generation.
+ */
+export async function authenticateRejectedRename<P extends GenerationPointer<string>, G>(
+  error: unknown,
+  pointer: P,
+  current: () => P | null,
+  read: PointerReader<P>,
+  generation: GenerationReader<P, G>,
+  promote: (verified: G) => void,
+  sealUncertainty: () => void,
+): Promise<void> {
+  try {
+    const observed = await read('CURRENT');
+    if (samePointer(observed, pointer)) {
+      const verified = await generation(pointer);
+      const rollback = await read('INFLIGHT_PREVIOUS');
+      if (!samePointer(rollback, current()))
+        throw new StandaloneError('INDEX_PUBLICATION_UNCERTAIN');
+      if (rollback) await generation(rollback);
+      promote(verified);
+    } else if (samePointer(observed, current())) {
+      if (observed) await generation(observed);
+      throw error;
+    } else throw new StandaloneError('INDEX_PUBLICATION_UNCERTAIN');
+  } catch (observationError) {
+    if (observationError === error) throw error;
+    sealUncertainty();
+    throw new StandaloneError('INDEX_PUBLICATION_UNCERTAIN');
+  }
+}
