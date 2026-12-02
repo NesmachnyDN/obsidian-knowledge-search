@@ -15,7 +15,7 @@
     "quality": "python3 scripts/code_quality.py"
   },
   "devDependencies": {
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.11",
     "esbuild": "0.28.2",
     "jscpd": "5.4.3",
     "obsidian": "1.14.4",
