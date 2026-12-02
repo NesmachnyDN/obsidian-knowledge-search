@@ -54,6 +54,20 @@ Vault content.
 
 ## Bounded continuation (independent review for each PR)
 
+**Maintainer priority decision, 2026-12-02:** retain the accepted quality gate and
+its proportionate [change control](CODE_QUALITY_STANDARDS.md#proportionate-quality-gate-change-control).
+Do not schedule additional gate-protection infrastructure as a prerequisite.
+Preserve the historical baseline above; track actual delivery status and current
+measurements in [issue #184](https://github.com/NesmachnyDN/obsidian-knowledge-search/issues/184).
+CQ-01–03 and the subsequent lexical-suppression correction have been delivered
+(#183, #186); #185 corrected the evidence-verifier dependency direction.
+The remaining engineering work is ordered by verified duplication, unjustified
+cycles, cohesive decomposition, unused-code reachability and simplification,
+then test maintainability and cumulative evidence. Apply this order within
+eligible bounded slices; retain all product roadmap and security dependencies.
+Do not treat an unchanged debt count as debt removal, or defer a necessary
+product fix merely to complete the entire engineering initiative.
+
 1. CQ-01–03: establish and independently accept the standards, baseline and
    deterministic quality gate; require the dedicated engineering-quality job on develop.
 2. CQ-04: triage the 60 runtime pairs by owner/contract and exact evidence.

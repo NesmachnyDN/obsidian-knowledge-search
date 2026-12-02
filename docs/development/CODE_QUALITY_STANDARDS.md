@@ -51,9 +51,39 @@ clone pair. New/changed lines must match the pinned formatter; reduce old debt
 in separate focused PRs. The gate must fail if a tool, source inventory or base
 is unavailable. Generated build output, installed dependencies and ignored local
 artifacts are not source. The inventory covers JS/TS module extensions and Python stubs; sources above the scanner size limit fail closed. New source roots require explicit reviewed admission.
-No inline bypass or unreviewed exclusions. Exceptional justified policy changes
-must be scoped, independently reviewed and documented; never relax the gate just
-to make CI green.
+No inline bypass or unreviewed exclusions. Never relax the gate just to make CI green.
+
+## Proportionate quality-gate change control
+
+Maintainer decision, 2026-12-02: keep the existing mandatory exact-base quality
+ratchet, pinned analyzers, protected develop checks and independent SDD review.
+For this project's single-maintainer delivery model, process discipline is the
+chosen control against accidental or agent-driven weakening of quality checks.
+Additional enforcement infrastructure is not a prerequisite for debt remediation.
+
+- Any change to gate implementation, rules, thresholds, source inventory/exclusions,
+  suppression policy, analyzer versions or the required quality workflow must use
+  a dedicated bounded PR with explicit maintainer authorization for that change,
+  documented rationale, applicable negative/non-regression tests, exact-HEAD
+  independent review and mandatory CI. A normal product implementation assignment
+  does not grant this authorization. Do not combine such changes with product
+  fixes to turn a failing check green; a genuine analyzer defect needs its own PR.
+- Keep routine dependency updates subject to normal SDD and license/provenance
+  review; updates affecting the quality analyzers also follow the rule above.
+  The independent reviewer must examine changes to the quality control itself,
+  not just the resulting green status. Existing requirements remain binding.
+- Do not introduce a separate gate repository, additional reviewer accounts,
+  dedicated external services or complex permission/enforcement mechanisms
+  without a new maintainer decision supported by a concrete observed need.
+  This is a proportionate process control, not a technical guarantee that a
+  maintainer cannot change their own repository. No existing protection,
+  independent-review requirement or product security gate is removed.
+
+Direct engineering effort toward verified duplication, dependency cycles,
+responsibility-based decomposition, demonstrably unused code, unnecessary
+abstractions and test maintainability. Follow the bounded continuation in
+[the debt inventory](code-quality-baseline.md) without changing the product
+roadmap or delaying practical MVP acceptance solely for speculative tooling.
 
 Tool findings are candidates, not proof of interchangeable contracts. TypeScript
 class size, semantic clone/ownership analysis, dynamic import boundaries,
