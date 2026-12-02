@@ -1,6 +1,9 @@
+import { assertLateSocketTimeout } from './helpers/loopback-timeout-fixture';
+import { loopbackEvidence } from './helpers/loopback-evidence-fixture';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { reply, loopbackConfig, withLoopbackProvider } from './helpers/loopback-provider-fixture';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import { LoopbackRerankTransport } from '../plugin/src/ai/loopback-rerank';
@@ -22,23 +25,21 @@ import {
 import { ProviderFailure, type ProviderConfig } from '../plugin/src/ai/contracts';
 import { configDigest } from '../plugin/src/ai/disclosure';
 import { hash, type EvidenceHit } from '../plugin/src/standalone/contracts';
-import { parseMarkdown } from '../plugin/src/standalone/markdown';
 import { verifySpan } from '../plugin/src/search/navigation';
 
 const token = randomBytes(24).toString('hex');
-const configAt = (port: number): ProviderConfig => ({
-  state: 'configured',
-  transport: 'local',
-  origin: 'http://127.0.0.1:' + port,
-  identity: { model: 'synthetic-reranker', revision: 'fixture-v1' },
-  limits: {
-    timeoutMs: 2000,
-    maxInputBytes: 4096,
-    maxCandidates: 3,
-    maxOutputTokens: 32,
-    maxConcurrent: 1,
-  },
-});
+const configAt = (port: number): ProviderConfig =>
+  loopbackConfig(
+    port,
+    { model: 'synthetic-reranker', revision: 'fixture-v1' },
+    {
+      timeoutMs: 2000,
+      maxInputBytes: 4096,
+      maxCandidates: 3,
+      maxOutputTokens: 32,
+      maxConcurrent: 1,
+    },
+  );
 const fixtureAdmission = (cfg: ProviderConfig) =>
   new RerankRuntimeProfiles().installSyntheticFixture(
     cfg,
@@ -63,27 +64,11 @@ const context = (signal = new AbortController().signal) => ({
   signal,
   deadlineUnixMs: Date.now() + 4000,
 });
-const reply = (res: ServerResponse, value: unknown, status = 200): void => {
-  res.writeHead(status, { 'content-type': 'application/json' });
-  res.end(JSON.stringify(value));
-};
-async function fixture(
+function fixture(
   run: (cfg: ProviderConfig) => Promise<void>,
   handle: (req: IncomingMessage, res: ServerResponse) => void,
 ): Promise<void> {
-  const server = createServer(handle);
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-  try {
-    const address = server.address();
-    if (!address || typeof address === 'string') throw Error('FIXTURE_ADDRESS');
-    await run(configAt(address.port));
-  } finally {
-    server.closeAllConnections();
-    await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
-  }
+  return withLoopbackProvider(configAt, run, handle);
 }
 function requestBody(
   req: IncomingMessage,
@@ -311,25 +296,7 @@ test('deadline, abort and single in-flight admission do not silently fall back',
   );
 });
 const scopeId = hash('synthetic-scope');
-const bytes = input.passages.map((x) => Buffer.from('# Synthetic\n' + x.text + '\n'));
-const hits: EvidenceHit[] = bytes.map((raw, i) => {
-  const doc = parseMarkdown('synthetic-' + i + '.md', raw, scopeId);
-  const block = doc.blocks[1]!;
-  return {
-    sourceId: doc.sourceId,
-    sourceSha256: doc.sha256,
-    originalExcerpt: block.originalText,
-    sourceLocators: [block.locator],
-    rank: i + 1,
-    lexicalRank: i + 1,
-    retrievalMode: 'lexical',
-    indexGenerationId: hash('generation'),
-    score: 2 - i,
-    headings: [],
-    wikiLinks: [],
-    properties: [],
-  };
-});
+const { bytes, hits } = loopbackEvidence(scopeId, input.passages, 'synthetic-');
 type FixtureApproval = RerankApproval & { admission: RerankAdmission };
 function approval(cfg: ProviderConfig): FixtureApproval {
   const admission = fixtureAdmission(cfg);
@@ -1806,37 +1773,11 @@ test('B-R2-TERM-01: observed monotonic expiry survives later abort and time roll
 });
 
 test('B-R2-ERR-01: late socket disconnect preserves elapsed timeout, not NETWORK', async (t) => {
-  let wall = Date.now(),
-    mono = performance.now(),
-    boot = os.uptime(),
-    calls = 0;
-  await fixture(
-    async (cfg) => {
-      t.mock.method(Date, 'now', () => wall);
-      t.mock.method(performance, 'now', () => mono);
-      t.mock.method(os, 'uptime', () => boot);
-      try {
-        await assert.rejects(
-          transportFixture(new LoopbackRerankTransport(), cfg, input, token, {
-            signal: new AbortController().signal,
-            deadlineUnixMs: wall + cfg.limits.timeoutMs,
-          }),
-          { message: 'TIMEOUT' },
-        );
-        assert.equal(calls, 1);
-      } finally {
-        t.mock.restoreAll();
-      }
-    },
-    (req, _res) => {
-      calls++;
-      req.resume();
-      req.on('end', () => {
-        mono += 3000;
-        wall += 3000;
-        req.socket.destroy();
-      });
-    },
+  await assertLateSocketTimeout(t, fixture, 3000, (cfg, wall) =>
+    transportFixture(new LoopbackRerankTransport(), cfg, input, token, {
+      signal: new AbortController().signal,
+      deadlineUnixMs: wall + cfg.limits.timeoutMs,
+    }),
   );
 });
 

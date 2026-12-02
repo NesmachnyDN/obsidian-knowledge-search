@@ -1,6 +1,11 @@
+import {
+  reply as json,
+  loopbackConfig,
+  withLoopbackProvider,
+} from './helpers/loopback-provider-fixture';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { checkLocalConnection, ConnectionCheckSession } from '../plugin/src/ai/connection-check';
 import { LoopbackGenerationTransport } from '../plugin/src/ai/loopback-generation';
 import { LoopbackEmbeddingTransport } from '../plugin/src/ai/loopback-embedding';
@@ -23,43 +28,30 @@ const generated = (claims: unknown = [{ kind: 'quotation', text: 'blue', citatio
     },
   ],
 });
-const json = (res: ServerResponse, body: unknown, status = 200): void => {
-  res.writeHead(status, { 'content-type': 'application/json' });
-  res.end(JSON.stringify(body));
-};
-async function fixture(
+function fixture(
   run: (config: ProviderConfig) => Promise<void>,
   handle: (req: IncomingMessage, res: ServerResponse, body: unknown) => void,
 ): Promise<void> {
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => chunks.push(chunk));
-    req.on('end', () => handle(req, res, JSON.parse(Buffer.concat(chunks).toString('utf8'))));
-  });
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-  try {
-    const address = server.address();
-    if (!address || typeof address === 'string') throw Error('FIXTURE_ADDRESS');
-    await run({
-      state: 'configured',
-      transport: 'local',
-      origin: 'http://127.0.0.1:' + address.port,
-      identity: { model: 'synthetic-check', revision: 'v1' },
-      limits: {
-        timeoutMs: 1000,
-        maxInputBytes: 4096,
-        maxCandidates: 2,
-        maxOutputTokens: 128,
-        maxConcurrent: 1,
-      },
-    });
-  } finally {
-    server.closeAllConnections();
-    await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
-  }
+  return withLoopbackProvider(
+    (port) =>
+      loopbackConfig(
+        port,
+        { model: 'synthetic-check', revision: 'v1' },
+        {
+          timeoutMs: 1000,
+          maxInputBytes: 4096,
+          maxCandidates: 2,
+          maxOutputTokens: 128,
+          maxConcurrent: 1,
+        },
+      ),
+    run,
+    (req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => handle(req, res, JSON.parse(Buffer.concat(chunks).toString('utf8'))));
+    },
+  );
 }
 const signal = () => new AbortController().signal;
 

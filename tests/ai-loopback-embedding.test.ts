@@ -1,13 +1,20 @@
+import { loopbackEvidence } from './helpers/loopback-evidence-fixture';
+import {
+  reply,
+  loopbackConfig,
+  withLoopbackProvider,
+  requestArrival,
+  assertQuotaThenCancel,
+} from './helpers/loopback-provider-fixture';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { LoopbackEmbeddingTransport } from '../plugin/src/ai/loopback-embedding';
 import { EvidenceEmbedder, type EmbeddingApproval } from '../plugin/src/ai/embedding-evidence';
 import { embeddingSpaceId } from '../plugin/src/ai/embedding-space';
 import type { EmbeddingSpace, ProviderConfig } from '../plugin/src/ai/contracts';
 import { configDigest } from '../plugin/src/ai/disclosure';
 import { hash, type EvidenceHit } from '../plugin/src/standalone/contracts';
-import { parseMarkdown } from '../plugin/src/standalone/markdown';
 import { verifySpan } from '../plugin/src/search/navigation';
 
 const token = 'synthetic-embedding-token',
@@ -38,44 +45,31 @@ const good = (count = 2) => ({
   model,
   data: count === 1 ? [item(0, [1, 0, 0])] : [item(1, [0, 1, 0]), item(0, [1, 0, 0])],
 });
-function reply(res: ServerResponse, value: unknown, status = 200) {
-  res.writeHead(status, { 'content-type': 'application/json' });
-  res.end(JSON.stringify(value));
-}
 function body(req: IncomingMessage, done: (x: Record<string, unknown>) => void) {
   const chunks: Buffer[] = [];
   req.on('data', (x: Buffer) => chunks.push(x));
   req.on('end', () => done(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
 }
-async function fixture(
+function fixture(
   run: (cfg: ProviderConfig) => Promise<void>,
   handler: (req: IncomingMessage, res: ServerResponse) => void,
-) {
-  const server = createServer(handler);
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-  try {
-    const address = server.address();
-    if (!address || typeof address === 'string') throw Error('FIXTURE_ADDRESS');
-    await run({
-      state: 'configured',
-      transport: 'local',
-      origin: 'http://127.0.0.1:' + address.port,
-      identity: { model: space.model, revision: space.revision },
-      limits: {
-        timeoutMs: 1500,
-        maxInputBytes: 4096,
-        maxCandidates: 20,
-        maxOutputTokens: 32,
-        maxConcurrent: 1,
-      },
-    });
-  } finally {
-    server.closeAllConnections();
-    await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
-  }
+): Promise<void> {
+  return withLoopbackProvider(
+    (port) =>
+      loopbackConfig(
+        port,
+        { model: space.model, revision: space.revision },
+        {
+          timeoutMs: 1500,
+          maxInputBytes: 4096,
+          maxCandidates: 20,
+          maxOutputTokens: 32,
+          maxConcurrent: 1,
+        },
+      ),
+    run,
+    handler,
+  );
 }
 test('authenticated query/document float embeddings preserve ordinal order and space identity', async () => {
   let calls = 0;
@@ -148,10 +142,7 @@ test('embedding rejects malformed dimensions, ordinals, non-unit and wrong model
 });
 test('invalid role payload, model profile, auth and concurrency fail before/without fallback', async () => {
   let calls = 0;
-  let entered!: () => void;
-  const waiting = new Promise<void>((r) => {
-    entered = r;
-  });
+  const { arrive: entered, waiting } = requestArrival();
   await fixture(
     async (cfg) => {
       const t = new LoopbackEmbeddingTransport();
@@ -192,12 +183,9 @@ test('invalid role payload, model profile, auth and concurrency fail before/with
       });
       const abort = new AbortController();
       const pending = t.embed(cfg, space, 'query', query, token, context(abort.signal));
-      await waiting;
-      await assert.rejects(t.embed(cfg, space, 'query', query, token, context()), {
-        message: 'QUOTA_EXCEEDED',
-      });
-      abort.abort();
-      await assert.rejects(pending, { message: 'CANCELLED' });
+      await assertQuotaThenCancel(waiting, pending, abort, () =>
+        t.embed(cfg, space, 'query', query, token, context()),
+      );
       assert.equal(calls, 2);
     },
     (req, res) => {
@@ -209,25 +197,7 @@ test('invalid role payload, model profile, auth and concurrency fail before/with
   );
 });
 const scopeId = hash('synthetic-embedding-scope');
-const bytes = documents.passages.map((p) => Buffer.from('# Synthetic\n' + p.text + '\n'));
-const hits: EvidenceHit[] = bytes.map((raw, i) => {
-  const doc = parseMarkdown('fixture-' + i + '.md', raw, scopeId);
-  const block = doc.blocks[1]!;
-  return {
-    sourceId: doc.sourceId,
-    sourceSha256: doc.sha256,
-    originalExcerpt: block.originalText,
-    sourceLocators: [block.locator],
-    rank: i + 1,
-    lexicalRank: i + 1,
-    retrievalMode: 'lexical',
-    indexGenerationId: hash('generation'),
-    score: 2 - i,
-    headings: [],
-    wikiLinks: [],
-    properties: [],
-  };
-});
+const { bytes, hits } = loopbackEvidence(scopeId, documents.passages, 'fixture-');
 function approve(config: ProviderConfig, purpose: 'query' | 'document'): EmbeddingApproval {
   const candidates =
     purpose === 'query' ? [] : hits.map((hit) => ({ hit, classification: 'synthetic' as const }));
