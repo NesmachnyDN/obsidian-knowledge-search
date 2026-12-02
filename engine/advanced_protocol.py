@@ -329,14 +329,8 @@ def markdown_properties(raw: bytes) -> tuple[list[dict], list[str]]:
         return [], ["invalid-front-matter"]
 
 
-def locator(block: Any, digest_: str, slice_start: int = 0, slice_end: int | None = None) -> dict:
-    text = block.text
-    if slice_end is None:
-        slice_end = len(text)
-    if not 0 <= slice_start <= slice_end <= len(text):
-        raise ValueError("source slice outside original block")
-    issues: list[str] = []
-    result = dict(
+def _unavailable_locator(block: Any, digest_: str, diagnostics: list[str]) -> dict:
+    return dict(
         locatorKind="unavailable",
         sourceVersion=digest_,
         blockOrder=block.order,
@@ -352,8 +346,18 @@ def locator(block: Any, digest_: str, slice_start: int = 0, slice_end: int | Non
         locations=[],
         table=block.table,
         row=block.row,
-        diagnostics=issues,
+        diagnostics=diagnostics,
     )
+
+
+def locator(block: Any, digest_: str, slice_start: int = 0, slice_end: int | None = None) -> dict:
+    text = block.text
+    if slice_end is None:
+        slice_end = len(text)
+    if not 0 <= slice_start <= slice_end <= len(text):
+        raise ValueError("source slice outside original block")
+    issues: list[str] = []
+    result = _unavailable_locator(block, digest_, issues)
     if block.span is not None:
         s = block.span
         if s.end - s.start != len(text.encode("utf-8")):
@@ -450,24 +454,7 @@ def _cell_locator(cell: Any, block: Any, digest_: str) -> dict:
             cellCoordinateOrigin=cell.native.cell_coordinate_origin,
         )
     else:
-        info = dict(
-            locatorKind="unavailable",
-            sourceVersion=digest_,
-            blockOrder=block.order,
-            byteStart=None,
-            byteEnd=None,
-            charStart=None,
-            charEnd=None,
-            lineStart=None,
-            lineEnd=None,
-            nativeItemRef=None,
-            nativeRepresentation=None,
-            contentLayer=None,
-            locations=[],
-            table=block.table,
-            row=block.row,
-            diagnostics=["cell-locator-unavailable"],
-        )
+        info = _unavailable_locator(block, digest_, ["cell-locator-unavailable"])
     return info
 
 

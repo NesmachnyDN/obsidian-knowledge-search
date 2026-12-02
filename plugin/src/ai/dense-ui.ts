@@ -74,6 +74,15 @@ export function mountDensePanel(
     parent.appendChild(el);
     return el;
   };
+  const addOptions = (
+    select: HTMLSelectElement,
+    options: readonly (readonly [string, string])[],
+  ): void => {
+    for (const [value, label] of options) {
+      const option = add(select, 'option', label);
+      option.value = value;
+    }
+  };
   add(panel, 'h3', 'Optional local API dense / hybrid search');
   add(
     panel,
@@ -91,25 +100,19 @@ export function mountDensePanel(
   dimension.placeholder = 'Declared vector dimension';
   const mode = add(panel, 'select', '', 'oks-dense-mode');
   mode.setAttribute('aria-label', 'API search mode');
-  for (const [v, t] of [
+  addOptions(mode, [
     ['', 'Select API search mode'],
     ['dense', 'Dense (terms mode only)'],
     ['hybrid', 'Hybrid (lexical + dense)'],
-  ]) {
-    const opt = add(mode, 'option', t!);
-    opt.value = v!;
-  }
+  ]);
   const policyInput = add(panel, 'section', '', 'oks-dense-policy-input');
   const policyClass = add(policyInput, 'select', '', 'oks-dense-policy-classification');
   policyClass.setAttribute('aria-label', 'Free-text classification');
-  for (const [v, t] of [
+  addOptions(policyClass, [
     ['', 'Select free-text classification'],
     ['synthetic', 'Synthetic test data'],
     ['public', 'Public data'],
-  ]) {
-    const opt = add(policyClass, 'option', t!);
-    opt.value = v!;
-  }
+  ]);
   const policyToken = add(policyInput, 'input', '', 'oks-dense-policy-token');
   policyToken.type = 'password';
   policyToken.autocomplete = 'off';
@@ -297,14 +300,11 @@ export function mountDensePanel(
         'aria-label',
         'Classification of query and all selected evidence',
       );
-      for (const [v, t] of [
+      addOptions(classification, [
         ['', 'Select classification'],
         ['synthetic', 'Synthetic test data'],
         ['public', 'Public data'],
-      ]) {
-        const opt = add(classification, 'option', t!);
-        opt.value = v!;
-      }
+      ]);
       const token = add(previewArea, 'input', '', 'oks-dense-token');
       token.type = 'password';
       token.autocomplete = 'off';
