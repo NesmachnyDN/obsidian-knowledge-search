@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { isRecord } from './contracts';
+import { isRecord } from './source-contracts';
 import { StandaloneError } from './shared';
 
 export type GenerationPointer<Schema extends string> = {
