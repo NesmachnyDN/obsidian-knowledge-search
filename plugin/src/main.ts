@@ -79,6 +79,7 @@ import { registerCoreCommands, registerAdvancedCommands } from './search/host-co
 import { nativeSourceObligations, registerNativeSourceEvents } from './search/host-source-events';
 import { obsidianNavigator, obsidianAttachmentLinks } from './search/obsidian-navigation';
 import { verifySpan, type SourceNavigator } from './search/navigation';
+import { SettingsLifecycleQueue } from './search/settings-lifecycle-queue';
 import {
   captureNativeExclusions,
   type NativeExclusionLease,
@@ -109,10 +110,6 @@ export default class SyntheticEvidencePlugin extends Plugin {
   private baselineOpening = false;
   private denseHost?: ApiDenseHost;
   private denseSettingsChanging = false;
-  // Retain the last completely applied runtime configuration until a
-  // successful save and application reconcile any interrupted transaction.
-  private settingsRuntimeBase?: SearchSettings;
-  private settingsApplyInterrupted = false;
   private readonly denseUi = new DenseUiController({
     host: () => (this.unloaded || this.denseSettingsChanging ? undefined : this.denseHost),
     sharedFence: () =>
@@ -189,7 +186,10 @@ export default class SyntheticEvidencePlugin extends Plugin {
         : null;
     },
   };
-  private settingsQueue: Promise<void> = Promise.resolve();
+  private readonly settingsLifecycleQueue = new SettingsLifecycleQueue();
+  private get settingsQueue(): Promise<void> {
+    return this.settingsLifecycleQueue.settled;
+  }
   private purgeInFlight?: Promise<number>;
   readonly advancedHealth = new AdvancedHealthBridge();
   readonly advancedIngestion = new AdvancedIngestionManager((work) =>
@@ -774,13 +774,13 @@ export default class SyntheticEvidencePlugin extends Plugin {
   }
   private queueSettings(change: (current: SearchSettings) => SearchSettings): Promise<void> {
     if (this.unloaded) return Promise.resolve();
-    const task = this.settingsQueue.then(async () => {
+    const task = this.settingsLifecycleQueue.enqueue(async () => {
       if (this.purgeInFlight) await this.purgeInFlight.catch(() => {});
       if (this.unloaded) return;
       const settings = parseSettings(change(this.settings));
       if (this.unloaded) return;
-      const recovering = this.settingsRuntimeBase !== undefined;
-      const repairing = this.settingsApplyInterrupted;
+      const recovering = this.settingsLifecycleQueue.recovering;
+      const repairing = this.settingsLifecycleQueue.repairing;
       if (!recovering && JSON.stringify(settings) === JSON.stringify(this.settings)) return;
       // A view preference never revokes live requests, grants or index state.
       const { presentationMode: _oldMode, ...beforeRuntime } = this.settings;
@@ -807,7 +807,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
         // can unload this instance and start a replacement before persistence
         // has been reserved. Never start a new write after terminal unload.
         if (this.unloaded) return;
-        this.settingsRuntimeBase ??= this.settings;
+        this.settingsLifecycleQueue.reserveRuntimeBase(this.settings);
         try {
           await this.persistSettings(settings);
         } catch (error) {
@@ -838,10 +838,10 @@ export default class SyntheticEvidencePlugin extends Plugin {
         // Persistence committed. Admission has remained fenced since the first
         // retirement; publish the persisted preferences before any fallible
         // teardown so recovery cannot resurrect the previous configuration.
-        const before = this.settingsRuntimeBase;
+        const before = this.settingsLifecycleQueue.runtimeBase();
         const documentChanged =
           JSON.stringify(before.attachments) !== JSON.stringify(settings.attachments);
-        this.settingsApplyInterrupted = true;
+        this.settingsLifecycleQueue.markRuntimeApplicationInterrupted();
         this.settings = settings;
         this.standaloneError = null;
         this.searchController.assertSourceRetirementSettled();
@@ -894,16 +894,14 @@ export default class SyntheticEvidencePlugin extends Plugin {
         }
         this.searchController.assertSourceRetirementSettled();
         this.standalone?.configureGraph(configuredGraph(settings.graph));
-        this.settingsRuntimeBase = undefined;
-        this.settingsApplyInterrupted = false;
+        this.settingsLifecycleQueue.completeRuntimeApplication();
       } finally {
         // A successful host retirement alone cannot reconcile a failed save
         // or partially applied runtime. Keep authority closed until retry.
-        this.denseSettingsChanging = this.settingsRuntimeBase !== undefined;
+        this.denseSettingsChanging = this.settingsLifecycleQueue.runtimeApplicationPending;
         if (!this.denseSettingsChanging) this.searchController.endRuntimeSettingsChange();
       }
     });
-    this.settingsQueue = task.catch(() => {});
     return task;
   }
   /** A deliberate disabled-only operation, serialized against restart and reload. */
@@ -1313,32 +1311,34 @@ export default class SyntheticEvidencePlugin extends Plugin {
     const closing = this.stopStandalone(true);
     const settled = Promise.all([startup, closing]);
     void settled.catch(() => {});
-    const task = this.settingsQueue.then(async () => {
-      await settled;
-      this.searchController.assertSourceRetirementSettled();
-      if (this.unloaded || !this.layoutReady || !this.settings.enabled) return;
-      // A broken matcher or missed event is not a license to spin creating
-      // new owners. Require explicit rebuild after verified repair.
-      if (reason === 'event') await this.initializeStandalone();
-      else {
-        this.standaloneError = 'SEARCH_SCOPE_INVALID';
-        this.searchController.configure(
-          this.settings.enabled,
-          this.settings.paused,
-          this.standaloneError,
-        );
-      }
-    });
-    this.settingsQueue = task.catch(() => {
-      if (!this.unloaded && this.lifecycleRevision === retiredRevision && !this.standalone) {
-        this.standaloneError = 'INTERNAL_FAILURE';
-        this.searchController.configure(
-          this.settings.enabled,
-          this.settings.paused,
-          this.standaloneError,
-        );
-      }
-    });
+    this.settingsLifecycleQueue.enqueue(
+      async () => {
+        await settled;
+        this.searchController.assertSourceRetirementSettled();
+        if (this.unloaded || !this.layoutReady || !this.settings.enabled) return;
+        // A broken matcher or missed event is not a license to spin creating
+        // new owners. Require explicit rebuild after verified repair.
+        if (reason === 'event') await this.initializeStandalone();
+        else {
+          this.standaloneError = 'SEARCH_SCOPE_INVALID';
+          this.searchController.configure(
+            this.settings.enabled,
+            this.settings.paused,
+            this.standaloneError,
+          );
+        }
+      },
+      () => {
+        if (!this.unloaded && this.lifecycleRevision === retiredRevision && !this.standalone) {
+          this.standaloneError = 'INTERNAL_FAILURE';
+          this.searchController.configure(
+            this.settings.enabled,
+            this.settings.paused,
+            this.standaloneError,
+          );
+        }
+      },
+    );
   }
   /** One captured native matcher, including live host/adapter identity. */
   private captureNativeExclusions(
