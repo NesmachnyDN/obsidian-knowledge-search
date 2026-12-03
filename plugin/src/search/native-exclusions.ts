@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import { hash, StandaloneError } from '../standalone/contracts';
 import {
   liveRevocationSignal,
@@ -32,6 +33,44 @@ export type NativeExclusionLease = Readonly<{
   scope: RevocableHardSearchScope;
   dispose(): void;
 }>;
+type RootedNativeLease = NativeExclusionLease & { readonly rootPath: string };
+
+/** Pins the native app, vault, metadata and adapter for a single source lease. */
+export function captureNativeHostLease(
+  readApp: () => { vault: { adapter: unknown }; metadataCache: unknown },
+  adapter: { getBasePath(): string },
+  root: string,
+  platform: () => NativeExclusionPlatform,
+  retire: (lease: RootedNativeLease, reason: NativeExclusionRetirement) => void,
+): RootedNativeLease {
+  const app = readApp(),
+    vault = app.vault,
+    metadata = app.metadataCache;
+  const current = () =>
+    readApp() === app &&
+    app.vault === vault &&
+    app.metadataCache === metadata &&
+    vault.adapter === adapter &&
+    adapter.getBasePath() === root;
+  let lease: RootedNativeLease | undefined;
+  const captured = captureNativeExclusions(
+    {
+      get vault() {
+        return current() ? vault : undefined;
+      },
+      get metadataCache() {
+        return current() ? metadata : undefined;
+      },
+    },
+    platform(),
+    (reason) => {
+      if (lease) retire(lease, reason);
+    },
+  );
+  lease = Object.freeze({ ...captured, rootPath: resolve(root) });
+  return lease;
+}
+
 const invalid = (): StandaloneError => new StandaloneError('SEARCH_SCOPE_INVALID');
 const object = (value: unknown): value is object => value !== null && typeof value === 'object';
 
