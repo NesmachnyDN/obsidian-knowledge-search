@@ -45,6 +45,7 @@ import { ObserverDispatcher, type ObserverChannel } from './observer-dispatcher'
 import { BasicRequestOwner } from './basic-request-owner';
 import { GraphOperationOwner, type GraphOperation } from './graph-operation-owner';
 import { RetainedChatSessionStore, type RetainedChatSession } from './retained-chat-session-owner';
+import { verifyRetainedHistory } from './retained-history-verification';
 import { ScopedOperationLifecycle, ScopedRetrievalSlot } from './scoped-retrieval-owner';
 import { SourceAuthority, type SourceRevisionSeal } from './source-authority';
 import {
@@ -1218,33 +1219,24 @@ export class SearchController {
             ||!this.historyCompatible(entry,scope.snapshot,pref))throw new ProviderFailure('SOURCE_STALE');
           check();
         };
-        await operation.read(compatible, () => scope.verify());
-        const versions = new Map(
-          scope.snapshot.sources.map((source) => [source.sourceId, source.sourceSha256]),
-        );
-        for (const turn of history)
-          for (const claim of turn.claims)
-            for (const citation of claim.citations) {
-              if (
-                versions.get(citation.sourceId) !== citation.sourceSha256 ||
-                citation.indexGenerationId !== turn.generationId
-              )
-                throw new ProviderFailure('SOURCE_STALE');
-              await operation.read(compatible, () => port.verify(structuredClone(citation)));
-            }
-        await operation.read(compatible, () => scope.verify());
-        const authority: NavigationAuthority = Object.freeze({
-          current: compatible,
-          verify: async () => {
-            await operation.read(compatible, () => scope.verify());
+        await verifyRetainedHistory(
+          {
+            operation,
+            current: compatible,
+            history,
+            scope: { snapshot: scope.snapshot, verify: () => scope.verify() },
+            citations: { verify: (citation) => port.verify(citation) },
           },
-        });
-        const value=await complete(history,authority);compatible();
-        this.retainedSessions.touch(session, history, Date.now());
-        operation.clearTimeout();
-        operation.finishWork();
-        this.scopedSlot.release(operation);
-        finish({apiVersion:1,ok:true,value});
+          async (authority) => {
+            const value = await complete(history, authority);
+            compatible();
+            this.retainedSessions.touch(session, history, Date.now());
+            operation.clearTimeout();
+            operation.finishWork();
+            this.scopedSlot.release(operation);
+            finish({ apiVersion: 1, ok: true, value });
+          },
+        );
       }catch(error){
         if(!operation.retired){
           clear();
