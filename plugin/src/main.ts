@@ -9,12 +9,13 @@ import {
   type GenerationPolicyHostState,
 } from './ai/generation-policy-host';
 import { GenerationCredentialAuthority } from './ai/generation-credential';
+import { GenerationPolicyGate, type ProcessingPolicyInput } from './ai/generation-policy';
 import {
-  GenerationPolicyGate,
-  policyOriginals,
-  type ProcessingPolicyInput,
-} from './ai/generation-policy';
-import { configDigest } from './ai/disclosure';
+  constructPolicyHostState,
+  policyHostSelected,
+  type PolicyHostConfiguration,
+  type PolicyHostRuntime,
+} from './ai/host-policy-input';
 import { NewMaterialTracker } from './ai/new-material-tracker';
 import { NativeLifecycleOwner } from './ai/native-lifecycle-owner';
 import { InitialBaselineModal, baselineNotice } from './ai/native-baseline-modal';
@@ -230,25 +231,19 @@ export default class SyntheticEvidencePlugin extends Plugin {
   // Cloud selection is never a local pilot. Actual profile admission is a
   // later provider-specific gate; a configured URL cannot issue a profile.
   private readonly generationPolicyHost = new GenerationPolicyHost(
-    () =>
-      this.settings.ai.generation.state === 'configured' &&
-      this.settings.ai.generation.transport === 'cloud',
+    () => policyHostSelected(this.settings.ai.generation),
     () => this.standalone,
     (input) => this.policyHostState(input),
     this.lifecycleObserver,
   );
   private readonly rerankPolicyHost = new RerankPolicyHost(
-    () =>
-      this.settings.ai.reranking.state === 'configured' &&
-      this.settings.ai.reranking.transport === 'cloud',
+    () => policyHostSelected(this.settings.ai.reranking),
     () => this.standalone,
     (input) => this.policyHostState(input),
     this.lifecycleObserver,
   );
   private readonly embeddingPolicyHost = new ProcessingPolicyHost<'embedding'>(
-    () =>
-      this.settings.ai.embedding.state === 'configured' &&
-      this.settings.ai.embedding.transport === 'cloud',
+    () => policyHostSelected(this.settings.ai.embedding),
     () => this.standalone,
     (input) => this.policyHostState(input),
     'embedding',
@@ -261,60 +256,28 @@ export default class SyntheticEvidencePlugin extends Plugin {
       'role' | 'scopeId' | 'scopeSources' | 'sources'
     >,
   ): GenerationPolicyHostState | null {
-    const config = this.settings.ai[input.role],
-      reader = this.sourceReader;
-    if (
-      this.unloaded ||
-      this.denseSettingsChanging ||
-      !reader ||
-      reader.rootId !== input.scopeId ||
-      config.state !== 'configured' ||
-      this.currentNativeScopeId() !== input.scopeId ||
-      !policyOriginals(input).every((source) => this.nativePathAllowed(source.sourceId))
-    )
-      return null;
-    if (this.settings.effectivePolicy) {
-      const adapter = this.app.vault.adapter;
-      if (!(adapter instanceof FileSystemAdapter) || !reader.matchesRootPath(adapter.getBasePath()))
-        return null;
-      return {
-        config,
-        profile: null,
-        adapter: 'unadmitted-cloud',
-        policyRevision: String(this.searchController.sourceAuthorityRevision()),
-        configRevision: configDigest(input.role, config),
-        restrictions: [],
-        materials: [],
-        complete: true,
-        mode: 'effective',
-        effective: {
-          config: this.settings.effectivePolicy,
-          origins: policyOriginals(input).map(() => null),
-        },
-      };
-    }
-    // The prospective shared policy has no fresh descriptor proof at this
-    // synchronous boundary. Never substitute ephemeral dry-run provenance.
-    const materials = policyOriginals(input).map((source) => ({
-      lifecycle: {
-        state: 'unresolved' as const,
-        sourceId: source.sourceId,
-        sha256: source.sourceSha256,
-        rootId: reader.rootId,
-      },
-      provenance: null,
-    }));
-    return {
-      config,
-      profile: null,
-      adapter: 'unadmitted-cloud',
-      policyRevision: String(this.searchController.sourceAuthorityRevision()),
-      configRevision: configDigest(input.role, config),
-      restrictions: [],
-      rules: this.settings.markingRules,
-      materials,
-      complete: true,
+    const preference = this.settings.ai[input.role];
+    const reader = this.sourceReader;
+    const configuration: PolicyHostConfiguration = {
+      preference,
+      markingRules: () => this.settings.markingRules,
+      effectivePolicy: () => this.settings.effectivePolicy,
     };
+    const runtime: PolicyHostRuntime = {
+      unloaded: this.unloaded,
+      settingsChanging: this.denseSettingsChanging,
+      sourceRootId: reader?.rootId,
+      currentScopeId: () => this.currentNativeScopeId(),
+      sourceAuthorityRevision: () => this.searchController.sourceAuthorityRevision(),
+      trustedFilesystem: () => {
+        const adapter = this.app.vault.adapter;
+        return (
+          adapter instanceof FileSystemAdapter && !!reader?.matchesRootPath(adapter.getBasePath())
+        );
+      },
+      pathAllowed: (sourceId) => this.nativePathAllowed(sourceId),
+    };
+    return constructPolicyHostState(input, configuration, runtime);
   }
   readonly searchController: SearchController = new SearchController(
     async (hit, authority) => {
