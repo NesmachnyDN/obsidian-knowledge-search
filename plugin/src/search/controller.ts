@@ -1155,17 +1155,27 @@ export class SearchController {
             ||!this.historyCompatible(entry,scope.snapshot,pref))throw new ProviderFailure('SOURCE_STALE');
           check();
         };
-        compatible();await scope.verify();compatible();
-        const versions=new Map(scope.snapshot.sources.map(source=>[source.sourceId,source.sourceSha256]));
-        for(const turn of history)for(const claim of turn.claims)for(const citation of claim.citations){
-          if(versions.get(citation.sourceId)!==citation.sourceSha256||citation.indexGenerationId!==turn.generationId)
-            throw new ProviderFailure('SOURCE_STALE');
-          await port.verify(structuredClone(citation));compatible();
-        }
-        await scope.verify();compatible();
-        const authority:NavigationAuthority=Object.freeze({current:compatible,verify:async()=>{
-          compatible();await scope.verify();compatible();
-        }});
+        await operation.read(compatible, () => scope.verify());
+        const versions = new Map(
+          scope.snapshot.sources.map((source) => [source.sourceId, source.sourceSha256]),
+        );
+        for (const turn of history)
+          for (const claim of turn.claims)
+            for (const citation of claim.citations) {
+              if (
+                versions.get(citation.sourceId) !== citation.sourceSha256 ||
+                citation.indexGenerationId !== turn.generationId
+              )
+                throw new ProviderFailure('SOURCE_STALE');
+              await operation.read(compatible, () => port.verify(structuredClone(citation)));
+            }
+        await operation.read(compatible, () => scope.verify());
+        const authority: NavigationAuthority = Object.freeze({
+          current: compatible,
+          verify: async () => {
+            await operation.read(compatible, () => scope.verify());
+          },
+        });
         const value=await complete(history,authority);compatible();
         this.retainedSessions.touch(session, history, Date.now());
         operation.clearTimeout();
@@ -1641,9 +1651,7 @@ export class SearchController {
     const result = new Promise<ApiResult<RetainedScopedView>>(resolve=>{retained.finishRead=resolve;});
     void (async()=>{
       try {
-        check();
-        await lease.verify();
-        check();
+        await operation.read(check, () => lease.verify());
         const detached = structuredClone({scope:lease.snapshot,response});
         check();
         retained.finishRead?.({apiVersion:1,ok:true,value:detached});

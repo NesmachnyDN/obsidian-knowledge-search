@@ -63,6 +63,23 @@ export class ScopedOperationLifecycle<Result, Retained> {
     };
   }
 
+  /**
+   * Runs one exact lease-backed read.  Currentness is checked on both sides of
+   * the await, and its physical claim belongs to this operation until the read
+   * actually settles.  Callers receive neither the slot nor a release right.
+   */
+  async read<T>(current: () => void, action: () => Promise<T>): Promise<T> {
+    const finish = this.beginPhysicalRead();
+    try {
+      current();
+      const value = await action();
+      current();
+      return value;
+    } finally {
+      finish();
+    }
+  }
+
   setTimeout(callback: () => void, duration: number): void {
     this.#timer = setTimeout(callback, duration);
   }
