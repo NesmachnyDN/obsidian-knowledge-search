@@ -5,7 +5,7 @@ import { EvidenceReranker } from '../ai/rerank-evidence';
 import { pilotConfig } from '../ai/loopback-rerank';
 import { bindActiveDeadline, remainingOperationMs, deadlineFailure, cancelActiveDeadline } from '../ai/active-deadline';
 import { RerankRuntimeProfiles, type RerankAdmission } from '../ai/rerank-profile';
-import { configDigest, type Classification, type DisclosureGrant } from '../ai/disclosure';
+import { configDigest, type Classification } from '../ai/disclosure';
 import { GenerationCredentialAuthority, type GenerationCredentialStamp } from '../ai/generation-credential';
 import { GenerationPolicyGate, generationPolicyPayload, generationPolicySourceDigest, uniquePolicySources, type GenerationPolicyBinding, type GenerationPolicyInput, type GenerationHistoryScope, type GenerationPolicyPort, type RerankPolicyPort, type ProcessingPolicyInput } from '../ai/generation-policy';
 import {
@@ -71,6 +71,18 @@ import {
   type GenerationTransition,
 } from './generation-transition-owner';
 import { dispatchConfirmedEvidence } from './confirmed-evidence-dispatch';
+import {
+  RetainedGenerationLifecycle,
+  composeRetainedQuestion,
+  retainedDisclosureGrant,
+  type RetainedChatClassificationDraft,
+  type RetainedChatGenerationPreview,
+} from './retained-generation-lifecycle';
+
+export type {
+  RetainedChatClassificationDraft,
+  RetainedChatGenerationPreview,
+} from './retained-generation-lifecycle';
 
 export type ApiError = { apiVersion: 1; ok: false; error: string };
 export type ApiResult<T> = { apiVersion: 1; ok: true; value: T } | ApiError;
@@ -142,19 +154,6 @@ export type RetainedChatSessionOwner = object;
 export type RetainedChatTurnOwner = object;
 export type RetainedScopedRetrievalTurn = Readonly<{ owner: RetainedChatTurnOwner; result: Promise<ApiResult<SearchResponse>> }>;
 export type RetainedScopedView = { scope: ScopeSnapshot; response: SearchResponse };
-/** A detached host view.  Its object identity is checked internally; it is not a
- * lease, credential, disclosure grant, or transport capability. */
-export type RetainedChatClassificationDraft = Readonly<{
-  id: string; credentialStamp: GenerationCredentialStamp;
-  question: Readonly<{ id: string; digest: string; text: string; classification: Classification }>;
-  priorQuestions: readonly Readonly<{ id: string; turnId:string; digest: string; text: string; classification: Classification }>[];
-  evidence: readonly Readonly<{ id: string; digest: string; sourceId: string; sourceSha256: string;
-    locatorDigest: string; excerpt: string; classification: Classification }>[];
-}>;
-export type RetainedChatGenerationPreview = RetainedChatClassificationDraft & Readonly<{
-  scopeDigest:string; scopeId:string; config:Readonly<ProviderConfig>; expiresUnixMs:number; inputBytes:number;
-  composedQuestion:Readonly<{text:string;digest:string;classification:Classification}>; policy?:GenerationPolicyBinding;
-}>;
 const SCOPED_RETRIEVAL_TIMEOUT_MS = 30_000;
 const MAX_CHAT_SESSIONS = 4;
 const MAX_COMPLETED_TURNS = 12;
@@ -169,15 +168,22 @@ type ChatHistoryLineage = Readonly<{
 }>;
 export type CompletedChatTurn = Readonly<{id:string; question:string; questionDigest:string; claims:readonly GeneratedEvidenceClaim[];
   scopeDigest:string; configuration:string; generationId:string; sourceRevision:number; completedAt:number; lineage:ChatHistoryLineage}>;
-type RetainedScopedTurn = { readonly session: RetainedChatSessionOwner; readonly owner: RetainedChatTurnOwner;
-  lease?: ChatScopeLease; response?: SearchResponse; check?: () => void;
+type RetainedScopedTurn = {
+  readonly session: RetainedChatSessionOwner;
+  readonly owner: RetainedChatTurnOwner;
+  lease?: ChatScopeLease;
+  response?: SearchResponse;
+  check?: () => void;
   finishRead?: (value: ApiResult<RetainedScopedView>) => void;
-  rejectCredential?: (error:ProviderFailure)=>void; rejectPreview?: (error:ProviderFailure)=>void; configuration?:string; question?:string;
-  draft?: RetainedDraft; preview?: RetainedPreview; generationBusy?:boolean; priorIds?:readonly string[]; prior?:readonly Pick<CompletedChatTurn,'id'|'question'|'questionDigest'>[];
-  credentialBound?:boolean; };
-type RetainedDraft = { readonly view: RetainedChatClassificationDraft; readonly configuration:string;
-  readonly stamp:GenerationCredentialStamp; readonly labels:Map<string,Classification>; };
-type RetainedPreview = { readonly view:RetainedChatGenerationPreview; readonly draft:RetainedDraft; readonly policyPort?:GenerationPolicyPort; readonly historyRevision:string|null };
+  rejectCredential?: (error: ProviderFailure) => void;
+  rejectPreview?: (error: ProviderFailure) => void;
+  configuration?: string;
+  question?: string;
+  readonly generation: RetainedGenerationLifecycle;
+  priorIds?: readonly string[];
+  prior?: readonly Pick<CompletedChatTurn, 'id' | 'question' | 'questionDigest'>[];
+  credentialBound?: boolean;
+};
 type ActiveScopedRetrieval = ScopedOperationLifecycle<
   ApiResult<SearchResponse>,
   RetainedScopedTurn
@@ -1092,14 +1098,26 @@ export class SearchController {
     if (operation?.retained?.session === session) this.retireScopedRetrieval(operation,'CANCELLED');
   }
   /** Prior IDs are host-issued opaque completed-question IDs only. */
-  startRetainedChatTurn(session: RetainedChatSessionOwner, selector: unknown, input: unknown,
-    priorQuestionIds: unknown = []): RetainedScopedRetrievalTurn {
+  startRetainedChatTurn(
+    session: RetainedChatSessionOwner,
+    selector: unknown,
+    input: unknown,
+    priorQuestionIds: unknown = [],
+  ): RetainedScopedRetrievalTurn {
     const owner = this.retainedSessions.issueTurn(session) ?? Object.freeze({});
-    let priorIds:readonly string[];
-    try { priorIds=this.selectedPriorIds(session,priorQuestionIds); }
-    catch { return Object.freeze({owner,result:Promise.resolve(chatFailure('DISCLOSURE_DENIED'))}); }
-    const turn = this.beginScopedRetrieval(selector,input,{session,owner,priorIds});
-    return Object.freeze({owner,result:turn.result});
+    let priorIds: readonly string[];
+    try {
+      priorIds = this.selectedPriorIds(session, priorQuestionIds);
+    } catch {
+      return Object.freeze({ owner, result: Promise.resolve(chatFailure('DISCLOSURE_DENIED')) });
+    }
+    const turn = this.beginScopedRetrieval(selector, input, {
+      session,
+      owner,
+      priorIds,
+      generation: new RetainedGenerationLifecycle(),
+    });
+    return Object.freeze({ owner, result: turn.result });
   }
   private ownedRetainedTurn(session: RetainedChatSessionOwner, owner: RetainedChatTurnOwner): ActiveScopedRetrieval | undefined {
     const operation = this.scopedRetrieval;
@@ -1195,7 +1213,11 @@ export class SearchController {
       resolve: (result) => {
         if (!result.ok) finish(result);
       },
-      retained: { session, owner: Object.freeze({}) },
+      retained: {
+        session,
+        owner: Object.freeze({}),
+        generation: new RetainedGenerationLifecycle(),
+      },
     });
     this.scopedSlot.reserve(operation);
     const check=():void=>{
@@ -1265,8 +1287,7 @@ export class SearchController {
     this.retainedSessions.clearAllHistory();
   }
   private clearRetainedGeneration(retained: RetainedScopedTurn): void {
-    retained.draft=undefined;
-    retained.preview=undefined;
+    retained.generation.clear();
   }
   private retainedGenerationCurrent(operation:ActiveScopedRetrieval, retained:RetainedScopedTurn,
     stamp:GenerationCredentialStamp): {config:ProviderConfig;binding:string;scopeId:string;port:RerankPort} {
@@ -1297,11 +1318,13 @@ export class SearchController {
       throw error instanceof ProviderFailure ? error : new ProviderFailure('CANCELLED');
     }
   }
-  private withRetainedGeneration<T>(operation:ActiveScopedRetrieval, action:()=>T):T {
+  private withRetainedGeneration<T>(operation: ActiveScopedRetrieval, action: () => T): T {
     operation.startWork();
-    operation.retained!.generationBusy = true;
-    try { return action(); } finally {
-      operation.retained!.generationBusy = false;
+    operation.retained!.generation.start();
+    try {
+      return action();
+    } finally {
+      operation.retained!.generation.finish();
       operation.finishWork();
       this.releaseRetiredScopedRetrieval();
     }
@@ -1338,14 +1361,6 @@ export class SearchController {
     if(!port)throw new ProviderFailure('DISCLOSURE_DENIED');
     const input=this.retainedPolicyInput(preview,scope,hits,stamp,context);
     return this.generationPolicyGate.evaluate(port,input,context,()=>current()&&this.selectedGenerationPolicy()===port&&current());
-  }
-  private composeRetainedQuestion(draft:RetainedChatClassificationDraft):{text:string;digest:string;classification:Classification} {
-    if (!draft.priorQuestions.length) return {text:draft.question.text,digest:hash(draft.question.text),classification:draft.question.classification};
-    const text=[...draft.priorQuestions.map((item,index)=>`Prior user question ${index+1}:\n${item.text}`),
-      `Current user question:\n${draft.question.text}`].join('\n\n');
-    const classification=draft.priorQuestions.some(item=>item.classification==='public') || draft.question.classification==='public'
-      ? 'public' : 'synthetic';
-    return {text,digest:hash(text),classification};
   }
   private serializedHistoryBytes(history:readonly CompletedChatTurn[],lastUsed:number):number {
     return Buffer.byteLength(JSON.stringify({history,lastUsed}),'utf8');
@@ -1423,96 +1438,186 @@ export class SearchController {
   }
   /** Classifications are explicit, per detached item attestations.  Unknown and
    * restrictive labels never become consent by omission or by a bulk choice. */
-  createRetainedChatClassificationDraft(session:RetainedChatSessionOwner,owner:RetainedChatTurnOwner,
-    stamp:GenerationCredentialStamp):RetainedChatClassificationDraft {
-    const operation=this.ownedRetainedTurn(session,owner), retained=operation?.retained;
-    if (!operation || !retained || operation.inFlight || !retained.response || !retained.question) throw new ProviderFailure('NOT_READY');
-    return this.withRetainedGeneration(operation,()=>{
-      const {binding,config}=this.retainedGenerationCurrent(operation,retained,stamp);
-      if(retained.response!.status!=='ok' || !retained.response!.hits.length) {
-        this.retireScopedRetrieval(operation,'INSUFFICIENT_EVIDENCE');
+  createRetainedChatClassificationDraft(
+    session: RetainedChatSessionOwner,
+    owner: RetainedChatTurnOwner,
+    stamp: GenerationCredentialStamp,
+  ): RetainedChatClassificationDraft {
+    const operation = this.ownedRetainedTurn(session, owner),
+      retained = operation?.retained;
+    if (!operation || !retained || operation.inFlight || !retained.response || !retained.question)
+      throw new ProviderFailure('NOT_READY');
+    return this.withRetainedGeneration(operation, () => {
+      const { binding, config } = this.retainedGenerationCurrent(operation, retained, stamp);
+      if (retained.response!.status !== 'ok' || !retained.response!.hits.length) {
+        this.retireScopedRetrieval(operation, 'INSUFFICIENT_EVIDENCE');
         throw new StandaloneError('INSUFFICIENT_EVIDENCE');
       }
-      this.retainedInputBytes(retained.question!,retained.response!.hits,config);
-      const labels=new Map<string,Classification>();
-      const view=this.retainedDraftView(retained.question!,retained.response!,stamp,labels,retained.prior);
-      retained.draft={view,configuration:binding,stamp:Object.freeze({...stamp}),labels};
-      retained.preview=undefined;
+      this.retainedInputBytes(retained.question!, retained.response!.hits, config);
+      const labels = new Map<string, Classification>();
+      const view = this.retainedDraftView(
+        retained.question!,
+        retained.response!,
+        stamp,
+        labels,
+        retained.prior,
+      );
+      retained.generation.replaceDraft({
+        view,
+        configuration: binding,
+        stamp: Object.freeze({ ...stamp }),
+        labels,
+      });
       return view;
     });
   }
-  attestRetainedChatClassification(session:RetainedChatSessionOwner,owner:RetainedChatTurnOwner,
-    draft:RetainedChatClassificationDraft,itemId:string,classification:Classification|'blocked'):RetainedChatClassificationDraft {
-    const operation=this.ownedRetainedTurn(session,owner), retained=operation?.retained, record=retained?.draft;
-    if (!operation || !retained || operation.inFlight || !record || record.view!==draft)
+  attestRetainedChatClassification(
+    session: RetainedChatSessionOwner,
+    owner: RetainedChatTurnOwner,
+    draft: RetainedChatClassificationDraft,
+    itemId: string,
+    classification: Classification | 'blocked',
+  ): RetainedChatClassificationDraft {
+    const operation = this.ownedRetainedTurn(session, owner),
+      retained = operation?.retained,
+      record = retained?.generation.draft;
+    if (!operation || !retained || operation.inFlight || !record || record.view !== draft)
       throw new ProviderFailure('DISCLOSURE_DENIED');
-    return this.withRetainedGeneration(operation,()=>{
-      this.retainedGenerationCurrent(operation,retained,record.stamp);
-      const known=[draft.question.id,...draft.priorQuestions.map(item=>item.id),...draft.evidence.map(item=>item.id)];
+    return this.withRetainedGeneration(operation, () => {
+      this.retainedGenerationCurrent(operation, retained, record.stamp);
+      const known = [
+        draft.question.id,
+        ...draft.priorQuestions.map((item) => item.id),
+        ...draft.evidence.map((item) => item.id),
+      ];
       if (!known.includes(itemId)) throw new ProviderFailure('DISCLOSURE_DENIED');
-      if (classification!=='synthetic' && classification!=='public') {
+      if (classification !== 'synthetic' && classification !== 'public') {
         this.clearRetainedHistory(retained.session);
-        this.retireScopedRetrieval(operation,'DISCLOSURE_DENIED');
+        this.retireScopedRetrieval(operation, 'DISCLOSURE_DENIED');
         throw new ProviderFailure('DISCLOSURE_DENIED');
       }
-      if(this.selectedGenerationPolicy()&&draft.evidence.some(item=>item.id===itemId))throw new ProviderFailure('DISCLOSURE_DENIED');
-      retained.preview=undefined;
-      record.labels.set(itemId,classification);
-      const view=this.retainedDraftView(retained.question!,retained.response!,record.stamp,record.labels,retained.prior);
-      retained.draft={...record,view};
+      if (this.selectedGenerationPolicy() && draft.evidence.some((item) => item.id === itemId))
+        throw new ProviderFailure('DISCLOSURE_DENIED');
+      retained.generation.invalidatePreview();
+      record.labels.set(itemId, classification);
+      const view = this.retainedDraftView(
+        retained.question!,
+        retained.response!,
+        record.stamp,
+        record.labels,
+        retained.prior,
+      );
+      retained.generation.replaceDraft({ ...record, view });
       return view;
     });
   }
-  prepareRetainedChatGeneration(session:RetainedChatSessionOwner,owner:RetainedChatTurnOwner,
-    draft:RetainedChatClassificationDraft):Promise<RetainedChatGenerationPreview> {
-    const operation=this.ownedRetainedTurn(session,owner), retained=operation?.retained, record=retained?.draft;
-    if (!operation || !retained || operation.inFlight || !record || record.view!==draft || retained.preview)
+  prepareRetainedChatGeneration(
+    session: RetainedChatSessionOwner,
+    owner: RetainedChatTurnOwner,
+    draft: RetainedChatClassificationDraft,
+  ): Promise<RetainedChatGenerationPreview> {
+    const operation = this.ownedRetainedTurn(session, owner),
+      retained = operation?.retained,
+      record = retained?.generation.draft;
+    if (
+      !operation ||
+      !retained ||
+      operation.inFlight ||
+      !record ||
+      record.view !== draft ||
+      retained.generation.preview
+    )
       return Promise.reject(new ProviderFailure('DISCLOSURE_DENIED'));
-    const allowed=(c:Classification)=>c==='synthetic'||c==='public';
-    if (!allowed(draft.question.classification) || draft.priorQuestions.some(item=>!allowed(item.classification))
-      || (!this.selectedGenerationPolicy()&&draft.evidence.some(item=>!allowed(item.classification))))
+    const allowed = (c: Classification) => c === 'synthetic' || c === 'public';
+    if (
+      !allowed(draft.question.classification) ||
+      draft.priorQuestions.some((item) => !allowed(item.classification)) ||
+      (!this.selectedGenerationPolicy() &&
+        draft.evidence.some((item) => !allowed(item.classification)))
+    )
       return Promise.reject(new ProviderFailure('DISCLOSURE_DENIED'));
     operation.startWork();
-    retained.generationBusy = true;
-    const result=new Promise<RetainedChatGenerationPreview>((resolve,reject)=>{
-      retained.rejectPreview=reject;
-      void (async()=>{
+    retained.generation.start();
+    const result = new Promise<RetainedChatGenerationPreview>((resolve, reject) => {
+      retained.rejectPreview = reject;
+      void (async () => {
         try {
-          const current=()=>this.retainedGenerationCurrent(operation,retained,record.stamp);
-          const {config,scopeId,port}=current();
-          const lease=retained.lease!, hits=retained.response!.hits;
-          const scopeDigest=hash(JSON.stringify(lease.snapshot));
-          const composed=this.composeRetainedQuestion(draft);
-          const inputBytes=this.retainedInputBytes(composed.text,hits,config);
-          await lease.verify();current();
-          for(const hit of hits) {
-            await port.verify(structuredClone(hit));current();
+          const current = () => this.retainedGenerationCurrent(operation, retained, record.stamp);
+          const { config, scopeId, port } = current();
+          const lease = retained.lease!,
+            hits = retained.response!.hits;
+          const scopeDigest = hash(JSON.stringify(lease.snapshot));
+          const composed = composeRetainedQuestion(draft);
+          const inputBytes = this.retainedInputBytes(composed.text, hits, config);
+          await lease.verify();
+          current();
+          for (const hit of hits) {
+            await port.verify(structuredClone(hit));
+            current();
           }
-          if(scopeDigest!==hash(JSON.stringify(lease.snapshot)) || retained.draft!==record)
+          if (
+            scopeDigest !== hash(JSON.stringify(lease.snapshot)) ||
+            retained.generation.draft !== record
+          )
             throw new ProviderFailure('CANCELLED');
-          Object.freeze(config.identity);Object.freeze(config.limits);Object.freeze(config);
-          const bare={...draft,config,scopeId,scopeDigest,composedQuestion:Object.freeze(composed),
-            expiresUnixMs:operation.context.deadlineUnixMs,inputBytes};
-          const policyPort=this.selectedGenerationPolicy();
-          const historyRevision=this.historyPolicyRevision(lease.snapshot,config,policyPort);current();
-          const policy=policyPort?await this.evaluateRetainedGenerationPolicy(bare,lease.snapshot,hits,record.stamp,operation.context,()=>{current();return retained.draft===record&&this.selectedGenerationPolicy()===policyPort;}):undefined;
+          Object.freeze(config.identity);
+          Object.freeze(config.limits);
+          Object.freeze(config);
+          const bare = {
+            ...draft,
+            config,
+            scopeId,
+            scopeDigest,
+            composedQuestion: Object.freeze(composed),
+            expiresUnixMs: operation.context.deadlineUnixMs,
+            inputBytes,
+          };
+          const policyPort = this.selectedGenerationPolicy();
+          const historyRevision = this.historyPolicyRevision(lease.snapshot, config, policyPort);
           current();
-          if(this.selectedGenerationPolicy()!==policyPort||this.historyPolicyRevision(lease.snapshot,config,policyPort)!==historyRevision)
+          const policy = policyPort
+            ? await this.evaluateRetainedGenerationPolicy(
+                bare,
+                lease.snapshot,
+                hits,
+                record.stamp,
+                operation.context,
+                () => {
+                  current();
+                  return (
+                    retained.generation.draft === record &&
+                    this.selectedGenerationPolicy() === policyPort
+                  );
+                },
+              )
+            : undefined;
+          current();
+          if (
+            this.selectedGenerationPolicy() !== policyPort ||
+            this.historyPolicyRevision(lease.snapshot, config, policyPort) !== historyRevision
+          )
             throw new ProviderFailure('CANCELLED');
           current();
-          const preview=Object.freeze({...bare,...(policy?{policy}:{})});
-          retained.preview={view:preview,draft:record,policyPort,historyRevision};
+          const preview = Object.freeze({ ...bare, ...(policy ? { policy } : {}) });
+          retained.generation.replacePreview({
+            view: preview,
+            draft: record,
+            policyPort,
+            historyRevision,
+          });
           resolve(preview);
-        } catch(error) {
-          const reason=deadlineFailure(operation.context)??(error instanceof ProviderFailure?error:new ProviderFailure('SOURCE_STALE'));
+        } catch (error) {
+          const reason =
+            deadlineFailure(operation.context) ??
+            (error instanceof ProviderFailure ? error : new ProviderFailure('SOURCE_STALE'));
           // This preparation owns its terminal failure. Retire before notifying,
           // but do not let retirement's generic cancellation mask the typed cause.
-          retained.rejectPreview=undefined;
-          this.retireScopedRetrieval(operation,reason.code);
+          retained.rejectPreview = undefined;
+          this.retireScopedRetrieval(operation, reason.code);
           reject(reason);
         } finally {
           retained.rejectPreview = undefined;
-          retained.generationBusy = false;
+          retained.generation.finish();
           operation.finishWork();
           this.releaseRetiredScopedRetrieval();
         }
@@ -1522,82 +1627,180 @@ export class SearchController {
   }
   /** One-shot trusted-host consent.  The response is detached verified claims;
    * no grant, lease, raw provider body, or secret is returned. */
-  async confirmRetainedChatGeneration(session:RetainedChatSessionOwner,owner:RetainedChatTurnOwner,
-    preview:RetainedChatGenerationPreview):Promise<ApiResult<readonly GeneratedEvidenceClaim[]>> {
-    const operation=this.ownedRetainedTurn(session,owner), retained=operation?.retained, envelope=retained?.preview;
-    if (!operation || !retained || operation.inFlight || !envelope || envelope.view!==preview)
+  async confirmRetainedChatGeneration(
+    session: RetainedChatSessionOwner,
+    owner: RetainedChatTurnOwner,
+    preview: RetainedChatGenerationPreview,
+  ): Promise<ApiResult<readonly GeneratedEvidenceClaim[]>> {
+    const operation = this.ownedRetainedTurn(session, owner),
+      retained = operation?.retained,
+      previewEnvelope = retained?.generation.preview;
+    if (
+      !operation ||
+      !retained ||
+      operation.inFlight ||
+      !previewEnvelope ||
+      previewEnvelope.view !== preview
+    )
       return chatFailure('DISCLOSURE_DENIED');
     operation.startWork();
-    retained.generationBusy = true;
-    // Consume before any callback or source verification can reenter.
-    retained.preview=undefined;retained.draft=undefined;
     try {
-      const {config,binding,port,scopeId}=this.retainedGenerationCurrent(operation,retained,envelope.draft.stamp);
-      if (binding!==envelope.draft.configuration || !retained.response || !retained.lease || !retained.question
-        || preview.scopeId!==scopeId || preview.scopeDigest!==hash(JSON.stringify(retained.lease.snapshot)))
+      // Consume before any callback or source verification can reenter.
+      const envelope = retained.generation.consume(preview);
+      if (!envelope) throw new ProviderFailure('DISCLOSURE_DENIED');
+      const { config, binding, port, scopeId } = this.retainedGenerationCurrent(
+        operation,
+        retained,
+        envelope.draft.stamp,
+      );
+      if (
+        binding !== envelope.draft.configuration ||
+        !retained.response ||
+        !retained.lease ||
+        !retained.question ||
+        preview.scopeId !== scopeId ||
+        preview.scopeDigest !== hash(JSON.stringify(retained.lease.snapshot))
+      )
         throw new ProviderFailure('CANCELLED');
-      const query=preview.composedQuestion, candidates=retained.response.hits.map((hit,index)=>({hit,
-        classification:preview.policy?'unknown' as const:preview.evidence[index]!.classification}));
-      if (query.classification!=='synthetic' && query.classification!=='public'
-        || !!preview.policy!==!!this.selectedGenerationPolicy()
-        || (!preview.policy&&candidates.some(candidate=>candidate.classification!=='synthetic' && candidate.classification!=='public')))
+      const query = preview.composedQuestion,
+        candidates = retained.response.hits.map((hit, index) => ({
+          hit,
+          classification: preview.policy
+            ? ('unknown' as const)
+            : preview.evidence[index]!.classification,
+        }));
+      if (
+        (query.classification !== 'synthetic' && query.classification !== 'public') ||
+        !!preview.policy !== !!this.selectedGenerationPolicy() ||
+        (!preview.policy &&
+          candidates.some(
+            (candidate) =>
+              candidate.classification !== 'synthetic' && candidate.classification !== 'public',
+          ))
+      )
         throw new ProviderFailure('DISCLOSURE_DENIED');
       // The retained 30s budget remains the turn authority.  Generation gets
       // a distinct, never-longer provider bound; every guard below rechecks
       // the original retained context before/after its own async boundaries.
-      const context=operation.context;
-      const providerDeadline=Math.min(context.deadlineUnixMs,Date.now()+config.limits.timeoutMs);
-      const constituents=Object.freeze([...preview.priorQuestions.map(item=>Object.freeze({id:item.id,digest:item.digest,classification:item.classification})),
-        Object.freeze({id:preview.question.id,digest:preview.question.digest,classification:preview.question.classification})]);
-      const grant:DisclosureGrant & {readonly constituents:typeof constituents}={version:1,role:'generation',configDigest:binding,scopeId,expiresUnixMs:providerDeadline,
-        queryDigest:hash(query.text),queryClassification:query.classification,...(preview.policy?{notePolicyBinding:preview.policy}:{}),sources:candidates.map(({hit,classification})=>({
-          sourceId:hit.sourceId,sourceSha256:hit.sourceSha256,excerptDigest:hash(hit.originalExcerpt),classification})),constituents};
-      const current=():boolean=>{
+      const context = operation.context;
+      const providerDeadline = Math.min(
+        context.deadlineUnixMs,
+        Date.now() + config.limits.timeoutMs,
+      );
+      const grant = retainedDisclosureGrant(
+        preview,
+        query,
+        binding,
+        scopeId,
+        providerDeadline,
+        candidates,
+      );
+      const current = (): boolean => {
         try {
-          this.retainedGenerationCurrent(operation,retained,envelope.draft.stamp);
-          const policyPort=this.selectedGenerationPolicy();
-          if(!!preview.policy!==!!policyPort||policyPort!==envelope.policyPort
-            ||this.historyPolicyRevision(retained.lease!.snapshot,config,policyPort)!==envelope.historyRevision)return false;
-          if(preview.policy&&policyPort&&!policyPort.current(this.retainedPolicyInput(preview,retained.lease!.snapshot,
-            retained.response!.hits,envelope.draft.stamp,context),preview.policy))return false;
-          this.retainedGenerationCurrent(operation,retained,envelope.draft.stamp);
-          return !operation.retired&&operation.inFlight&&this.selectedGenerationPolicy()===policyPort;
+          this.retainedGenerationCurrent(operation, retained, envelope.draft.stamp);
+          const policyPort = this.selectedGenerationPolicy();
+          if (
+            !!preview.policy !== !!policyPort ||
+            policyPort !== envelope.policyPort ||
+            this.historyPolicyRevision(retained.lease!.snapshot, config, policyPort) !==
+              envelope.historyRevision
+          )
+            return false;
+          if (
+            preview.policy &&
+            policyPort &&
+            !policyPort.current(
+              this.retainedPolicyInput(
+                preview,
+                retained.lease!.snapshot,
+                retained.response!.hits,
+                envelope.draft.stamp,
+                context,
+              ),
+              preview.policy,
+            )
+          )
+            return false;
+          this.retainedGenerationCurrent(operation, retained, envelope.draft.stamp);
+          return (
+            !operation.retired &&
+            operation.inFlight &&
+            this.selectedGenerationPolicy() === policyPort
+          );
+        } catch {
+          return false;
         }
-        catch { return false; }
       };
-      const policyCheck=preview.policy?()=>this.evaluateRetainedGenerationPolicy(preview,retained.lease!.snapshot,retained.response!.hits,envelope.draft.stamp,context,current):undefined;
-      const claims=await this.generator.run({config,scopeId:grant.scopeId,query:{text:query.text,classification:query.classification},
-        candidates,grant},this.generationCredential.secret(owner,binding,envelope.draft.stamp),
-      {signal:context.signal,deadlineUnixMs:providerDeadline},async hit=>{
+      const policyCheck = preview.policy
+        ? () =>
+            this.evaluateRetainedGenerationPolicy(
+              preview,
+              retained.lease!.snapshot,
+              retained.response!.hits,
+              envelope.draft.stamp,
+              context,
+              current,
+            )
+        : undefined;
+      const claims = await this.generator.run(
+        {
+          config,
+          scopeId: grant.scopeId,
+          query: { text: query.text, classification: query.classification },
+          candidates,
+          grant,
+        },
+        this.generationCredential.secret(owner, binding, envelope.draft.stamp),
+        { signal: context.signal, deadlineUnixMs: providerDeadline },
+        async (hit) => {
           const finishPhysicalRead = operation.beginPhysicalRead();
           try {
-            if(!current())throw new ProviderFailure('CANCELLED');
+            if (!current()) throw new ProviderFailure('CANCELLED');
             await retained.lease!.verify();
-            if(!current())throw new ProviderFailure('CANCELLED');
+            if (!current()) throw new ProviderFailure('CANCELLED');
             await port.verify(hit);
-            if(!current())throw new ProviderFailure('CANCELLED');
+            if (!current()) throw new ProviderFailure('CANCELLED');
           } finally {
             finishPhysicalRead();
             this.releaseRetiredScopedRetrieval();
           }
-        },current,policyCheck);
-      if(!current())throw new ProviderFailure('CANCELLED');
+        },
+        current,
+        policyCheck,
+      );
+      if (!current()) throw new ProviderFailure('CANCELLED');
       remainingOperationMs(context);
-      const detached=structuredClone(claims);
-      const publish=detached.length?this.prepareCompletedTurn(session,retained,preview,detached,envelope.policyPort,envelope.historyRevision):undefined;
-      if(!current())throw new ProviderFailure('CANCELLED');
-      this.retireScopedRetrieval(operation,'CANCELLED');
-      if(this.disposed || this.revision!==operation.revision || this.sourceRevision!==operation.sourceRevision
-        || !this.retainedSessions.has(session)) return chatFailure('CANCELLED');
-      if(!publish)return chatFailure('INSUFFICIENT_EVIDENCE');
-      return publish()?{apiVersion:1,ok:true,value:detached}:chatFailure('CANCELLED');
-    } catch(error) {
-      const code=deadlineFailure(operation.context)?.code ?? (error instanceof ProviderFailure ? error.code : 'NOT_READY');
-      this.retireScopedRetrieval(operation,code);
+      const detached = structuredClone(claims);
+      const publish = detached.length
+        ? this.prepareCompletedTurn(
+            session,
+            retained,
+            preview,
+            detached,
+            envelope.policyPort,
+            envelope.historyRevision,
+          )
+        : undefined;
+      if (!current()) throw new ProviderFailure('CANCELLED');
+      this.retireScopedRetrieval(operation, 'CANCELLED');
+      if (
+        this.disposed ||
+        this.revision !== operation.revision ||
+        this.sourceRevision !== operation.sourceRevision ||
+        !this.retainedSessions.has(session)
+      )
+        return chatFailure('CANCELLED');
+      if (!publish) return chatFailure('INSUFFICIENT_EVIDENCE');
+      return publish() ? { apiVersion: 1, ok: true, value: detached } : chatFailure('CANCELLED');
+    } catch (error) {
+      const code =
+        deadlineFailure(operation.context)?.code ??
+        (error instanceof ProviderFailure ? error.code : 'NOT_READY');
+      this.retireScopedRetrieval(operation, code);
       return chatFailure(code);
     } finally {
       this.generationCredential.revoke(owner);
-      retained.generationBusy = false;
+      retained.generation.finish();
       operation.finishWork();
       this.releaseRetiredScopedRetrieval();
     }
@@ -1611,35 +1814,48 @@ export class SearchController {
   resolveRetainedGenerationCredential(session:RetainedChatSessionOwner,owner:RetainedChatTurnOwner):Promise<GenerationCredentialStamp> {
     return this.bindRetainedCredential(session,owner);
   }
-  clearRetainedGenerationCredential(session:RetainedChatSessionOwner,owner:RetainedChatTurnOwner):void {
-    const operation=this.ownedRetainedTurn(session,owner);
+  clearRetainedGenerationCredential(
+    session: RetainedChatSessionOwner,
+    owner: RetainedChatTurnOwner,
+  ): void {
+    const operation = this.ownedRetainedTurn(session, owner);
     if (!operation) return;
     this.generationCredential.revoke(owner);
     this.clearRetainedHistory(session);
     this.clearRetainedGeneration(operation.retained!);
     // An outstanding resolver may not be replaced until physically settled.
-    if (operation.retained?.rejectCredential || operation.retained?.generationBusy || operation.retained?.prior?.length) this.retireScopedRetrieval(operation,'CANCELLED');
+    if (
+      operation.retained?.rejectCredential ||
+      operation.retained?.generation.busy ||
+      operation.retained?.prior?.length
+    )
+      this.retireScopedRetrieval(operation, 'CANCELLED');
   }
-  private bindRetainedCredential(session:RetainedChatSessionOwner,owner:RetainedChatTurnOwner,
-    input?:{token:string}):Promise<GenerationCredentialStamp> {
-    const operation=this.ownedRetainedTurn(session,owner);
+  private bindRetainedCredential(
+    session: RetainedChatSessionOwner,
+    owner: RetainedChatTurnOwner,
+    input?: { token: string },
+  ): Promise<GenerationCredentialStamp> {
+    const operation = this.ownedRetainedTurn(session, owner);
     if (!operation) return Promise.reject(new ProviderFailure('CANCELLED'));
     if (operation.inFlight) {
       // Replacement of an outstanding resolver is an explicit retirement,
       // not permission to start a second resolver against the same slot.
-      if (operation.retained?.rejectCredential || operation.retained?.generationBusy) {
-        this.clearRetainedHistory(session);this.retireScopedRetrieval(operation,'CANCELLED');
+      if (operation.retained?.rejectCredential || operation.retained?.generation.busy) {
+        this.clearRetainedHistory(session);
+        this.retireScopedRetrieval(operation, 'CANCELLED');
       }
       return Promise.reject(new ProviderFailure('BUSY'));
     }
-    const retained=operation.retained!;
-    if (!retained.check || !retained.lease || !retained.response) return Promise.reject(new ProviderFailure('NOT_READY'));
-    const replacing=!!retained.credentialBound;
+    const retained = operation.retained!;
+    if (!retained.check || !retained.lease || !retained.response)
+      return Promise.reject(new ProviderFailure('NOT_READY'));
+    const replacing = !!retained.credentialBound;
     operation.startWork();
     this.generationCredential.revoke(owner);
     if (replacing) {
       this.clearRetainedHistory(session);
-      if(retained.prior?.length){
+      if (retained.prior?.length) {
         this.retireScopedRetrieval(operation, 'CANCELLED');
         operation.finishWork();
         this.releaseRetiredScopedRetrieval();
@@ -1647,45 +1863,62 @@ export class SearchController {
       }
     }
     this.clearRetainedGeneration(retained);
-    const result=new Promise<GenerationCredentialStamp>((resolve,reject)=>{
-      retained.rejectCredential=reject;
-      void (async()=>{
+    const result = new Promise<GenerationCredentialStamp>((resolve, reject) => {
+      retained.rejectCredential = reject;
+      void (async () => {
         try {
-          const check=retained.check!;
+          const check = retained.check!;
           check();
-          const pref=this.generationPort?.config();
-          if (pref?.state!=='configured') throw new ProviderFailure('NOT_READY');
-          const config=pilotConfig(pref);
-          const binding=configDigest('generation',config);
-          const verifyBinding=():void=>{
+          const pref = this.generationPort?.config();
+          if (pref?.state !== 'configured') throw new ProviderFailure('NOT_READY');
+          const config = pilotConfig(pref);
+          const binding = configDigest('generation', config);
+          const verifyBinding = (): void => {
             // retained.check also checks the pinned lease, index generation,
             // deadline and captured configuration; explicitly compare the
             // resolver's own exact configuration/scope at its commit boundary.
             check();
-            const current=this.generationPort?.config();
-            const scopeId=this.generationPort?.scopeId();
-            if (current?.state!=='configured' || configDigest('generation',current)!==binding
-              || JSON.stringify([binding,scopeId ?? null])!==retained.configuration)
+            const current = this.generationPort?.config();
+            const scopeId = this.generationPort?.scopeId();
+            if (
+              current?.state !== 'configured' ||
+              configDigest('generation', current) !== binding ||
+              JSON.stringify([binding, scopeId ?? null]) !== retained.configuration
+            )
               throw new StandaloneError('SCOPE_CHANGED');
             check();
           };
           verifyBinding();
-          const attempt=this.generationCredential.begin(owner,binding);
-          const resolver=this.credentialResolver;
+          const attempt = this.generationCredential.begin(owner, binding);
+          const resolver = this.credentialResolver;
           if (!input && !resolver) throw new ProviderFailure('NOT_READY');
-          const secret=input ? input.token : await resolver!.resolve('generation',structuredClone(config),operation.abort.signal);
+          const secret = input
+            ? input.token
+            : await resolver!.resolve(
+                'generation',
+                structuredClone(config),
+                operation.abort.signal,
+              );
           verifyBinding();
           // The exact original attempt, not a later resolver/input, completes.
-          const stamp=this.generationCredential.complete(attempt,secret);
-          retained.credentialBound=true;
+          const stamp = this.generationCredential.complete(attempt, secret);
+          retained.credentialBound = true;
           resolve(stamp);
-        } catch(error) {
+        } catch (error) {
           this.generationCredential.revoke(owner);
-          const deadline=deadlineFailure(operation.context);
-          if (deadline || error instanceof StandaloneError) this.retireScopedRetrieval(operation,deadline?.code ?? (error as StandaloneError).code);
-          reject(new ProviderFailure(deadline?.code ?? (error instanceof ProviderFailure ? error.code : 'CANCELLED')));
+          const deadline = deadlineFailure(operation.context);
+          if (deadline || error instanceof StandaloneError)
+            this.retireScopedRetrieval(
+              operation,
+              deadline?.code ?? (error as StandaloneError).code,
+            );
+          reject(
+            new ProviderFailure(
+              deadline?.code ?? (error instanceof ProviderFailure ? error.code : 'CANCELLED'),
+            ),
+          );
         } finally {
-          retained.rejectCredential=undefined;
+          retained.rejectCredential = undefined;
           operation.finishWork();
           this.releaseRetiredScopedRetrieval();
         }
