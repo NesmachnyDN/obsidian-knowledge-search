@@ -59,6 +59,11 @@ import {
 } from './retirement-publication';
 import { EvidencePreviewExpiryOwner } from './evidence-preview-expiry-owner';
 import { ActiveEvidenceOperationOwner } from './active-evidence-operation-owner';
+import {
+  PreparedEvidencePreviewOwner,
+  preparedEvidencePreviewConfigurationCurrent,
+  type PreparedEvidenceRole,
+} from './prepared-evidence-preview-owner';
 
 export type ApiError = { apiVersion: 1; ok: false; error: string };
 export type ApiResult<T> = { apiVersion: 1; ok: true; value: T } | ApiError;
@@ -116,7 +121,7 @@ const MAX_SOURCE_RETIREMENT_OBLIGATIONS = 4096;
 // admitting a new one. Source events never consume concrete reservations.
 const MAX_CONCRETE_RETIREMENT_OWNERS = 8;
 export type { SourceRevisionSeal } from './source-authority';
-type EvidenceRole = 'reranking' | 'generation';
+type EvidenceRole = PreparedEvidenceRole;
 export const EVIDENCE_PREVIEW_TTL_MS = 300_000;
 export type RerankPreview = { role: EvidenceRole; sequence: number; revision: number; expiresUnixMs: number; config: ProviderConfig; scopeId: string; query: string; hits: EvidenceHit[]; runtimeProfileBinding?: string; runtimeProfileDigest?: string; credentialStamp?:GenerationCredentialStamp; policy?:GenerationPolicyBinding };
 // Internal elapsed-time deadlines are never taken from the returned preview.
@@ -189,7 +194,14 @@ export class SearchController {
     return this.basic.query;
   }
   private sequence = 0;
-  private prepared: Partial<Record<EvidenceRole, PendingEvidencePreview>> = {};
+  private readonly preparedEvidence = new PreparedEvidencePreviewOwner<PendingEvidencePreview>();
+  /** Defensive observation retained for focused internal characterization probes. */
+  private get prepared(): Readonly<Partial<Record<EvidenceRole, PendingEvidencePreview>>> {
+    return this.preparedEvidence.snapshot();
+  }
+  private claimPrepared(role: EvidenceRole, pending: PendingEvidencePreview): void {
+    if (!this.preparedEvidence.claim(role, pending)) throw new ProviderFailure('BUSY');
+  }
   private readonly previewExpiry = new EvidencePreviewExpiryOwner<
     EvidenceRole,
     PendingEvidencePreview
@@ -2046,7 +2058,7 @@ export class SearchController {
     const pending=this.prepared[role];
     const hadPreview = !!pending;
     if (!consume && pending?.credential) this.generationCredential.revoke(pending.credential.owner);
-    delete this.prepared[role];
+    this.preparedEvidence.retire(role, pending);
     this.previewExpiry.cancel(role);
     if(!consume&&pending){
       if(pending.policyContext)cancelActiveDeadline(pending.policyContext);
@@ -2069,12 +2081,7 @@ export class SearchController {
     this.notifyExpiry();
   }
   private evidencePreviewConfigurationCurrent(preview:RerankPreview):boolean {
-    const port=this.port(preview.role);
-    const scope=port?.scopeId(), pref=port?.config();
-    const scopeAgain=port?.scopeId(), again=port?.config();
-    const digest=configDigest(preview.role,preview.config);
-    return scope===preview.scopeId && scopeAgain===scope && pref?.state==='configured' && again?.state==='configured'
-      && configDigest(preview.role,pref)===digest && configDigest(preview.role,again)===digest;
+    return preparedEvidencePreviewConfigurationCurrent(preview, this.port(preview.role));
   }
   /** This guard is intentionally synchronous: it is used while revoking a
    * preview and before notifying observers, so it must never dispatch work. */
@@ -2234,7 +2241,7 @@ export class SearchController {
         ...(credential ? { credentialStamp: credential.stamp } : {}),
       });
       const pending = { preview, monotonicStartedMs, bootStartedSeconds, credential };
-      this.prepared[role] = pending;
+      this.claimPrepared(role, pending);
       this.previewExpiry.schedule(role, pending, EVIDENCE_PREVIEW_TTL_MS);
       changed = true;
       return structuredClone(preview);
