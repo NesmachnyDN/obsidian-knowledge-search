@@ -2,7 +2,6 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {SearchController,uiRequest} from '../plugin/src/search/controller';
 import {bindActiveDeadline} from '../plugin/src/ai/active-deadline';
-import type {CallContext} from '../plugin/src/ai/contracts';
 import {hash,type SearchResponse} from '../plugin/src/standalone/contracts';
 import type {ChatScopeLease,EngineState} from '../plugin/src/standalone/engine';
 import type {LocalGraphResult} from '../plugin/src/standalone/graph-retrieval';
@@ -10,6 +9,7 @@ import {
   graphAbortOwner,
   startGraphOrScopedOwnerProbe,
 } from './helpers/graph-operation-owner-probe';
+import { claimActiveEvidenceOperation } from './helpers/active-evidence-operation-probe';
 
 const generation=hash('terminal-fixture'),root=hash('synthetic-root'),version=hash('a');
 const scope={mode:'vault-wide'} as const;
@@ -127,30 +127,60 @@ test('B-02 terminal publication after '+route+' retirement, physical source drai
   }finally{armed=false;off();physical.resolve();f.read.resolve();c.dispose();}
 });
 
-for(const role of ['generation','reranking'] as const)
-for(const nestedSource of [false,true])
-test('B-02 terminal publication waits for role-local '+role+' callback, source='+nestedSource,()=>{
-  let armed=false;const events:string[]=[],f=fixture(()=>{},()=>{if(armed)events.push('hook');}),c=f.c;
-  const old=c.captureSourceAuthority()!,abort=new AbortController();
-  const context=bindActiveDeadline({signal:abort.signal,deadlineUnixMs:Date.now()+10000},10000);
-  const internals=c as unknown as {revision:number;activeEvidence:Partial<Record<typeof role,{abort:AbortController;context:CallContext;revision:number}>>};
-  internals.activeEvidence[role]={abort,context,revision:internals.revision};
-  const off=c.subscribe(()=>{if(armed)events.push('observer');});
-  try{
-    abort.signal.addEventListener('abort',()=>{
-      events.push('abort-enter');
-      if(nestedSource)c.invalidateSource([]);
-      c.dispose();events.push('abort-return');
-    },{once:true});
-    armed=true;
-    if(role==='generation')c.cancelGeneration();else c.cancelRerank();
-    // A real source event completes its separate nonterminal publication.
-    const expected=nestedSource?['abort-enter','hook','observer','abort-return','hook','observer']:
-      ['abort-enter','abort-return','hook','observer'];
-    assert.deepEqual(events,expected);assert.equal(old.retired,true);assert.equal(c.captureSourceAuthority(),null);
-    c.dispose();assert.deepEqual(events,expected);
-  }finally{armed=false;off();f.read.resolve();c.dispose();}
-});
+for (const role of ['generation', 'reranking'] as const)
+  for (const nestedSource of [false, true])
+    test(
+      'B-02 terminal publication waits for role-local ' +
+        role +
+        ' callback, source=' +
+        nestedSource,
+      () => {
+        let armed = false;
+        const events: string[] = [],
+          f = fixture(
+            () => {},
+            () => {
+              if (armed) events.push('hook');
+            },
+          ),
+          c = f.c;
+        const old = c.captureSourceAuthority()!,
+          abort = new AbortController();
+        claimActiveEvidenceOperation(c, role, abort);
+        const off = c.subscribe(() => {
+          if (armed) events.push('observer');
+        });
+        try {
+          abort.signal.addEventListener(
+            'abort',
+            () => {
+              events.push('abort-enter');
+              if (nestedSource) c.invalidateSource([]);
+              c.dispose();
+              events.push('abort-return');
+            },
+            { once: true },
+          );
+          armed = true;
+          if (role === 'generation') c.cancelGeneration();
+          else c.cancelRerank();
+          // A real source event completes its separate nonterminal publication.
+          const expected = nestedSource
+            ? ['abort-enter', 'hook', 'observer', 'abort-return', 'hook', 'observer']
+            : ['abort-enter', 'abort-return', 'hook', 'observer'];
+          assert.deepEqual(events, expected);
+          assert.equal(old.retired, true);
+          assert.equal(c.captureSourceAuthority(), null);
+          c.dispose();
+          assert.deepEqual(events, expected);
+        } finally {
+          armed = false;
+          off();
+          f.read.resolve();
+          c.dispose();
+        }
+      },
+    );
 
 for(const fail of [false,true])
 test('B-02 terminal reentry into an executing shared hook joins it once, failure='+fail,()=>{
@@ -187,19 +217,62 @@ test('B-02 terminal disposal from a lifecycle observer completes before final ob
   }finally{armed=false;off();f.read.resolve();c.dispose();}
 });
 
-test('B-02 terminal observer queued inside role-local source callback survives the outer notification wave',()=>{
-  let armed=false,once=true;const events:string[]=[],f=fixture(()=>{},()=>{if(armed)events.push('hook');}),c=f.c;
-  const abort=new AbortController(),context=bindActiveDeadline({signal:abort.signal,deadlineUnixMs:Date.now()+10000},10000);
-  const internals=c as unknown as {revision:number;activeEvidence:{generation?:{abort:AbortController;context:CallContext;revision:number}}};
-  internals.activeEvidence.generation={abort,context,revision:internals.revision};
-  const off=c.subscribe(()=>{if(armed){if(once){once=false;events.push('observer-enter');c.dispose();events.push('observer-return');}
-    else events.push('final-observer');}});
-  try{
-    abort.signal.addEventListener('abort',()=>{events.push('abort-enter');c.invalidateSource([]);events.push('abort-return');},{once:true});
-    armed=true;c.cancelGeneration();c.dispose();
-    assert.deepEqual(events,['abort-enter','hook','observer-enter','observer-return','abort-return','hook','final-observer']);
-    assert.equal(c.captureSourceAuthority(),null);
-  }finally{armed=false;off();f.read.resolve();c.dispose();}
+test('B-02 terminal observer queued inside role-local source callback survives the outer notification wave', () => {
+  let armed = false,
+    once = true;
+  const events: string[] = [],
+    f = fixture(
+      () => {},
+      () => {
+        if (armed) events.push('hook');
+      },
+    ),
+    c = f.c;
+  const abort = new AbortController(),
+    context = bindActiveDeadline(
+      { signal: abort.signal, deadlineUnixMs: Date.now() + 10000 },
+      10000,
+    );
+  claimActiveEvidenceOperation(c, 'generation', abort, context);
+  const off = c.subscribe(() => {
+    if (armed) {
+      if (once) {
+        once = false;
+        events.push('observer-enter');
+        c.dispose();
+        events.push('observer-return');
+      } else events.push('final-observer');
+    }
+  });
+  try {
+    abort.signal.addEventListener(
+      'abort',
+      () => {
+        events.push('abort-enter');
+        c.invalidateSource([]);
+        events.push('abort-return');
+      },
+      { once: true },
+    );
+    armed = true;
+    c.cancelGeneration();
+    c.dispose();
+    assert.deepEqual(events, [
+      'abort-enter',
+      'hook',
+      'observer-enter',
+      'observer-return',
+      'abort-return',
+      'hook',
+      'final-observer',
+    ]);
+    assert.equal(c.captureSourceAuthority(), null);
+  } finally {
+    armed = false;
+    off();
+    f.read.resolve();
+    c.dispose();
+  }
 });
 
 test('B-02 seal-only failure in shared hook cannot consume the later physical terminal publication',()=>{
@@ -226,97 +299,238 @@ test('B-02 terminal publication attempts a pinned failed host obligation without
   }finally{armed=false;off();f.read.resolve();c.dispose();}
 });
 
-for(const role of ['generation','reranking'] as const)
-for(const fail of [false,true])test('B-04 source saturation retains and drains concrete '+role+' owner, throw='+fail,async t=>{
-  let armed=false,attempted=0,abortCalls=0;
-  const events:string[]=[],f=fixture(()=>{},()=>{if(armed)events.push('hook');}),c=f.c;
-  const old=c.captureSourceAuthority()!,abort=new AbortController(),physical=gate();
-  const context=bindActiveDeadline({signal:abort.signal,deadlineUnixMs:Date.now()+10000},10000);
-  const internals=c as unknown as {revision:number;activeEvidence:Partial<Record<typeof role,{abort:AbortController;context:CallContext;revision:number}>>};
-  internals.activeEvidence[role]={abort,context,revision:internals.revision};
-  const real=abort.abort.bind(abort);
-  abort.abort=()=>{abortCalls++;real();if(fail)throw Error('synthetic late abort failure');};
-  const off=c.subscribe(()=>{if(armed)events.push('observer');});
-  t.mock.method(console,'warn',()=>{});
-  try{
-    abort.signal.addEventListener('abort',()=>{
-      events.push('abort-enter');c.trackSourceDrain(physical.promise);c.dispose();c.dispose();events.push('abort-return');
-    },{once:true});
-    armed=true;
-    c.invalidateSource(Array.from({length:4096},()=>()=>{attempted++;throw Error('synthetic source failure');}));
-    assert.equal(attempted,4096);assert.equal(abort.signal.aborted,true);assert.equal(abortCalls,1);
-    assert.deepEqual(events,['abort-enter','abort-return','hook','observer']);
-    assert.equal(old.retired,true);assert.equal(c.captureSourceAuthority(),null);
-    assert.equal(c.sourceAuthorityCurrent(c.sourceAuthorityRevision()),false);
-    c.dispose();if(fail)physical.reject(Error('synthetic late source failure'));else physical.resolve();
-    await physical.promise.catch(()=>{});await tick();c.dispose();
-    assert.deepEqual(events,['abort-enter','abort-return','hook','observer']);assert.equal(abortCalls,1);
-  }finally{armed=false;off();physical.resolve();f.read.resolve();c.dispose();}
-});
+for (const role of ['generation', 'reranking'] as const)
+  for (const fail of [false, true])
+    test(
+      'B-04 source saturation retains and drains concrete ' + role + ' owner, throw=' + fail,
+      async (t) => {
+        let armed = false,
+          attempted = 0,
+          abortCalls = 0;
+        const events: string[] = [],
+          f = fixture(
+            () => {},
+            () => {
+              if (armed) events.push('hook');
+            },
+          ),
+          c = f.c;
+        const old = c.captureSourceAuthority()!,
+          abort = new AbortController(),
+          physical = gate();
+        const context = bindActiveDeadline(
+          { signal: abort.signal, deadlineUnixMs: Date.now() + 10000 },
+          10000,
+        );
+        claimActiveEvidenceOperation(c, role, abort, context);
+        const real = abort.abort.bind(abort);
+        abort.abort = () => {
+          abortCalls++;
+          real();
+          if (fail) throw Error('synthetic late abort failure');
+        };
+        const off = c.subscribe(() => {
+          if (armed) events.push('observer');
+        });
+        t.mock.method(console, 'warn', () => {});
+        try {
+          abort.signal.addEventListener(
+            'abort',
+            () => {
+              events.push('abort-enter');
+              c.trackSourceDrain(physical.promise);
+              c.dispose();
+              c.dispose();
+              events.push('abort-return');
+            },
+            { once: true },
+          );
+          armed = true;
+          c.invalidateSource(
+            Array.from({ length: 4096 }, () => () => {
+              attempted++;
+              throw Error('synthetic source failure');
+            }),
+          );
+          assert.equal(attempted, 4096);
+          assert.equal(abort.signal.aborted, true);
+          assert.equal(abortCalls, 1);
+          assert.deepEqual(events, ['abort-enter', 'abort-return', 'hook', 'observer']);
+          assert.equal(old.retired, true);
+          assert.equal(c.captureSourceAuthority(), null);
+          assert.equal(c.sourceAuthorityCurrent(c.sourceAuthorityRevision()), false);
+          c.dispose();
+          if (fail) physical.reject(Error('synthetic late source failure'));
+          else physical.resolve();
+          await physical.promise.catch(() => {});
+          await tick();
+          c.dispose();
+          assert.deepEqual(events, ['abort-enter', 'abort-return', 'hook', 'observer']);
+          assert.equal(abortCalls, 1);
+        } finally {
+          armed = false;
+          off();
+          physical.resolve();
+          f.read.resolve();
+          c.dispose();
+        }
+      },
+    );
 
-for(const role of ['generation','reranking'] as const)
-test('B-04 role-local retirement retains ownership at full source capacity: '+role,async t=>{
-  let armed=false,attempted=0,abortCalls=0;
-  const events:string[]=[],f=fixture(()=>{},()=>{if(armed)events.push('hook');}),c=f.c;
-  const old=c.captureSourceAuthority()!,abort=new AbortController();
-  const context=bindActiveDeadline({signal:abort.signal,deadlineUnixMs:Date.now()+10000},10000);
-  const internals=c as unknown as {revision:number;activeEvidence:Partial<Record<typeof role,{abort:AbortController;context:CallContext;revision:number}>>};
-  const off=c.subscribe(()=>{if(armed)events.push('observer');});
-  t.mock.method(console,'warn',()=>{});
-  try{
-    c.invalidateSource(Array.from({length:4096},()=>()=>{attempted++;throw Error('synthetic source failure');}));
-    assert.equal(attempted,4096);assert.equal(old.retired,true);
-    // Model an already owned role whose abort has not been registered yet.
-    // No new public role admission is permitted under the source fault.
-    internals.activeEvidence[role]={abort,context,revision:internals.revision};
-    const real=abort.abort.bind(abort);abort.abort=()=>{abortCalls++;real();};
-    abort.signal.addEventListener('abort',()=>{
-      events.push('abort-enter');c.dispose();c.dispose();events.push('abort-return');
-    },{once:true});
-    armed=true;
-    if(role==='generation')c.cancelGeneration();else c.cancelRerank();
-    assert.deepEqual(events,['abort-enter','abort-return','hook','observer']);
-    assert.equal(abortCalls,1);assert.equal(c.captureSourceAuthority(),null);
-    assert.equal(c.sourceAuthorityCurrent(c.sourceAuthorityRevision()),false);
-    c.dispose();await tick();assert.equal(abortCalls,1);
-    assert.deepEqual(events,['abort-enter','abort-return','hook','observer']);
-  }finally{armed=false;off();f.read.resolve();c.dispose();}
-});
+for (const role of ['generation', 'reranking'] as const)
+  test(
+    'B-04 role-local retirement retains ownership at full source capacity: ' + role,
+    async (t) => {
+      let armed = false,
+        attempted = 0,
+        abortCalls = 0;
+      const events: string[] = [],
+        f = fixture(
+          () => {},
+          () => {
+            if (armed) events.push('hook');
+          },
+        ),
+        c = f.c;
+      const old = c.captureSourceAuthority()!,
+        abort = new AbortController();
+      const context = bindActiveDeadline(
+        { signal: abort.signal, deadlineUnixMs: Date.now() + 10000 },
+        10000,
+      );
+      const off = c.subscribe(() => {
+        if (armed) events.push('observer');
+      });
+      t.mock.method(console, 'warn', () => {});
+      try {
+        c.invalidateSource(
+          Array.from({ length: 4096 }, () => () => {
+            attempted++;
+            throw Error('synthetic source failure');
+          }),
+        );
+        assert.equal(attempted, 4096);
+        assert.equal(old.retired, true);
+        // Model an already owned role whose abort has not been registered yet.
+        // No new public role admission is permitted under the source fault.
+        claimActiveEvidenceOperation(c, role, abort, context);
+        const real = abort.abort.bind(abort);
+        abort.abort = () => {
+          abortCalls++;
+          real();
+        };
+        abort.signal.addEventListener(
+          'abort',
+          () => {
+            events.push('abort-enter');
+            c.dispose();
+            c.dispose();
+            events.push('abort-return');
+          },
+          { once: true },
+        );
+        armed = true;
+        if (role === 'generation') c.cancelGeneration();
+        else c.cancelRerank();
+        assert.deepEqual(events, ['abort-enter', 'abort-return', 'hook', 'observer']);
+        assert.equal(abortCalls, 1);
+        assert.equal(c.captureSourceAuthority(), null);
+        assert.equal(c.sourceAuthorityCurrent(c.sourceAuthorityRevision()), false);
+        c.dispose();
+        await tick();
+        assert.equal(abortCalls, 1);
+        assert.deepEqual(events, ['abort-enter', 'abort-return', 'hook', 'observer']);
+      } finally {
+        armed = false;
+        off();
+        f.read.resolve();
+        c.dispose();
+      }
+    },
+  );
 
-for(const role of ['generation','reranking'] as const)
-test('B-04 full source wave cannot displace either nested role owner: '+role,async t=>{
-  let armed=false,attempted=0;
-  const events:string[]=[],f=fixture(()=>{},()=>{if(armed)events.push('hook');}),c=f.c;
-  const other=role==='generation'?'reranking':'generation';
-  const internals=c as unknown as {revision:number;activeEvidence:Partial<Record<typeof role,{abort:AbortController;context:CallContext;revision:number}>>};
-  const calls={generation:0,reranking:0};
-  const make=(key:typeof role)=>{
-    const abort=new AbortController(),real=abort.abort.bind(abort);
-    abort.abort=()=>{calls[key]++;real();};
-    internals.activeEvidence[key]={abort,context:bindActiveDeadline({signal:abort.signal,deadlineUnixMs:Date.now()+10000},10000),revision:internals.revision};
-    return abort;
-  };
-  const old=c.captureSourceAuthority()!,outer=make(role),inner=make(other);
-  const off=c.subscribe(()=>{if(armed)events.push('observer');});
-  t.mock.method(console,'warn',()=>{});
-  try{
-    outer.signal.addEventListener('abort',()=>{
-      events.push('outer-enter');
-      c.invalidateSource(Array.from({length:4096},()=>()=>{attempted++;throw Error('synthetic source failure');}));
-      events.push('outer-return');
-    },{once:true});
-    inner.signal.addEventListener('abort',()=>{
-      events.push('inner-enter');c.dispose();c.dispose();events.push('inner-return');
-    },{once:true});
-    armed=true;
-    if(role==='generation')c.cancelGeneration();else c.cancelRerank();
-    assert.equal(attempted,4096);assert.deepEqual(calls,{generation:1,reranking:1});
-    assert.deepEqual(events,['outer-enter','inner-enter','inner-return','outer-return','hook','observer']);
-    assert.equal(old.retired,true);assert.equal(c.captureSourceAuthority(),null);
-    c.dispose();await tick();assert.deepEqual(calls,{generation:1,reranking:1});
-    assert.equal(events.length,6);
-  }finally{armed=false;off();f.read.resolve();c.dispose();}
-});
+for (const role of ['generation', 'reranking'] as const)
+  test('B-04 full source wave cannot displace either nested role owner: ' + role, async (t) => {
+    let armed = false,
+      attempted = 0;
+    const events: string[] = [],
+      f = fixture(
+        () => {},
+        () => {
+          if (armed) events.push('hook');
+        },
+      ),
+      c = f.c;
+    const other = role === 'generation' ? 'reranking' : 'generation';
+    const calls = { generation: 0, reranking: 0 };
+    const make = (key: typeof role) => {
+      const abort = new AbortController(),
+        real = abort.abort.bind(abort);
+      abort.abort = () => {
+        calls[key]++;
+        real();
+      };
+      claimActiveEvidenceOperation(c, key, abort);
+      return abort;
+    };
+    const old = c.captureSourceAuthority()!,
+      outer = make(role),
+      inner = make(other);
+    const off = c.subscribe(() => {
+      if (armed) events.push('observer');
+    });
+    t.mock.method(console, 'warn', () => {});
+    try {
+      outer.signal.addEventListener(
+        'abort',
+        () => {
+          events.push('outer-enter');
+          c.invalidateSource(
+            Array.from({ length: 4096 }, () => () => {
+              attempted++;
+              throw Error('synthetic source failure');
+            }),
+          );
+          events.push('outer-return');
+        },
+        { once: true },
+      );
+      inner.signal.addEventListener(
+        'abort',
+        () => {
+          events.push('inner-enter');
+          c.dispose();
+          c.dispose();
+          events.push('inner-return');
+        },
+        { once: true },
+      );
+      armed = true;
+      if (role === 'generation') c.cancelGeneration();
+      else c.cancelRerank();
+      assert.equal(attempted, 4096);
+      assert.deepEqual(calls, { generation: 1, reranking: 1 });
+      assert.deepEqual(events, [
+        'outer-enter',
+        'inner-enter',
+        'inner-return',
+        'outer-return',
+        'hook',
+        'observer',
+      ]);
+      assert.equal(old.retired, true);
+      assert.equal(c.captureSourceAuthority(), null);
+      c.dispose();
+      await tick();
+      assert.deepEqual(calls, { generation: 1, reranking: 1 });
+      assert.equal(events.length, 6);
+    } finally {
+      armed = false;
+      off();
+      f.read.resolve();
+      c.dispose();
+    }
+  });
 
 for(const route of ['graph','scoped'] as const)
 test('B-04 full source queue preserves '+route+' physical retirement after logical cancellation',async t=>{
@@ -357,27 +571,60 @@ for(const overflow of [false,true])test('B-04 source capacity is independently r
   }finally{f.read.resolve();c.dispose();}
 });
 
-test('B-04 completed concrete owner cannot consume source wave budget through repeated resets',async()=>{
-  let armed=false,sourceCalls=0,abortCalls=0;
-  const events:string[]=[],f=fixture(()=>{},()=>{if(armed)events.push('hook');}),c=f.c;
-  const abort=new AbortController(),real=abort.abort.bind(abort);
-  abort.abort=()=>{abortCalls++;real();};
-  const internals=c as unknown as {revision:number;activeEvidence:{generation?:{abort:AbortController;context:CallContext;revision:number}}};
-  internals.activeEvidence.generation={abort,context:bindActiveDeadline({signal:abort.signal,deadlineUnixMs:Date.now()+10000},10000),revision:internals.revision};
-  abort.signal.addEventListener('abort',()=>events.push('abort'),{once:true});
-  const off=c.subscribe(()=>{if(armed)events.push('observer');});
-  const advance=()=>{
-    sourceCalls++;
-    if(sourceCalls===4096){c.dispose();return;}
-    c.invalidate();c.invalidateSource([advance]);
+test('B-04 completed concrete owner cannot consume source wave budget through repeated resets', async () => {
+  let armed = false,
+    sourceCalls = 0,
+    abortCalls = 0;
+  const events: string[] = [],
+    f = fixture(
+      () => {},
+      () => {
+        if (armed) events.push('hook');
+      },
+    ),
+    c = f.c;
+  const abort = new AbortController(),
+    real = abort.abort.bind(abort);
+  abort.abort = () => {
+    abortCalls++;
+    real();
   };
-  try{
-    armed=true;
-    c.invalidateSource([()=>{sourceCalls++;c.invalidateSource([advance]);}]);
-    assert.equal(sourceCalls,4096);assert.equal(abortCalls,1);
-    assert.deepEqual(events,['abort','hook','observer']);assert.equal(c.captureSourceAuthority(),null);
-    c.dispose();await tick();assert.equal(abortCalls,1);assert.equal(events.length,3);
-  }finally{armed=false;off();f.read.resolve();c.dispose();}
+  claimActiveEvidenceOperation(c, 'generation', abort);
+  abort.signal.addEventListener('abort', () => events.push('abort'), { once: true });
+  const off = c.subscribe(() => {
+    if (armed) events.push('observer');
+  });
+  const advance = () => {
+    sourceCalls++;
+    if (sourceCalls === 4096) {
+      c.dispose();
+      return;
+    }
+    c.invalidate();
+    c.invalidateSource([advance]);
+  };
+  try {
+    armed = true;
+    c.invalidateSource([
+      () => {
+        sourceCalls++;
+        c.invalidateSource([advance]);
+      },
+    ]);
+    assert.equal(sourceCalls, 4096);
+    assert.equal(abortCalls, 1);
+    assert.deepEqual(events, ['abort', 'hook', 'observer']);
+    assert.equal(c.captureSourceAuthority(), null);
+    c.dispose();
+    await tick();
+    assert.equal(abortCalls, 1);
+    assert.equal(events.length, 3);
+  } finally {
+    armed = false;
+    off();
+    f.read.resolve();
+    c.dispose();
+  }
 });
 
 
@@ -663,21 +910,66 @@ for (const route of ['graph', 'scoped'] as const)
     },
   );
 
-for(const fail of [false,true])
-test('review: role callback -> ordinary hook -> terminal dispose -> completion, hook failure='+fail,t=>{
- let armed=false, hook=()=>{};const events:string[]=[],f=fixture(()=>{},()=>hook()),c=f.c;
- const owner=new AbortController(), context=bindActiveDeadline({signal:owner.signal,deadlineUnixMs:Date.now()+10000},10000);
- const internal=c as unknown as {revision:number;activeEvidence:{reranking?:{abort:AbortController;context:CallContext;revision:number}}};
- internal.activeEvidence.reranking={abort:owner,context,revision:internal.revision};
- const off=c.subscribe(()=>{if(armed)events.push('observer');});t.mock.method(console,'warn',()=>{});
- try {
- hook=()=>{if(armed){events.push('hook-enter');c.dispose();events.push('hook-return');if(fail)throw Error('synthetic hook failure');}};
- owner.signal.addEventListener('abort',()=>{events.push('role-enter');c.invalidate();events.push('role-return');},{once:true});
- armed=true;c.cancelRerank();c.dispose();
- assert.deepEqual(events,['role-enter','hook-enter','hook-return','role-return','observer']);
- assert.equal(c.captureSourceAuthority(),null);
- }finally{armed=false;off();f.read.resolve();c.dispose();}
-});
+for (const fail of [false, true])
+  test(
+    'review: role callback -> ordinary hook -> terminal dispose -> completion, hook failure=' +
+      fail,
+    (t) => {
+      let armed = false,
+        hook = () => {};
+      const events: string[] = [],
+        f = fixture(
+          () => {},
+          () => hook(),
+        ),
+        c = f.c;
+      const owner = new AbortController(),
+        context = bindActiveDeadline(
+          { signal: owner.signal, deadlineUnixMs: Date.now() + 10000 },
+          10000,
+        );
+      claimActiveEvidenceOperation(c, 'reranking', owner, context);
+      const off = c.subscribe(() => {
+        if (armed) events.push('observer');
+      });
+      t.mock.method(console, 'warn', () => {});
+      try {
+        hook = () => {
+          if (armed) {
+            events.push('hook-enter');
+            c.dispose();
+            events.push('hook-return');
+            if (fail) throw Error('synthetic hook failure');
+          }
+        };
+        owner.signal.addEventListener(
+          'abort',
+          () => {
+            events.push('role-enter');
+            c.invalidate();
+            events.push('role-return');
+          },
+          { once: true },
+        );
+        armed = true;
+        c.cancelRerank();
+        c.dispose();
+        assert.deepEqual(events, [
+          'role-enter',
+          'hook-enter',
+          'hook-return',
+          'role-return',
+          'observer',
+        ]);
+        assert.equal(c.captureSourceAuthority(), null);
+      } finally {
+        armed = false;
+        off();
+        f.read.resolve();
+        c.dispose();
+      }
+    },
+  );
 
 // GS-01 supersedes only the P0.2 conservative Basic denial. Keep exact
 // pin recovery, strict competing admission and independent physical drain.
