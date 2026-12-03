@@ -57,6 +57,7 @@ import {
   RetirementPublicationUnavailable,
   type RetirementTarget,
 } from './retirement-publication';
+import { EvidencePreviewExpiryOwner } from './evidence-preview-expiry-owner';
 
 export type ApiError = { apiVersion: 1; ok: false; error: string };
 export type ApiResult<T> = { apiVersion: 1; ok: true; value: T } | ApiError;
@@ -187,9 +188,15 @@ export class SearchController {
     return this.basic.query;
   }
   private sequence = 0;
-  private prepared: Partial<Record<EvidenceRole,PendingEvidencePreview>> = {};
-  private previewTimers: Partial<Record<EvidenceRole,ReturnType<typeof setTimeout>>> = {};
-  private activeEvidence: Partial<Record<EvidenceRole,ActiveEvidenceOperation>> = {};
+  private prepared: Partial<Record<EvidenceRole, PendingEvidencePreview>> = {};
+  private readonly previewExpiry = new EvidencePreviewExpiryOwner<
+    EvidenceRole,
+    PendingEvidencePreview
+  >((role, pending) => this.expirePreview(role, pending));
+  private get previewTimers() {
+    return this.previewExpiry.snapshot();
+  }
+  private activeEvidence: Partial<Record<EvidenceRole, ActiveEvidenceOperation>> = {};
   // This is deliberately not a caller-visible handle. Only this host can cancel,
   // retire, or publish a scoped retrieval turn.
   private readonly scopedSlot = new ScopedRetrievalSlot<ActiveScopedRetrieval>();
@@ -1955,8 +1962,7 @@ export class SearchController {
       if(!owns())throw new ProviderFailure('CANCELLED');
       pending!.preview=Object.freeze({...preview,policy:binding,expiresUnixMs:binding.deadlineUnixMs}) as RerankPreview;
       pending!.policyContext=context;pending!.policyAbort=preparation.abort;
-      clearTimeout(this.previewTimers[role]);
-      this.previewTimers[role]=setTimeout(()=>this.expirePreview(role,pending!),remainingOperationMs(context));
+      this.previewExpiry.schedule(role, pending!, remainingOperationMs(context));
       if(this.currentPreview(role)!==pending)throw new ProviderFailure('CANCELLED');
       this.emitEvidence();
       // Evidence listeners are synchronous and may replace or revoke policy.
@@ -2041,8 +2047,7 @@ export class SearchController {
     const hadPreview = !!pending;
     if (!consume && pending?.credential) this.generationCredential.revoke(pending.credential.owner);
     delete this.prepared[role];
-    clearTimeout(this.previewTimers[role]);
-    delete this.previewTimers[role];
+    this.previewExpiry.cancel(role);
     if(!consume&&pending){
       if(pending.policyContext)cancelActiveDeadline(pending.policyContext);
       const preparation=this.generationPolicyPreparation;
@@ -2175,7 +2180,7 @@ export class SearchController {
         ...(credential?{credentialStamp:credential.stamp}:{})});
       const pending = {preview,monotonicStartedMs,bootStartedSeconds,credential};
       this.prepared[role] = pending;
-      this.previewTimers[role] = setTimeout(()=>this.expirePreview(role,pending),EVIDENCE_PREVIEW_TTL_MS);
+      this.previewExpiry.schedule(role, pending, EVIDENCE_PREVIEW_TTL_MS);
       changed = true;
       return structuredClone(preview);
     } catch (error) {
