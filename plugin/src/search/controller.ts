@@ -44,6 +44,7 @@ import { assistantResponse, parseAssistantOutput, type AssistantSearchResponse }
 import { ObserverDispatcher, type ObserverChannel } from './observer-dispatcher';
 import { BasicRequestOwner } from './basic-request-owner';
 import { GraphOperationOwner, type GraphOperation } from './graph-operation-owner';
+import { RetainedChatSessionStore, type RetainedChatSession } from './retained-chat-session-owner';
 import { SourceAuthority, type SourceRevisionSeal } from './source-authority';
 import {
   RetirementPinLedger,
@@ -153,7 +154,6 @@ type ChatHistoryLineage = Readonly<{
 }>;
 export type CompletedChatTurn = Readonly<{id:string; question:string; questionDigest:string; claims:readonly GeneratedEvidenceClaim[];
   scopeDigest:string; configuration:string; generationId:string; sourceRevision:number; completedAt:number; lineage:ChatHistoryLineage}>;
-type RetainedChatSession = {readonly owner:RetainedChatSessionOwner; history:CompletedChatTurn[]; lastUsed:number; policyPort?:GenerationPolicyPort};
 type RetainedScopedTurn = { readonly session: RetainedChatSessionOwner; readonly owner: RetainedChatTurnOwner;
   lease?: ChatScopeLease; response?: SearchResponse; check?: () => void;
   finishRead?: (value: ApiResult<RetainedScopedView>) => void;
@@ -196,7 +196,7 @@ export class SearchController {
    * becomes lexical UI state or AI evidence. */
   private readonly graph = new GraphOperationOwner<Engine>();
   // Object identity is host-local: a cloned or foreign session never matches.
-  private readonly retainedSessions = new Map<RetainedChatSessionOwner,RetainedChatSession>();
+  private readonly retainedSessions = new RetainedChatSessionStore();
   private generationAdmissionDepth = 0;
   private generationTransition?:object;
   private generationTransitionRole?:EvidenceRole;
@@ -1010,26 +1010,22 @@ export class SearchController {
   }
   openRetainedChatSession(): RetainedChatSessionOwner {
     if (this.disposed) throw new ProviderFailure('DISABLED');
-    if (this.retainedSessions.size >= MAX_CHAT_SESSIONS) {
-      const active=this.scopedRetrieval?.retained?.session;
-      const candidates=[...this.retainedSessions.values()].filter(entry=>entry.owner!==active && entry.history.length>0)
-        .sort((a,b)=>a.lastUsed-b.lastUsed);
-      if (!candidates.length) throw new ProviderFailure('LIMIT_EXCEEDED');
-      this.retainedSessions.delete(candidates[0]!.owner);
-    }
-    const session = Object.freeze({});
-    this.retainedSessions.set(session,{owner:session,history:[],lastUsed:Date.now()});
+    const session = this.retainedSessions.open(
+      MAX_CHAT_SESSIONS,
+      this.scopedRetrieval?.retained?.session,
+    );
+    if (!session) throw new ProviderFailure('LIMIT_EXCEEDED');
     return session;
   }
   closeRetainedChatSession(session: RetainedChatSessionOwner): void {
-    if (!this.retainedSessions.delete(session)) return;
+    if (!this.retainedSessions.close(session)) return;
     const operation = this.scopedRetrieval;
     if (operation?.retained?.session === session) this.retireScopedRetrieval(operation,'CANCELLED');
   }
   /** Prior IDs are host-issued opaque completed-question IDs only. */
   startRetainedChatTurn(session: RetainedChatSessionOwner, selector: unknown, input: unknown,
     priorQuestionIds: unknown = []): RetainedScopedRetrievalTurn {
-    const owner = Object.freeze({});
+    const owner = this.retainedSessions.issueTurn(session) ?? Object.freeze({});
     let priorIds:readonly string[];
     try { priorIds=this.selectedPriorIds(session,priorQuestionIds); }
     catch { return Object.freeze({owner,result:Promise.resolve(chatFailure('DISCLOSURE_DENIED'))}); }
@@ -1057,7 +1053,7 @@ export class SearchController {
     if(!this.observeSourceScope())return [];
     const entry=this.retainedSessions.get(session);
     if (!entry || this.disposed) throw new ProviderFailure('CANCELLED');
-    entry.lastUsed=Date.now();
+    this.retainedSessions.touch(session, entry.history, Date.now());
     return entry.history.map(({id,questionDigest,completedAt})=>({id,questionDigest,completedAt}));
   }
   private historyPolicyScope(scope:ScopeSnapshot,config:ProviderConfig):GenerationHistoryScope {
@@ -1156,7 +1152,7 @@ export class SearchController {
           compatible();await scope.verify();compatible();
         }});
         const value=await complete(history,authority);compatible();
-        entry.lastUsed=Date.now();
+        this.retainedSessions.touch(session, history, Date.now());
         clearTimeout(operation.timer);
         operation.inFlight=false;this.scopedRetrieval=undefined;
         finish({apiVersion:1,ok:true,value});
@@ -1177,10 +1173,12 @@ export class SearchController {
       throw new ProviderFailure('DISCLOSURE_DENIED');
     return Object.freeze([...value]);
   }
-  private clearRetainedHistory(session:RetainedChatSessionOwner|undefined):void {
-    const entry=session&&this.retainedSessions.get(session); if (entry) {entry.history=[];entry.policyPort=undefined;}
+  private clearRetainedHistory(session: RetainedChatSessionOwner | undefined): void {
+    this.retainedSessions.clearHistory(session);
   }
-  private clearAllRetainedHistory():void { for(const entry of this.retainedSessions.values()) {entry.history=[];entry.policyPort=undefined;} }
+  private clearAllRetainedHistory(): void {
+    this.retainedSessions.clearAllHistory();
+  }
   private clearRetainedGeneration(retained: RetainedScopedTurn): void {
     retained.draft=undefined;
     retained.preview=undefined;
@@ -1308,10 +1306,15 @@ export class SearchController {
         if(owns())this.clearRetainedHistory(session);
         return false;
       }
-      const total=[...this.retainedSessions.values()].reduce((size,item)=>size+
-        this.serializedHistoryBytes(item===entry?candidate:item.history,item===entry?completedAt:item.lastUsed),0);
-      if(total>MAX_HISTORY_BYTES) return false;
-      entry.history=candidate;entry.policyPort=policyPort;entry.lastUsed=completedAt;return true;
+      return this.retainedSessions.commit(
+        session,
+        previous,
+        candidate,
+        policyPort,
+        completedAt,
+        MAX_HISTORY_BYTES,
+        (history, lastUsed) => this.serializedHistoryBytes(history, lastUsed),
+      );
     };
     return publish;
   }
@@ -1739,7 +1742,7 @@ export class SearchController {
             throw new StandaloneError('SCOPE_CHANGED');
           }
           retained.prior=Object.freeze(prior.map(turn=>Object.freeze({id:turn!.id,question:turn!.question,questionDigest:turn!.questionDigest})));
-          entry.lastUsed=Date.now();
+          this.retainedSessions.touch(retained.session, entry.history, Date.now());
         }
         finish({apiVersion:1,ok:true,value:detached});
       } catch(error) {
