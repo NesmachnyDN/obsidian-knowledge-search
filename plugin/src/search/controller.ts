@@ -65,6 +65,10 @@ import {
   type PreparedEvidenceRole,
 } from './prepared-evidence-preview-owner';
 import { OptionalPolicyOperationOwner } from './optional-policy-operation-owner';
+import {
+  GenerationTransitionOwner,
+  type GenerationTransition,
+} from './generation-transition-owner';
 
 export type ApiError = { apiVersion: 1; ok: false; error: string };
 export type ApiResult<T> = { apiVersion: 1; ok: true; value: T } | ApiError;
@@ -223,9 +227,10 @@ export class SearchController {
   // Object identity is host-local: a cloned or foreign session never matches.
   private readonly retainedSessions = new RetainedChatSessionStore();
   private generationAdmissionDepth = 0;
-  private generationTransition?:object;
-  private generationTransitionRole?:EvidenceRole;
-  private generationTransitionView?:object;
+  private readonly generationTransitions = new GenerationTransitionOwner();
+  private get generationTransition(): GenerationTransition | undefined {
+    return this.generationTransitions.current();
+  }
   private generationPreviewReading = false;
   private readonly generationPolicyGate:GenerationPolicyGate;
   private readonly optionalPolicyOperations = new OptionalPolicyOperationOwner<
@@ -1955,15 +1960,24 @@ export class SearchController {
   private generationViewCurrent(owner:object):boolean {
     return !this.disposed && (owner===this.defaultGenerationView || this.generationViews.has(owner));
   }
-  private ownsGenerationView(owner:object):boolean {
-    return this.prepared.generation?.credential?.viewOwner===owner
-      || this.activeEvidence.generation?.credential?.viewOwner===owner || this.generationTransitionRole==='generation'&&this.generationTransitionView===owner;
+  private ownsGenerationView(owner: object): boolean {
+    return (
+      this.prepared.generation?.credential?.viewOwner === owner ||
+      this.activeEvidence.generation?.credential?.viewOwner === owner ||
+      (this.generationTransition?.role === 'generation' &&
+        this.generationTransition.viewOwner === owner)
+    );
   }
-  closeGenerationViewOwner(owner:object):void {
+  closeGenerationViewOwner(owner: object): void {
     if (!this.generationViews.delete(owner)) return;
     if (this.ownsGenerationView(owner)) this.cancelEvidence('generation');
-    if(this.prepared.reranking?.credential?.viewOwner===owner||this.activeEvidence.reranking?.credential?.viewOwner===owner
-      ||this.generationTransitionRole==='reranking'&&this.generationTransitionView===owner)this.cancelEvidence('reranking');
+    if (
+      this.prepared.reranking?.credential?.viewOwner === owner ||
+      this.activeEvidence.reranking?.credential?.viewOwner === owner ||
+      (this.generationTransition?.role === 'reranking' &&
+        this.generationTransition.viewOwner === owner)
+    )
+      this.cancelEvidence('reranking');
   }
   prepareGeneration(token:string,viewOwner:object=this.defaultGenerationView): RerankPreview {
     // The historical synchronous pilot cannot skip an admitted asynchronous
@@ -2225,10 +2239,9 @@ export class SearchController {
     return this.generationPolicyGate.evaluate(port,this.policyInput(preview,credential,context.deadlineUnixMs,'reranking'),context,
       ()=>current()&&this.selectedRerankPolicy()===port&&current());
   }
-  private revokeGenerationTransition(role?:EvidenceRole):void {
-    if(role&&this.generationTransitionRole!==role)return;
-    const owner=this.generationTransition;this.generationTransition=undefined;this.generationTransitionView=undefined;this.generationTransitionRole=undefined;
-    if(owner)this.generationCredential.revoke(owner);
+  private revokeGenerationTransition(role?: EvidenceRole): void {
+    const transition = this.generationTransitions.cut(role);
+    if (transition) this.generationCredential.revoke(transition.owner);
   }
   private prepareEvidence(
     role: EvidenceRole,
@@ -2241,13 +2254,11 @@ export class SearchController {
       throw new ProviderFailure('NOT_READY');
     // Replacing consent is a single commit. In particular no observer can
     // prepare another preview between clearing the old timer and owning the new one.
-    const transition = role === 'generation' || token !== undefined ? {} : undefined;
+    const transition =
+      role === 'generation' || token !== undefined
+        ? this.generationTransitions.claim({}, role, viewOwner)
+        : undefined;
     const revision = this.revision;
-    if (transition) {
-      this.generationTransition = transition;
-      this.generationTransitionView = viewOwner;
-      this.generationTransitionRole = role;
-    }
     const removed = this.clearPreview(role);
     let changed = removed;
     try {
@@ -2306,9 +2317,9 @@ export class SearchController {
           !this.generationViewCurrent(viewOwner)
         )
           throw new ProviderFailure('CANCELLED');
-        const attempt = this.generationCredential.begin(transition, configuration);
+        const attempt = this.generationCredential.begin(transition.owner, configuration);
         credential = {
-          owner: transition,
+          owner: transition.owner,
           viewOwner,
           configuration,
           stamp: this.generationCredential.complete(attempt, token),
@@ -2350,12 +2361,9 @@ export class SearchController {
       }
       throw error;
     } finally {
-      if (transition && this.generationTransition === transition) {
-        this.generationTransition = undefined;
-        this.generationTransitionView = undefined;
-        this.generationTransitionRole = undefined;
-        if (this.prepared[role]?.credential?.owner !== transition)
-          this.generationCredential.revoke(transition);
+      if (transition && this.generationTransitions.release(transition)) {
+        if (this.prepared[role]?.credential?.owner !== transition.owner)
+          this.generationCredential.revoke(transition.owner);
       }
       if (changed && publish) this.emitEvidence();
     }
@@ -2508,19 +2516,13 @@ export class SearchController {
           : 'DISCLOSURE_DENIED',
       );
     const { preview: approved, credential } = pending;
-    if (credential) {
-      this.generationTransition = credential.owner;
-      this.generationTransitionView = credential.viewOwner;
-      this.generationTransitionRole = role;
-    }
+    const transition = credential
+      ? this.generationTransitions.claim(credential.owner, role, credential.viewOwner)
+      : undefined;
     this.clearPreview(role, true);
     const retireCredential = (): void => {
       if (credential) {
-        if (this.generationTransition === credential.owner) {
-          this.generationTransition = undefined;
-          this.generationTransitionView = undefined;
-          this.generationTransitionRole = undefined;
-        }
+        if (transition) this.generationTransitions.release(transition);
         this.generationCredential.revoke(credential.owner);
       }
     };
@@ -2564,7 +2566,7 @@ export class SearchController {
               this.boundCredentialCurrent(credential) &&
               (operation
                 ? this.activeEvidence.current(role) === operation
-                : this.generationTransition === credential.owner))) &&
+                : this.generationTransition === transition))) &&
           (role === 'generation'
             ? this.selectedGenerationPolicy()
             : this.selectedRerankPolicy()) === policyPort &&
@@ -2573,7 +2575,7 @@ export class SearchController {
             (this.boundCredentialCurrent(credential) &&
               (operation
                 ? this.activeEvidence.current(role) === operation
-                : this.generationTransition === credential.owner))) &&
+                : this.generationTransition === transition))) &&
           this.revision === approved.revision &&
           !this.disposed &&
           !this.sharedAuthorityTransition()
@@ -2597,7 +2599,7 @@ export class SearchController {
           approved.config.limits.timeoutMs,
         );
       const { deadlineUnixMs } = context;
-      if (credential && (this.generationTransition !== credential.owner || !current()))
+      if (credential && (this.generationTransition !== transition || !current()))
         throw new ProviderFailure('CANCELLED');
       // Recheck local admission after effectful configuration/profile/credential
       // callbacks and before claiming the role slot. A prepared policy owner may
@@ -2612,11 +2614,7 @@ export class SearchController {
       if (!this.concreteAdmissionAvailable(abort)) throw new ProviderFailure('BUSY');
       operation = { abort, context, revision: approved.revision, credential };
       if (!this.activeEvidence.claim(role, operation)) throw new ProviderFailure('CANCELLED');
-      if (credential && this.generationTransition === credential.owner) {
-        this.generationTransition = undefined;
-        this.generationTransitionView = undefined;
-        this.generationTransitionRole = undefined;
-      }
+      if (transition) this.generationTransitions.release(transition);
       this.state = { ...this.state, [key]: { phase: 'running', error: null, hits: [] } };
       try {
         this.emitEvidence();
