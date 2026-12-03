@@ -70,6 +70,7 @@ import {
   GenerationTransitionOwner,
   type GenerationTransition,
 } from './generation-transition-owner';
+import { dispatchConfirmedEvidence } from './confirmed-evidence-dispatch';
 
 export type ApiError = { apiVersion: 1; ok: false; error: string };
 export type ApiResult<T> = { apiVersion: 1; ok: true; value: T } | ApiError;
@@ -2621,49 +2622,19 @@ export class SearchController {
               credential.stamp,
             )
           : token!;
-        const noteClassification: Classification = approved.policy ? 'unknown' : classification;
-        const approval = {
-          config: approved.config,
-          scopeId: approved.scopeId,
-          query: { text: approved.query, classification },
-          candidates: approved.hits.map((hit) => ({ hit, classification: noteClassification })),
-          grant: {
-            version: 1 as const,
-            role,
-            configDigest: configDigest(role, approved.config),
-            ...(admission ? { runtimeProfileBinding: admission.bindingDigest } : {}),
-            ...(approved.policy ? { notePolicyBinding: approved.policy } : {}),
-            scopeId: approved.scopeId,
-            expiresUnixMs: deadlineUnixMs,
-            queryDigest: hash(approved.query),
-            queryClassification: classification,
-            sources: approved.hits.map((hit) => ({
-              sourceId: hit.sourceId,
-              sourceSha256: hit.sourceSha256,
-              excerptDigest: hash(hit.originalExcerpt),
-              classification: noteClassification,
-            })),
-          },
-        };
-        const hits =
-          role === 'reranking'
-            ? await this.reranker.run(
-                approval,
-                capturedToken,
-                context,
-                (hit) => port.verify(hit),
-                current,
-                admission,
-                policyCheck,
-              )
-            : await this.generator.run(
-                approval,
-                capturedToken,
-                context,
-                (hit) => port.verify(hit),
-                current,
-                policyCheck,
-              );
+        const hits = await dispatchConfirmedEvidence({
+          role,
+          preview: approved,
+          classification,
+          token: capturedToken,
+          context,
+          deadlineUnixMs,
+          verify: (hit) => port.verify(hit),
+          current,
+          policyCheck,
+          admission,
+          runners: { reranking: this.reranker, generation: this.generator },
+        });
         if (this.revision === approved.revision && !this.disposed) {
           const valid = current();
           remainingOperationMs(context);
