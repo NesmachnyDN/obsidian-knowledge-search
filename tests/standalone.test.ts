@@ -30,6 +30,10 @@ import { StandaloneEngine } from '../plugin/src/standalone/engine';
 import { SearchController, uiRequest } from '../plugin/src/search/controller';
 import { SourceNavigator, verifySpan } from '../plugin/src/search/navigation';
 import {
+  graphOrScopedAbortProbe,
+  graphOrScopedInFlight,
+} from './helpers/graph-operation-owner-probe';
+import {
   newEngine,
   FIXTURE,
   search,
@@ -1605,12 +1609,11 @@ test('06UX-INDEX.1 active storm, rename and delete retain dirty work in bounded 
                   }
                 }
                 await gate.entered;
-                const op = route === 'graph' ? c.graphOperation : c.scopedRetrieval;
-                assert.ok(op?.inFlight);
-                const owner = op.abort;
-                const abort = owner.abort.bind(owner);
-                let attempts = 0;
-                let fail = mode !== 'normal';
+                const scopedSlot = route === 'graph' ? undefined : c.scopedRetrieval;
+                assert.ok(graphOrScopedInFlight(c, route === 'graph'));
+                const { owner, abort } = graphOrScopedAbortProbe(c, route === 'graph');
+                let attempts = 0,
+                  fail = mode !== 'normal';
                 owner.abort = () => {
                   attempts++;
                   if (fail && mode === 'before') throw Error('before signal');
@@ -1638,7 +1641,7 @@ test('06UX-INDEX.1 active storm, rename and delete retain dirty work in bounded 
                     /PARSER_BUSY/,
                   );
                 } else {
-                  assert.equal(c.scopedRetrieval, op);
+                  assert.equal(c.scopedRetrieval, scopedSlot);
                   const blocked = await c.startScopedChatRetrieval(scope, scoped).result;
                   assert.equal(blocked.ok, false);
                   if (mode === 'normal') assert.equal(blocked.error, 'BUSY');
@@ -1970,8 +1973,7 @@ test('06UX-INDEX.1 active storm, rename and delete retain dirty work in bounded 
               const turn = route === 'scoped' ? c.startScopedChatRetrieval(selected, scoped) : null;
               const pending = turn?.result ?? c.graphSearch(graph(selected), presentation);
               await g.entered;
-              const owner = (route === 'graph' ? c.graphOperation : c.scopedRetrieval).abort;
-              const real = owner.abort.bind(owner);
+              const { owner, abort: real } = graphOrScopedAbortProbe(c, route === 'graph');
               owner.abort = () => {
                 attempts++;
                 if (attempts === 1) {
@@ -2021,8 +2023,7 @@ test('06UX-INDEX.1 active storm, rename and delete retain dirty work in bounded 
           const turn = route === 'scoped' ? c.startScopedChatRetrieval(selected, scoped) : null;
           const pending = turn?.result ?? c.graphSearch(graph(selected), p);
           await g.entered;
-          const owner = (route === 'graph' ? c.graphOperation : c.scopedRetrieval).abort;
-          const real = owner.abort.bind(owner);
+          const { owner, abort: real } = graphOrScopedAbortProbe(c, route === 'graph');
           let aborts = 0,
             failSource = true;
           const sourceRevision = c.sourceAuthorityRevision();
@@ -2076,8 +2077,7 @@ test('06UX-INDEX.1 active storm, rename and delete retain dirty work in bounded 
         const owner = {};
         const pending = c.graphSearch(graph(), owner);
         await g.entered;
-        const abort = c.graphOperation.abort,
-          real = abort.abort.bind(abort);
+        const { owner: abort, abort: real } = graphOrScopedAbortProbe(c, true);
         abort.abort = () => {
           if (fault) throw Error('synthetic optional failure');
           real();

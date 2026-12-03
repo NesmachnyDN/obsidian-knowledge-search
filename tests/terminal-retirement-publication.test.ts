@@ -6,9 +6,14 @@ import type {CallContext} from '../plugin/src/ai/contracts';
 import {hash,type SearchResponse} from '../plugin/src/standalone/contracts';
 import type {ChatScopeLease,EngineState} from '../plugin/src/standalone/engine';
 import type {LocalGraphResult} from '../plugin/src/standalone/graph-retrieval';
+import {
+  graphAbortOwner,
+  startGraphOrScopedOwnerProbe,
+} from './helpers/graph-operation-owner-probe';
 
 const generation=hash('terminal-fixture'),root=hash('synthetic-root'),version=hash('a');
 const scope={mode:'vault-wide'} as const;
+const scopedRequest = { requestId: 'synthetic', query: 'synthetic', limit: 1 };
 const request={requestId:'synthetic',query:'synthetic',limit:1,scope,
   expansion:{depth:0 as const,direction:'outgoing' as const,fanOut:1,maxExpanded:1}};
 const graph:LocalGraphResult={requestedMode:'graph',executedMode:'graph',requestId:request.requestId,
@@ -376,23 +381,50 @@ test('B-04 completed concrete owner cannot consume source wave budget through re
 });
 
 
-test('B-04 failed concrete pin remains retryable after native signal retirement',async t=>{
-  let callback=()=>{},abortCalls=0,callbacks=0;
-  const f=fixture(()=>callback(),()=>{}),c=f.c,old=c.captureSourceAuthority()!;
-  t.mock.method(console,'warn',()=>{});
-  try{
-    const pending=c.graphSearch(request);
-    callback=()=>{callbacks++;};
-    const {abort}=(c as unknown as {graphOperation:{abort:AbortController}}).graphOperation;
-    const real=abort.abort.bind(abort);
-    abort.abort=()=>{abortCalls++;real();if(abortCalls===1)throw Error('synthetic completion failure');};
-    c.invalidate();assert.equal((await pending).ok,false);
-    assert.equal(abort.signal.aborted,true);assert.equal(abortCalls,1);assert.equal(callbacks,1);
-    assert.equal(c.captureSourceAuthority(),null);
-    assert.equal(c.control('rebuild').ok,true);assert.equal(abortCalls,2);assert.equal(callbacks,1);
-    assert.ok(c.captureSourceAuthority()!.revision>old.revision);assert.equal(old.retired,true);
-    f.read.resolve();await tick();
-  }finally{f.read.resolve();c.dispose();}
+test('B-04 failed concrete pin remains retryable after native signal retirement', async (t) => {
+  let callback = () => {},
+    abortCalls = 0,
+    callbacks = 0;
+  const f = fixture(
+      () => callback(),
+      () => {},
+    ),
+    c = f.c,
+    old = c.captureSourceAuthority()!;
+  t.mock.method(console, 'warn', () => {});
+  try {
+    const pending = c.graphSearch(request);
+    callback = () => {
+      callbacks++;
+    };
+    const abort = graphAbortOwner(c);
+    const real = abort.abort.bind(abort);
+    abort.abort = () => {
+      abortCalls++;
+      real();
+      if (abortCalls === 1) throw Error('synthetic completion failure');
+    };
+    c.invalidate();
+    assert.deepEqual(
+      {
+        resultOk: (await pending).ok,
+        signalAborted: abort.signal.aborted,
+        abortCalls,
+        callbacks,
+        sourceAuthority: c.captureSourceAuthority(),
+      },
+      { resultOk: false, signalAborted: true, abortCalls: 1, callbacks: 1, sourceAuthority: null },
+    );
+    assert.equal(c.control('rebuild').ok, true);
+    assert.deepEqual({ abortCalls, callbacks }, { abortCalls: 2, callbacks: 1 });
+    assert.ok(c.captureSourceAuthority()!.revision > old.revision);
+    assert.equal(old.retired, true);
+    f.read.resolve();
+    await tick();
+  } finally {
+    f.read.resolve();
+    c.dispose();
+  }
 });
 
 /** B-05: nested ordinary work owns publication even without source promotion. */
@@ -443,38 +475,83 @@ test('completion protocol settles '+route+' / '+action,async()=>{
 });
 
 /** Publish the failed optional retirement without falsely reporting a Basic failure. */
-for(const route of ['graph','scoped'] as const)
-test('completion protocol publishes standalone '+route+' retirement failure and recovery',async t=>{
-  let armed=false,aborts=0,fail=true;const events:string[]=[];
-  const f=fixture(()=>{},()=>{if(armed)events.push('hook');}),c=f.c;
-  const off=c.subscribe(()=>{if(armed)events.push('observer');});
-  const diagnostics:string[]=[];
-  t.mock.method(console,'warn',(message:unknown)=>{diagnostics.push(String(message));});
-  type Slot={abort:AbortController};
-  const internal=c as unknown as {graphOperation?:Slot;scopedRetrieval?:Slot};
-  try{
-    const graphTurn=route==='graph'?c.graphSearch(request):undefined;
-    const scopedTurn=route==='scoped'?c.startScopedChatRetrieval(scope,{requestId:'synthetic',query:'synthetic',limit:1}):undefined;
-    const owner=(internal.graphOperation??internal.scopedRetrieval)!.abort,real=owner.abort.bind(owner);
-    owner.abort=()=>{aborts++;events.push('abort');if(fail)throw Error('synthetic fault');real();};
-    armed=true;
-    if(scopedTurn)scopedTurn.cancel();else f.read.resolve();
-    assert.equal((await (graphTurn??scopedTurn!.result)).ok,false);
-    assert.deepEqual(events,['abort','hook','observer']);
-    assert.equal(c.captureSourceAuthority(),null);
-    assert.equal(diagnostics.filter(code=>code==='SEARCH_RETIREMENT_OBLIGATION_FAILED').length,1);
-    assert.equal(c.sharedAuthorityTransition(),true);
-    assert.equal(c.basicNavigationTransition(),false);
-    assert.equal(c.status().status,'ready');
-    assert.equal((await c.search(uiRequest('current',1))).ok,true);
-    assert.equal(aborts,1);
-    assert.equal((await c.graphSearch(request)).ok,false);
-    assert.equal((await c.startScopedChatRetrieval(scope,{requestId:'synthetic',query:'synthetic',limit:1}).result).ok,false);
-    f.read.resolve();await tick();fail=false;
-    assert.equal(c.control('rebuild').ok,true);assert.equal(aborts,2);
-    assert.ok(c.captureSourceAuthority());assert.equal(owner.signal.aborted,true);
-  }finally{armed=false;off();fail=false;f.read.resolve();c.dispose();}
-});
+for (const route of ['graph', 'scoped'] as const)
+  test(
+    'completion protocol publishes standalone ' + route + ' retirement failure and recovery',
+    async (t) => {
+      let armed = false,
+        aborts = 0,
+        fail = true;
+      const events: string[] = [];
+      const f = fixture(
+          () => {},
+          () => {
+            if (armed) events.push('hook');
+          },
+        ),
+        c = f.c;
+      const off = c.subscribe(() => {
+        if (armed) events.push('observer');
+      });
+      const diagnostics: string[] = [];
+      t.mock.method(console, 'warn', (message: unknown) => {
+        diagnostics.push(String(message));
+      });
+      try {
+        const {
+          result,
+          cancel,
+          owner,
+          abort: real,
+        } = startGraphOrScopedOwnerProbe(c, route === 'graph', request, scope, scopedRequest);
+        owner.abort = () => {
+          aborts++;
+          events.push('abort');
+          if (fail) throw Error('synthetic fault');
+          real();
+        };
+        armed = true;
+        if (cancel) cancel();
+        else f.read.resolve();
+        assert.equal((await result).ok, false);
+        assert.deepEqual(events, ['abort', 'hook', 'observer']);
+        assert.equal(c.captureSourceAuthority(), null);
+        assert.equal(
+          diagnostics.filter((code) => code === 'SEARCH_RETIREMENT_OBLIGATION_FAILED').length,
+          1,
+        );
+        assert.equal(c.sharedAuthorityTransition(), true);
+        assert.equal(c.basicNavigationTransition(), false);
+        assert.equal(c.status().status, 'ready');
+        assert.equal((await c.search(uiRequest('current', 1))).ok, true);
+        assert.equal(aborts, 1);
+        assert.equal((await c.graphSearch(request)).ok, false);
+        assert.equal(
+          (
+            await c.startScopedChatRetrieval(scope, {
+              requestId: 'synthetic',
+              query: 'synthetic',
+              limit: 1,
+            }).result
+          ).ok,
+          false,
+        );
+        f.read.resolve();
+        await tick();
+        fail = false;
+        assert.equal(c.control('rebuild').ok, true);
+        assert.equal(aborts, 2);
+        assert.ok(c.captureSourceAuthority());
+        assert.equal(owner.signal.aborted, true);
+      } finally {
+        armed = false;
+        off();
+        fail = false;
+        f.read.resolve();
+        c.dispose();
+      }
+    },
+  );
 
 /** Artificial boundary state, not a claim that eight detached role pins are
  * reachable through public operations. Test the admission invariant itself. */
@@ -521,25 +598,70 @@ test('defensive concrete transfer overflow retains every already owned abort',as
 });
 
 // B-07 original independent negative and positive controls; same fixture and transitions.
-for(const route of ['graph','scoped'] as const)
-test('review: seal-only during failed physical retirement preserves obligation for later dispose: '+route,async t=>{
- const events:string[]=[];let armed=false;const f=fixture(()=>{},()=>{if(armed)events.push('hook');}),c=f.c;
- const off=c.subscribe(()=>{if(armed)events.push('observer');});
- t.mock.method(console,'warn',()=>{});
- const internal=c as unknown as {graphOperation?:{abort:AbortController};scopedRetrieval?:{abort:AbortController};retirement:{obligations:{owner?:AbortController}[]}};
- try {
- const g=route==='graph'?c.graphSearch(request):undefined;
- const s=route==='scoped'?c.startScopedChatRetrieval(scope,{requestId:'synthetic',query:'synthetic',limit:1}):undefined;
- const owner=(internal.graphOperation??internal.scopedRetrieval)!.abort, real=owner.abort.bind(owner);let attempts=0;
- owner.abort=()=>{attempts++;events.push('abort');if(attempts===1){c.sealTerminal();throw Error('synthetic retirement failure');}real();};
- armed=true;if(s)s.cancel();else f.read.resolve();await (g??s!.result);f.read.resolve();await tick();
- assert.deepEqual(events,['abort']);
- const retained=internal.retirement.obligations.some(p=>p.owner===owner);assert.equal(retained,true);
- c.dispose();c.dispose();
- assert.equal(internal.retirement.obligations.some(p=>p.owner===owner),false);
- assert.equal(attempts,2);assert.equal(owner.signal.aborted,true);assert.deepEqual(events,['abort','abort','hook','observer']);
- }finally{armed=false;off();f.read.resolve();c.dispose();}
-});
+for (const route of ['graph', 'scoped'] as const)
+  test(
+    'review: seal-only during failed physical retirement preserves obligation for later dispose: ' +
+      route,
+    async (t) => {
+      const events: string[] = [];
+      let armed = false;
+      const f = fixture(
+          () => {},
+          () => {
+            if (armed) events.push('hook');
+          },
+        ),
+        c = f.c;
+      const off = c.subscribe(() => {
+        if (armed) events.push('observer');
+      });
+      t.mock.method(console, 'warn', () => {});
+      const internal = c as unknown as {
+        retirement: { obligations: { owner?: AbortController }[] };
+      };
+      try {
+        const {
+          result,
+          cancel,
+          owner,
+          abort: real,
+        } = startGraphOrScopedOwnerProbe(c, route === 'graph', request, scope, scopedRequest);
+        let attempts = 0;
+        owner.abort = () => {
+          attempts++;
+          events.push('abort');
+          if (attempts === 1) {
+            c.sealTerminal();
+            throw Error('synthetic retirement failure');
+          }
+          real();
+        };
+        armed = true;
+        if (cancel) cancel();
+        else f.read.resolve();
+        await result;
+        f.read.resolve();
+        await tick();
+        assert.deepEqual(events, ['abort']);
+        const retained = internal.retirement.obligations.some((p) => p.owner === owner);
+        assert.equal(retained, true);
+        c.dispose();
+        c.dispose();
+        assert.equal(
+          internal.retirement.obligations.some((p) => p.owner === owner),
+          false,
+        );
+        assert.equal(attempts, 2);
+        assert.equal(owner.signal.aborted, true);
+        assert.deepEqual(events, ['abort', 'abort', 'hook', 'observer']);
+      } finally {
+        armed = false;
+        off();
+        f.read.resolve();
+        c.dispose();
+      }
+    },
+  );
 
 for(const fail of [false,true])
 test('review: role callback -> ordinary hook -> terminal dispose -> completion, hook failure='+fail,t=>{
@@ -559,80 +681,157 @@ test('review: role callback -> ordinary hook -> terminal dispose -> completion, 
 
 // GS-01 supersedes only the P0.2 conservative Basic denial. Keep exact
 // pin recovery, strict competing admission and independent physical drain.
-for(const route of ['graph','scoped'] as const)
-for(const fail of [false,true])
-test('P0.2 paired graph/scoped cancellation barrier '+route+'/'+fail,async t=>{
-  const f=fixture(()=>{},()=>{}),c=f.c;
-  type Pin={owner?:AbortController;failed?:boolean};
-  const i=c as unknown as {graphOperation?:{abort:AbortController};scopedRetrieval?:{abort:AbortController};
-    retirement:{obligations:Pin[]}};
-  let fault=fail,attempts=0;
-  t.mock.method(console,'warn',()=>{});
-  try{
-    const g=route==='graph'?c.graphSearch(request):undefined;
-    const s=route==='scoped'?c.startScopedChatRetrieval(scope,{requestId:'synthetic',query:'synthetic',limit:1}):undefined;
-    const owner=(i.graphOperation??i.scopedRetrieval)!.abort,real=owner.abort.bind(owner);
-    owner.abort=()=>{attempts++;if(fault)throw Error('synthetic unproved cancellation');real();};
-    const basic=await c.search(uiRequest('current',1));
-    assert.equal((await (g??s!.result)).ok,false);
-    assert.equal(c.graphSnapshot(),null);
-    assert.equal(basic.ok,true);
-    assert.equal(f.dispatches(),1);
-    assert.equal(attempts,1);
-    const pin=i.retirement.obligations.find(p=>p.owner===owner);
-    if(fail){
-      assert.ok(pin?.failed);
-      assert.equal(c.captureSourceAuthority(),null);
-      assert.equal((await c.search(uiRequest('current',1))).ok,true);
-      assert.equal(attempts,1);
-      assert.equal(f.dispatches(),2);
-      assert.ok(i.retirement.obligations.includes(pin));
-      assert.equal((await c.graphSearch(request)).ok,false);
-      assert.equal((await c.startScopedChatRetrieval(scope,{requestId:'synthetic',query:'synthetic',limit:1}).result).ok,false);
-      fault=false;assert.equal(c.control('rebuild').ok,true);assert.equal(attempts,2);
-      assert.ok(!i.retirement.obligations.includes(pin));
-      assert.ok(c.captureSourceAuthority());
-      assert.equal((await c.search(uiRequest('current',1))).ok,true);
-    }else{
-      assert.equal(pin,undefined);assert.ok(c.captureSourceAuthority());
-    }
-    // Both paths retain the scoped physical slot independently of the pin.
-    if(route==='scoped')assert.equal(i.scopedRetrieval?.abort,owner);
-    f.read.resolve();await tick();
-    if(route==='scoped')assert.equal(i.scopedRetrieval,undefined);
-    assert.equal(f.dispatches(),fail?3:1);
-  }finally{fault=false;f.read.resolve();c.dispose();}
-});
+for (const route of ['graph', 'scoped'] as const)
+  for (const fail of [false, true])
+    test('P0.2 paired graph/scoped cancellation barrier ' + route + '/' + fail, async (t) => {
+      const f = fixture(
+          () => {},
+          () => {},
+        ),
+        c = f.c;
+      type Pin = { owner?: AbortController; failed?: boolean };
+      const i = c as unknown as {
+        scopedRetrieval?: { abort: AbortController };
+        retirement: { obligations: Pin[] };
+      };
+      let fault = fail,
+        attempts = 0;
+      t.mock.method(console, 'warn', () => {});
+      try {
+        const {
+          result,
+          owner,
+          abort: real,
+        } = startGraphOrScopedOwnerProbe(c, route === 'graph', request, scope, scopedRequest);
+        owner.abort = () => {
+          attempts++;
+          if (fault) throw Error('synthetic unproved cancellation');
+          real();
+        };
+        const basic = await c.search(uiRequest('current', 1));
+        assert.equal((await result).ok, false);
+        assert.equal(c.graphSnapshot(), null);
+        assert.equal(basic.ok, true);
+        assert.equal(f.dispatches(), 1);
+        assert.equal(attempts, 1);
+        const pin = i.retirement.obligations.find((p) => p.owner === owner);
+        if (fail) {
+          assert.ok(pin?.failed);
+          assert.equal(c.captureSourceAuthority(), null);
+          assert.equal((await c.search(uiRequest('current', 1))).ok, true);
+          assert.equal(attempts, 1);
+          assert.equal(f.dispatches(), 2);
+          assert.ok(i.retirement.obligations.includes(pin));
+          assert.equal((await c.graphSearch(request)).ok, false);
+          assert.equal(
+            (
+              await c.startScopedChatRetrieval(scope, {
+                requestId: 'synthetic',
+                query: 'synthetic',
+                limit: 1,
+              }).result
+            ).ok,
+            false,
+          );
+          fault = false;
+          assert.equal(c.control('rebuild').ok, true);
+          assert.equal(attempts, 2);
+          assert.ok(!i.retirement.obligations.includes(pin));
+          assert.ok(c.captureSourceAuthority());
+          assert.equal((await c.search(uiRequest('current', 1))).ok, true);
+        } else {
+          assert.equal(pin, undefined);
+          assert.ok(c.captureSourceAuthority());
+        }
+        // Both paths retain the scoped physical slot independently of the pin.
+        if (route === 'scoped') assert.equal(i.scopedRetrieval?.abort, owner);
+        f.read.resolve();
+        await tick();
+        if (route === 'scoped') assert.equal(i.scopedRetrieval, undefined);
+        assert.equal(f.dispatches(), fail ? 3 : 1);
+      } finally {
+        fault = false;
+        f.read.resolve();
+        c.dispose();
+      }
+    });
 
-for(const route of ['graph','scoped'] as const)
-for(const afterSignal of [false,true])
-test('P0.2 terminal failed '+route+' survives late physical rejection / '+afterSignal,async t=>{
-  const events:string[]=[],diagnostics:string[]=[];
-  let armed=false,attempts=0;
-  const f=fixture(()=>{},()=>{if(armed)events.push('hook');}),c=f.c;
-  const off=c.subscribe(()=>{if(armed){events.push('observer');c.dispose();}});
-  type Pin={owner?:AbortController;failed?:boolean;running?:boolean};
-  const i=c as unknown as {graphOperation?:{abort:AbortController};scopedRetrieval?:{abort:AbortController};
-    retirement:{obligations:Pin[]};concreteOwners():Set<AbortController>};
-  t.mock.method(console,'warn',(message:unknown)=>{diagnostics.push(String(message));});
-  try{
-    const g=route==='graph'?c.graphSearch(request):undefined;
-    const s=route==='scoped'?c.startScopedChatRetrieval(scope,{requestId:'synthetic',query:'synthetic',limit:1}):undefined;
-    const owner=(i.graphOperation??i.scopedRetrieval)!.abort,real=owner.abort.bind(owner);
-    owner.abort=()=>{attempts++;events.push('abort');if(afterSignal)real();throw Error('synthetic failure');};
-    armed=true;c.dispose();c.dispose();
-    assert.equal((await (g??s!.result)).ok,false);
-    const pin=i.retirement.obligations.find(p=>p.owner===owner);
-    assert.ok(pin?.failed);assert.equal(pin.running,false);
-    assert.equal(owner.signal.aborted,afterSignal);
-    assert.ok(i.concreteOwners().has(owner));
-    assert.equal(diagnostics.filter(x=>x==='SEARCH_TERMINAL_RETIREMENT_FAILED').length,1);
-    if(route==='scoped')assert.equal(i.scopedRetrieval?.abort,owner);
-    f.read.reject(Error('synthetic late read rejection'));await tick();
-    c.dispose();assert.equal(attempts,1);assert.deepEqual(events,['abort','hook','observer']);
-    assert.ok(i.retirement.obligations.includes(pin));assert.ok(i.concreteOwners().has(owner));
-    assert.equal(diagnostics.filter(x=>x==='SEARCH_TERMINAL_RETIREMENT_FAILED').length,1);
-    if(route==='scoped')assert.equal(i.scopedRetrieval,undefined);
-    assert.equal((await c.search(uiRequest('denied',1))).ok,false);assert.equal(f.dispatches(),0);
-  }finally{armed=false;off();f.read.resolve();c.dispose();}
-});
+for (const route of ['graph', 'scoped'] as const)
+  for (const afterSignal of [false, true])
+    test(
+      'P0.2 terminal failed ' + route + ' survives late physical rejection / ' + afterSignal,
+      async (t) => {
+        const events: string[] = [],
+          diagnostics: string[] = [];
+        let armed = false,
+          attempts = 0;
+        const f = fixture(
+            () => {},
+            () => {
+              if (armed) events.push('hook');
+            },
+          ),
+          c = f.c;
+        const off = c.subscribe(() => {
+          if (armed) {
+            events.push('observer');
+            c.dispose();
+          }
+        });
+        type Pin = { owner?: AbortController; failed?: boolean; running?: boolean };
+        const i = c as unknown as {
+          scopedRetrieval?: { abort: AbortController };
+          retirement: { obligations: Pin[] };
+          concreteOwners(): Set<AbortController>;
+        };
+        t.mock.method(console, 'warn', (message: unknown) => {
+          diagnostics.push(String(message));
+        });
+        try {
+          const {
+            result,
+            owner,
+            abort: real,
+          } = startGraphOrScopedOwnerProbe(c, route === 'graph', request, scope, scopedRequest);
+          owner.abort = () => {
+            attempts++;
+            events.push('abort');
+            if (afterSignal) real();
+            throw Error('synthetic failure');
+          };
+          armed = true;
+          c.dispose();
+          c.dispose();
+          assert.equal((await result).ok, false);
+          const pin = i.retirement.obligations.find((p) => p.owner === owner);
+          assert.ok(pin?.failed);
+          assert.equal(pin.running, false);
+          assert.equal(owner.signal.aborted, afterSignal);
+          assert.ok(i.concreteOwners().has(owner));
+          assert.equal(
+            diagnostics.filter((x) => x === 'SEARCH_TERMINAL_RETIREMENT_FAILED').length,
+            1,
+          );
+          if (route === 'scoped') assert.equal(i.scopedRetrieval?.abort, owner);
+          f.read.reject(Error('synthetic late read rejection'));
+          await tick();
+          c.dispose();
+          assert.equal(attempts, 1);
+          assert.deepEqual(events, ['abort', 'hook', 'observer']);
+          assert.ok(i.retirement.obligations.includes(pin));
+          assert.ok(i.concreteOwners().has(owner));
+          assert.equal(
+            diagnostics.filter((x) => x === 'SEARCH_TERMINAL_RETIREMENT_FAILED').length,
+            1,
+          );
+          if (route === 'scoped') assert.equal(i.scopedRetrieval, undefined);
+          assert.equal((await c.search(uiRequest('denied', 1))).ok, false);
+          assert.equal(f.dispatches(), 0);
+        } finally {
+          armed = false;
+          off();
+          f.read.resolve();
+          c.dispose();
+        }
+      },
+    );

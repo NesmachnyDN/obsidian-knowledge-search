@@ -22,9 +22,14 @@ import type { IngestionStatus } from '../advanced/manager';
 import { isRecord, StandaloneError, validateRequest, validProperty, BOUNDS,
   type SearchRequest, type SearchResponse, type Predicate, type EvidenceHit, type SearchMetadata } from '../standalone/contracts';
 import type { StandaloneEngine, ChatScopeLease } from '../standalone/engine';
-import type { GraphExcerpt, LocalGraphLease, LocalGraphResult } from '../standalone/graph-retrieval';
+import type { GraphExcerpt, LocalGraphResult } from '../standalone/graph-retrieval';
 import { parseGraphQuery } from '../standalone/graph-expansion';
-import { freezeScope, parseScopeSelector, type ScopeSelector, type ScopedSearch, type ScopeSnapshot } from '../standalone/chat-scope';
+import {
+  parseScopeSelector,
+  type ScopeSelector,
+  type ScopedSearch,
+  type ScopeSnapshot,
+} from '../standalone/chat-scope';
 import type { NavigationAuthority } from './navigation';
 import {
   diagnostics,
@@ -37,6 +42,8 @@ import {
 } from './status';
 import { assistantResponse, parseAssistantOutput, type AssistantSearchResponse } from './assistant-response';
 import { ObserverDispatcher, type ObserverChannel } from './observer-dispatcher';
+import { BasicRequestOwner } from './basic-request-owner';
+import { GraphOperationOwner, type GraphOperation } from './graph-operation-owner';
 import { SourceAuthority, type SourceRevisionSeal } from './source-authority';
 import {
   RetirementPinLedger,
@@ -160,12 +167,6 @@ type ActiveScopedRetrieval = { readonly abort: AbortController; readonly context
   readonly revision: number; readonly sourceRevision: number; readonly finish: (value: ApiResult<SearchResponse>) => void;
   readonly retained?: RetainedScopedTurn;
   timer?: ReturnType<typeof setTimeout>; retired: boolean; inFlight: boolean; physicalReads?:number };
-type ActiveGraphOperation = {
-  readonly presentationOwner?:object;
-  readonly abort: AbortController; readonly engine: Engine; lease?:LocalGraphLease;
-  revision: number; sourceRevision: number; retired: boolean; inFlight: boolean;
-  result?: LocalGraphResult; finish: (value: ApiResult<LocalGraphResult>) => void;
-};
 export type RerankPort = {
   config(): ProviderPreference; scopeId(): string | undefined; verify(hit: EvidenceHit): Promise<void>;
 };
@@ -177,8 +178,13 @@ export class SearchController {
   private error: string | null = null;
   private disposed = false;
   private terminalRetired = false;
-  private revision = 0;
-  private lastQuery = '';
+  private readonly basic = new BasicRequestOwner();
+  private get revision(): number {
+    return this.basic.currentRevision;
+  }
+  private get lastQuery(): string {
+    return this.basic.query;
+  }
   private sequence = 0;
   private prepared: Partial<Record<EvidenceRole,PendingEvidencePreview>> = {};
   private previewTimers: Partial<Record<EvidenceRole,ReturnType<typeof setTimeout>>> = {};
@@ -188,7 +194,7 @@ export class SearchController {
   private scopedRetrieval?: ActiveScopedRetrieval;
   /** Graph presentation is a separate, host-owned result channel. It never
    * becomes lexical UI state or AI evidence. */
-  private graphOperation?: ActiveGraphOperation;
+  private readonly graph = new GraphOperationOwner<Engine>();
   // Object identity is host-local: a cloned or foreign session never matches.
   private readonly retainedSessions = new Map<RetainedChatSessionOwner,RetainedChatSession>();
   private generationAdmissionDepth = 0;
@@ -204,8 +210,6 @@ export class SearchController {
   private readonly generator = new EvidenceGenerator();
   private readonly reranker = new EvidenceReranker();
   private readonly rerankProfiles = new RerankRuntimeProfiles(()=>this.invalidateRerankProfile());
-  private active = false;
-  private pending?: { request: SearchRequest; revision: number; resolve: (v: ApiResult<SearchResponse>) => void };
   private readonly observers: ObserverDispatcher;
   private get notifying(): boolean {
     return this.observers.notifying;
@@ -234,8 +238,7 @@ export class SearchController {
     recoverFromHookFailure: () => {
       this.retirement.latchSharedHookFault();
       if (!this.disposed) {
-        this.pending?.resolve(failure('INTERNAL_FAILURE'));
-        this.pending = undefined;
+        this.basic.rejectPending(failure('INTERNAL_FAILURE'));
         this.resetSharedState(
           { phase: 'error', message: 'INTERNAL_FAILURE', response: null },
           undefined,
@@ -558,11 +561,22 @@ export class SearchController {
   }
   /** Host admission stays closed through shared revocation and lifecycle delivery,
    * never through independent evidence-only notifications. */
-  embeddingAdmissionAvailable():boolean {
-    return !this.sharedAuthorityTransition()&&!this.generationAdmissionDepth&&!this.generationTransition
-      &&!this.generationPreviewReading&&!this.generationPolicyPreparation&&!this.generationPolicyGate.busy
-      &&!this.generationCredential.exclusiveBusy&&!this.scopedRetrieval&&!this.graphOperation?.inFlight
-      &&!this.prepared.generation&&!this.prepared.reranking&&!this.activeEvidence.generation&&!this.activeEvidence.reranking;
+  embeddingAdmissionAvailable(): boolean {
+    return (
+      !this.sharedAuthorityTransition() &&
+      !this.generationAdmissionDepth &&
+      !this.generationTransition &&
+      !this.generationPreviewReading &&
+      !this.generationPolicyPreparation &&
+      !this.generationPolicyGate.busy &&
+      !this.generationCredential.exclusiveBusy &&
+      !this.scopedRetrieval &&
+      !this.graph.currentInFlight() &&
+      !this.prepared.generation &&
+      !this.prepared.reranking &&
+      !this.activeEvidence.generation &&
+      !this.activeEvidence.reranking
+    );
   }
   private sharedRetirementTransition(fault = this.sharedAuthorityFault): boolean {
     return (
@@ -631,10 +645,17 @@ export class SearchController {
    * still counted, and a slot alias or a prepared policy owner counts once. */
   private concreteOwners(): Set<AbortController> {
     const owners = new Set<AbortController>();
-    for (const owner of [this.graphOperation?.abort,this.scopedRetrieval?.abort,this.localPolicyPreview?.abort,
-      this.activeEvidence.generation?.abort,this.activeEvidence.reranking?.abort,
-      this.generationPolicyPreparation?.abort,this.prepared.generation?.policyAbort,
-      this.prepared.reranking?.policyAbort]) if (owner) owners.add(owner);
+    this.graph.addCurrentAbortOwner(owners);
+    for (const owner of [
+      this.scopedRetrieval?.abort,
+      this.localPolicyPreview?.abort,
+      this.activeEvidence.generation?.abort,
+      this.activeEvidence.reranking?.abort,
+      this.generationPolicyPreparation?.abort,
+      this.prepared.generation?.policyAbort,
+      this.prepared.reranking?.policyAbort,
+    ])
+      if (owner) owners.add(owner);
     for (const owner of this.retirement.ownerPins()) owners.add(owner);
     return owners;
   }
@@ -732,18 +753,16 @@ export class SearchController {
     }
   }
   private resetSharedState(state: UiState, reserve?: (revision: number) => void, invalidateHistory = false): number {
-    const revision = ++this.revision;
+    const revision = this.basic.reset(failure('SUPERSEDED'));
     this.publication.beginReset();
     try {
       // Commit ownership and reserve the new job before synchronous abort
       // callbacks. A nested reset or terminal seal can then settle that job,
       // never be overwritten by the interrupted caller, and own publication.
-      this.lastQuery = '';
       // Ordinary Basic Search is not a chat authority transition.  Source,
       // runtime, provider or host revocation must clear history before any
       // cancellation callback can reenter.
       if (invalidateHistory) {this.clearAllRetainedHistory();this.revokeLocalPolicyPreview();}
-      this.pending?.resolve(failure('SUPERSEDED')); this.pending = undefined;
       this.state = state;
       this.revokeGraphOperation();
       reserve?.(revision);
@@ -767,7 +786,7 @@ export class SearchController {
     }
   }
   private failRetirement(): void {
-    this.pending?.resolve(failure('INTERNAL_FAILURE')); this.pending = undefined;
+    this.basic.rejectPending(failure('INTERNAL_FAILURE'));
     this.state = {phase:'error',message:'INTERNAL_FAILURE',response:null};
   }
   private ownsRevision(revision: number): boolean {
@@ -796,8 +815,12 @@ export class SearchController {
       return failure('INTERNAL_FAILURE');
     let revision!: number;
     const result = new Promise<ApiResult<SearchResponse>>(resolve => {
-      revision = this.resetSharedState({phase:'searching',message:'Verifying original sources…',response:null},
-        owned => { this.pending = {request,revision:owned,resolve}; });
+      revision = this.resetSharedState(
+        { phase: 'searching', message: 'Verifying original sources…', response: null },
+        (owned) => {
+          this.basic.reserveAt(owned, request, resolve);
+        },
+      );
     });
     if (this.ownsRevision(revision)) this.emit();
     return result;
@@ -814,54 +837,79 @@ export class SearchController {
     if(this.sharedAuthorityTransition()||this.notifying||this.retirement.running)return Promise.resolve(failure('SUPERSEDED'));
     const engine=this.engine;
     if(!engine?.captureLocalGraph)return Promise.resolve(failure(this.error??'GRAPH_UNAVAILABLE'));
-    if(this.active||this.pending||this.scopedRetrieval||!this.concreteAdmissionAvailable())return Promise.resolve(failure('BUSY'));
+    if (
+      this.basic.isActive ||
+      this.basic.hasPending ||
+      this.scopedRetrieval ||
+      !this.concreteAdmissionAvailable()
+    )
+      return Promise.resolve(failure('BUSY'));
     let finish!:(value:ApiResult<LocalGraphResult>)=>void;
     const result=new Promise<ApiResult<LocalGraphResult>>(resolve=>{finish=resolve;});
-    const operation:ActiveGraphOperation={presentationOwner,abort:new AbortController(),engine,revision:0,
-      sourceRevision:this.sourceRevision,retired:false,inFlight:true,finish};
-    const revision=this.resetSharedState({phase:'idle',message:'Results cleared; search to verify current sources.',response:null},owned=>{
-      operation.revision=owned;this.graphOperation=operation;
-    });
+    let operation!: GraphOperation;
+    const revision = this.resetSharedState(
+      {
+        phase: 'idle',
+        message: 'Results cleared; search to verify current sources.',
+        response: null,
+      },
+      (owned) => {
+        operation = this.graph.begin(presentationOwner, engine, owned, this.sourceRevision, finish);
+      },
+    );
     if(this.ownsRevision(revision))this.emit();
     void (async()=>{
       let value:ApiResult<LocalGraphResult>;
       try{
         if(!this.graphCurrent(operation)||this.sharedAuthorityTransition())throw new StandaloneError('SUPERSEDED');
-        const lease=engine.captureLocalGraph!(request,operation.abort.signal);
-        operation.lease=lease;
+        if (
+          !this.graph.captureLease(operation, (exactEngine, signal) =>
+            exactEngine.captureLocalGraph!(request, signal),
+          )
+        )
+          throw new StandaloneError('SUPERSEDED');
         if(!this.graphCurrent(operation))throw new StandaloneError('SUPERSEDED');
-        const graph=await lease.read();
-        if(!this.graphCurrent(operation)||graph.requestId!==request.requestId
-          ||JSON.stringify(graph.scope.selector)!==JSON.stringify(request.scope))
+        const graph = await this.graph.read(operation);
+        if (
+          !this.graphCurrent(operation) ||
+          graph.requestId !== request.requestId ||
+          JSON.stringify(graph.scope.selector) !== JSON.stringify(request.scope)
+        )
           throw new StandaloneError('GRAPH_SOURCE_STALE');
         // Exact graph read ends with full-catalog authentication. No async work
         // between that verified completion and graph-only publication.
-        operation.result=freezeScope(structuredClone(graph));
-        operation.inFlight=false;
+        const admitted = this.graph.admitResult(operation, graph);
+        if (!admitted) throw new StandaloneError('SUPERSEDED');
+        this.graph.exitInFlight(operation);
         this.emit();
         if(!this.graphCurrent(operation)||this.sharedAuthorityTransition())throw new StandaloneError('SUPERSEDED');
-        value={apiVersion:1,ok:true,value:operation.result};
+        value = { apiVersion: 1, ok: true, value: admitted };
       }catch(error){
-        value=failure(operation.retired||this.graphOperation!==operation?'SUPERSEDED':
-          error instanceof StandaloneError?error.code:'INTERNAL_FAILURE');
-        if(this.graphOperation===operation){
-          this.revokeGraphOperation(operation,value.error);
+        value = failure(
+          !this.graph.isLive(operation)
+            ? 'SUPERSEDED'
+            : error instanceof StandaloneError
+              ? error.code
+              : 'INTERNAL_FAILURE',
+        );
+        if (this.graph.isCurrent(operation)) {
+          this.revokeGraphOperation(operation, value.error);
           this.drainRetirements();
         }
       }
-      operation.inFlight=false;
-      operation.finish(value);
+      this.graph.exitInFlight(operation);
+      this.graph.settle(operation, value);
     })();
     return result;
   }
   /** A closing panel may retire only its own graph operation. */
-  retireGraphPresentation(owner:object):void {
-    if(this.graphOperation?.presentationOwner===owner)this.invalidate();
+  retireGraphPresentation(owner: object): void {
+    const operation = this.graph.current();
+    if (operation && this.graph.matchesPresentationOwner(operation, owner)) this.invalidate();
   }
   /** Detached immutable current view, not a source/disclosure authority. */
-  graphSnapshot():LocalGraphResult|null {
-    const operation=this.graphOperation;
-    return operation?.result&&this.graphCurrent(operation)?operation.result:null;
+  graphSnapshot(): LocalGraphResult | null {
+    return this.graph.snapshot((operation) => this.graphCurrent(operation));
   }
   graphResultCurrent(expected:LocalGraphResult):boolean {
     return this.graphSnapshot()===expected;
@@ -869,10 +917,11 @@ export class SearchController {
   /** Only exact current result identity and bounded indexes select evidence.
    * A cloned/foreign/previous view cannot open a newer result by index. */
   async openGraphEvidence(expected:LocalGraphResult,index:number,step?:number,anchor?:number):Promise<ApiResult<null>> {
-    const operation=this.graphOperation;
-    if(!operation||operation.result!==expected||!this.graphCurrent(operation)||this.sharedAuthorityTransition()
-      ||!Number.isSafeInteger(index)||index<0||operation.inFlight)return failure('NAVIGATION_REJECTED');
-    const candidate=operation.result.candidates[index];
+    const operation = this.graph.current(),
+      result = operation ? this.graph.result(operation) : undefined;
+    if (!result || !this.graphNavigationAllowed(operation, result, expected, index))
+      return failure('NAVIGATION_REJECTED');
+    const candidate = result.candidates[index];
     if(!candidate)return failure('NAVIGATION_REJECTED');
     let excerpt:GraphExcerpt=candidate;
     if(step!==undefined||anchor!==undefined){
@@ -883,35 +932,57 @@ export class SearchController {
     }
     const authority:NavigationAuthority={
       current:()=>{if(!this.graphCurrent(operation)||this.sharedAuthorityTransition())throw new StandaloneError('NAVIGATION_REJECTED');},
-      verify:async()=>{authority.current();await operation.lease!.verify();authority.current();},
+      verify: async () => {
+        authority.current();
+        await this.graph.verify(operation);
+        authority.current();
+      },
     };
-    operation.inFlight=true;
+    this.graph.enterNavigation(operation);
     try{
       authority.current();
       await this.navigate(this.graphExcerptHit(excerpt,expected.generationId),authority);
       authority.current();
       return {apiVersion:1,ok:true,value:null};
     }catch{
-      if(this.graphOperation===operation){this.revokeGraphOperation(operation,'NAVIGATION_REJECTED');this.reserveRetirementPublication();this.drainRetirements();}
+      if (this.graph.isCurrent(operation)) {
+        this.revokeGraphOperation(operation, 'NAVIGATION_REJECTED');
+        this.reserveRetirementPublication();
+        this.drainRetirements();
+      }
       return failure('NAVIGATION_REJECTED');
-    }finally{operation.inFlight=false;}
+    } finally {
+      this.graph.exitInFlight(operation);
+    }
   }
-  private graphCurrent(operation: ActiveGraphOperation): boolean {
+  private graphNavigationAllowed(
+    operation: GraphOperation | undefined,
+    result: LocalGraphResult,
+    expected: LocalGraphResult,
+    index: number,
+  ): operation is GraphOperation {
+    return (
+      !!operation &&
+      result === expected &&
+      this.graphCurrent(operation) &&
+      !this.sharedAuthorityTransition() &&
+      Number.isSafeInteger(index) &&
+      index >= 0 &&
+      !this.graph.isInFlight(operation)
+    );
+  }
+  private graphCurrent(operation: GraphOperation): boolean {
     return (
       !this.disposed &&
-      !operation.retired &&
-      !operation.abort.signal.aborted &&
-      this.graphOperation === operation &&
-      this.revision === operation.revision &&
-      this.sourceRevision === operation.sourceRevision &&
-      this.engine === operation.engine &&
+      this.graph.isLive(operation) &&
+      this.graph.matchesContext(operation, this.revision, this.sourceRevision, this.engine!) &&
       !this.runtimeSettingsChanging &&
       !this.publication.sharedResetDepth &&
       !this.publication.revokingSharedAuthority &&
       !this.sharedAuthorityFault &&
       this.enabled &&
       !this.paused &&
-      (operation.lease?.current() ?? true)
+      this.graph.leaseCurrent(operation)
     );
   }
   private graphExcerptHit(excerpt:GraphExcerpt,generationId:string):EvidenceHit {
@@ -919,15 +990,16 @@ export class SearchController {
       sourceLocators:[structuredClone(excerpt.locator)],rank:1,lexicalRank:1,retrievalMode:'lexical',indexGenerationId:generationId,
       score:0,headings:[],wikiLinks:[],properties:[]};
   }
-  private revokeGraphOperation(operation=this.graphOperation,code='SUPERSEDED'):void {
-    if(!operation||this.graphOperation!==operation||operation.retired)return;
-    operation.retired=true;
-    this.graphOperation=undefined;
-    operation.result=undefined;operation.lease=undefined;
-    operation.finish(failure(code));
-    // Seal logical authority before abort listeners can reenter.
-    this.enqueueRetirement({kind:'evidence',revision:operation.revision,owner:operation.abort,
-      attempted:false,run:()=>operation.abort.abort()});
+  private revokeGraphOperation(operation = this.graph.current(), code = 'SUPERSEDED'): void {
+    this.graph.retire(operation, code, (owner, revision) => {
+      this.enqueueRetirement({
+        kind: 'evidence',
+        revision,
+        owner,
+        attempted: false,
+        run: () => owner.abort(),
+      });
+    });
   }
   /**
    * Host-only retrieval capability. Cancellation is tied to this exact turn;
@@ -1037,7 +1109,13 @@ export class SearchController {
     if(!entry||this.disposed||!this.enabled||this.paused||this.sharedAuthorityTransition())return Promise.resolve(chatFailure('CANCELLED'));
     if(!entry.history.length)return Promise.resolve(empty);
     if(!engine?.captureChatScope||!port)return Promise.resolve(chatFailure('NOT_READY'));
-    if(!this.embeddingAdmissionAvailable()||this.active||this.pending||!this.concreteAdmissionAvailable())return Promise.resolve(chatFailure('BUSY'));
+    if (
+      !this.embeddingAdmissionAvailable() ||
+      this.basic.isActive ||
+      this.basic.hasPending ||
+      !this.concreteAdmissionAvailable()
+    )
+      return Promise.resolve(chatFailure('BUSY'));
     const abort=new AbortController(),history=entry.history;
     let context:CallContext;
     try{context=bindActiveDeadline({signal:abort.signal,deadlineUnixMs:Date.now()+SCOPED_RETRIEVAL_TIMEOUT_MS},SCOPED_RETRIEVAL_TIMEOUT_MS);}
@@ -1570,9 +1648,22 @@ export class SearchController {
     if (this.retirement.running) return rejected('BUSY');
     const engine = this.engine;
     if (!engine?.captureChatScope) return rejected('CAPABILITY_UNAVAILABLE');
-    if (this.generationCredential.exclusiveBusy || this.generationAdmissionDepth || this.generationPolicyPreparation || this.generationPolicyGate.busy || this.prepared.generation || this.activeEvidence.generation
-      || this.prepared.reranking?.credential || this.activeEvidence.reranking?.credential
-      || this.scopedRetrieval || this.graphOperation?.inFlight || this.active || this.pending || !this.concreteAdmissionAvailable()) return rejected('BUSY');
+    if (
+      this.generationCredential.exclusiveBusy ||
+      this.generationAdmissionDepth ||
+      this.generationPolicyPreparation ||
+      this.generationPolicyGate.busy ||
+      this.prepared.generation ||
+      this.activeEvidence.generation ||
+      this.prepared.reranking?.credential ||
+      this.activeEvidence.reranking?.credential ||
+      this.scopedRetrieval ||
+      this.graph.currentInFlight() ||
+      this.basic.isActive ||
+      this.basic.hasPending ||
+      !this.concreteAdmissionAvailable()
+    )
+      return rejected('BUSY');
     const abort = new AbortController();
     let context: CallContext;
     try {
@@ -1712,15 +1803,19 @@ export class SearchController {
       this.publication.revokingSharedAuthority ||
       this.observers.hasLifecyclePending ||
       this.basicAuthorityFault ||
-      this.active ||
-      !this.pending
+      this.basic.isActive ||
+      !this.basic.hasPending
     )
       return;
-    const job = this.pending; this.pending = undefined;
+    const job = this.basic.takePending();
+    if (!job) return;
     if (this.disposed || job.revision !== this.revision || !this.engine) {
       job.resolve(failure('SUPERSEDED')); return;
     }
-    this.active = true;
+    if (!this.basic.start(job)) {
+      job.resolve(failure('SUPERSEDED'));
+      return;
+    }
     let result: ApiResult<SearchResponse>;
     try {
       // Public callers must never receive references into immutable engine generations.
@@ -1729,7 +1824,7 @@ export class SearchController {
     } catch (error) { result = failure(error instanceof StandaloneError ? error.code : 'INTERNAL_FAILURE'); }
     if (!this.observeSourceScope() || job.revision !== this.revision || this.disposed) result = failure('SUPERSEDED');
     else {
-      this.lastQuery = result.ok && result.value.status === 'ok' && result.value.executedMode === 'lexical' ? job.request.query : '';
+      if (result.ok) this.basic.admitLexicalResult(job.revision, job.request, result.value);
       this.state = !result.ok ? { phase: 'error', message: result.error, response: null }
         : { phase: result.value.status === 'failed' ? 'error' : 'results', response: structuredClone(result.value),
           message: result.value.error ? safeCode(result.value.error)! : result.value.hits.length ? 'Verified at search time; checked again on open.' : 'No matching evidence.' };
@@ -1738,7 +1833,9 @@ export class SearchController {
     // Keep the active slot until publication finishes. A callback may have
     // superseded this result while receiving it.
     if (!this.observeSourceScope() || job.revision !== this.revision || this.disposed) result = failure('SUPERSEDED');
-    this.active = false; job.resolve(result); void this.pump();
+    this.basic.finish(job);
+    job.resolve(result);
+    void this.pump();
   }
   private port(role: EvidenceRole): RerankPort | undefined {
     return role === 'reranking' ? this.rerankPort : this.generationPort;
@@ -2376,12 +2473,10 @@ export class SearchController {
     this.revokeGraphOperation();
     this.revokeScopedRetrieval();
     this.engine = undefined;
-    this.revision++;
-    this.lastQuery = '';
+    this.basic.reset(failure('SUPERSEDED'));
     this.state = {phase:'idle',message:'Results cleared; search to verify current sources.',response:null};
     this.clearPreview('reranking',false,true); this.clearPreview('generation',false,true);
     this.observers.clearEvidence();
-    this.pending?.resolve(failure('SUPERSEDED')); this.pending = undefined;
     this.rerankProfiles.revoke();
   }
   dispose(): void {
