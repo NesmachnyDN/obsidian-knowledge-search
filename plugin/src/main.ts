@@ -75,6 +75,7 @@ import { SearchView, SEARCH_VIEW } from './search/view';
 import { ChatView, CHAT_VIEW } from './search/chat-view';
 import { ChatSettingsModal } from './search/chat-settings-modal';
 import { editorChatScope } from './search/chat-native-scope';
+import * as hostPresentation from './search/host-presentation';
 import { settingsLocale } from './search/settings-i18n';
 import { registerCoreCommands, registerAdvancedCommands } from './search/host-commands';
 import { nativeSourceObligations, registerNativeSourceEvents } from './search/host-source-events';
@@ -111,7 +112,10 @@ export default class SyntheticEvidencePlugin extends Plugin {
   }
   private chatSettings?: ChatSettingsModal;
   private settingsTab?: SearchSettingsTab;
-  private chatOpenEpoch = 0;
+  private readonly presentation = new hostPresentation.HostPresentation(
+    this,
+    () => this.app.workspace,
+  );
   private retiringNavigator?: SourceNavigator<TFile>;
   private get sourceReader(): BoundedVaultReader | undefined {
     return this.standaloneHost.sourceReader;
@@ -419,34 +423,30 @@ export default class SyntheticEvidencePlugin extends Plugin {
       this.standaloneError,
     );
     if (this.unloaded) return;
-    this.registerView(
-      SEARCH_VIEW,
-      (leaf) =>
-        new SearchView(
-          leaf,
-          this.searchController,
-          () => this.settings,
-          (action) => this.controlSearch(action),
-          this.denseUi,
-          this.denseMachine,
-        ),
-    );
-    this.addCommand({
-      id: 'open-standalone-search',
-      name: 'Open Standalone search',
-      callback: () => {
-        void this.openSearch();
+    this.presentation.registerViews(
+      {
+        type: SEARCH_VIEW,
+        factory: (leaf) =>
+          new SearchView(
+            leaf,
+            this.searchController,
+            () => this.settings,
+            (action) => this.controlSearch(action),
+            this.denseUi,
+            this.denseMachine,
+          ),
       },
-    });
-    this.registerView(
-      CHAT_VIEW,
-      (leaf) =>
-        new ChatView(
-          leaf,
-          this.searchController,
-          () => this.settings,
-          () => this.openChatSettings(),
-        ),
+      {
+        type: CHAT_VIEW,
+        factory: (leaf) =>
+          new ChatView(
+            leaf,
+            this.searchController,
+            () => this.settings,
+            () => this.openChatSettings(),
+          ),
+      },
+      () => this.openSearch(),
     );
     registerCoreCommands(this, {
       openChat: (kind) => this.openChat(kind),
@@ -675,20 +675,17 @@ export default class SyntheticEvidencePlugin extends Plugin {
     }
   }
   async openSearch(): Promise<void> {
-    if (this.unloaded) return;
-    const leaf =
-      this.app.workspace.getLeavesOfType(SEARCH_VIEW)[0] ?? this.app.workspace.getLeaf('tab');
-    await leaf.setViewState({ type: SEARCH_VIEW, active: true });
-    if (!this.unloaded) await this.app.workspace.revealLeaf(leaf);
+    await this.presentation.openSearch(SEARCH_VIEW);
   }
   /** Explicit editor capture is pinned before opening the chat leaf. */
   async openChat(kind?: 'active-note' | 'editor-selection'): Promise<void> {
-    const epoch = ++this.chatOpenEpoch;
+    const presentation = this.presentation;
+    const fence = presentation.beginChat();
     const revision = this.searchController.sourceAuthorityRevision();
     const current = () =>
       !this.unloaded &&
       !this.denseSettingsChanging &&
-      epoch === this.chatOpenEpoch &&
+      presentation.current(fence) &&
       this.searchController.sourceAuthorityCurrent(revision);
     if (!current()) throw new StandaloneError('SOURCE_CHANGED');
     let captured: ReturnType<typeof editorChatScope> | undefined;
@@ -729,15 +726,14 @@ export default class SyntheticEvidencePlugin extends Plugin {
       if (!active()) throw new StandaloneError('SOURCE_CHANGED');
       captured = editorChatScope(kind, path, editorText, bytes, selected[0]);
     }
-    const leaf =
-      this.app.workspace.getLeavesOfType(CHAT_VIEW)[0] ?? this.app.workspace.getLeaf('tab');
-    if (!pinned()) throw new StandaloneError('SOURCE_CHANGED');
-    if (!(leaf.view instanceof ChatView))
-      await leaf.setViewState({ type: CHAT_VIEW, active: true });
-    if (!pinned() || !(leaf.view instanceof ChatView)) throw new StandaloneError('SOURCE_CHANGED');
-    const chat = leaf.view;
-    if (captured) chat.applyHostScope(captured);
-    if (current()) await this.app.workspace.revealLeaf(leaf);
+    const opened = await presentation.openChat(
+      CHAT_VIEW,
+      { pinned, current },
+      captured,
+      (view): view is ChatView => view instanceof ChatView,
+      (chat, scope) => chat.applyHostScope(scope),
+    );
+    if (!opened) throw new StandaloneError('SOURCE_CHANGED');
   }
   private openChatSettings(): void {
     if (this.unloaded) return;
@@ -1879,6 +1875,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
     // Commit one irreversible terminal boundary across all search authorities
     // before any host, abort, view or observer callback is allowed to run.
     this.unloaded = true;
+    this.presentation.close();
     this.standaloneHost.invalidate();
     this.denseUi.authority.sealTerminal();
     this.searchController.sealTerminal();
