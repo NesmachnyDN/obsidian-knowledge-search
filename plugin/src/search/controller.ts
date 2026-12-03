@@ -45,6 +45,7 @@ import { ObserverDispatcher, type ObserverChannel } from './observer-dispatcher'
 import { BasicRequestOwner } from './basic-request-owner';
 import { GraphOperationOwner, type GraphOperation } from './graph-operation-owner';
 import { RetainedChatSessionStore, type RetainedChatSession } from './retained-chat-session-owner';
+import { ScopedOperationLifecycle, ScopedRetrievalSlot } from './scoped-retrieval-owner';
 import { SourceAuthority, type SourceRevisionSeal } from './source-authority';
 import {
   RetirementPinLedger,
@@ -163,10 +164,10 @@ type RetainedScopedTurn = { readonly session: RetainedChatSessionOwner; readonly
 type RetainedDraft = { readonly view: RetainedChatClassificationDraft; readonly configuration:string;
   readonly stamp:GenerationCredentialStamp; readonly labels:Map<string,Classification>; };
 type RetainedPreview = { readonly view:RetainedChatGenerationPreview; readonly draft:RetainedDraft; readonly policyPort?:GenerationPolicyPort; readonly historyRevision:string|null };
-type ActiveScopedRetrieval = { readonly abort: AbortController; readonly context: CallContext;
-  readonly revision: number; readonly sourceRevision: number; readonly finish: (value: ApiResult<SearchResponse>) => void;
-  readonly retained?: RetainedScopedTurn;
-  timer?: ReturnType<typeof setTimeout>; retired: boolean; inFlight: boolean; physicalReads?:number };
+type ActiveScopedRetrieval = ScopedOperationLifecycle<
+  ApiResult<SearchResponse>,
+  RetainedScopedTurn
+>;
 export type RerankPort = {
   config(): ProviderPreference; scopeId(): string | undefined; verify(hit: EvidenceHit): Promise<void>;
 };
@@ -191,7 +192,10 @@ export class SearchController {
   private activeEvidence: Partial<Record<EvidenceRole,ActiveEvidenceOperation>> = {};
   // This is deliberately not a caller-visible handle. Only this host can cancel,
   // retire, or publish a scoped retrieval turn.
-  private scopedRetrieval?: ActiveScopedRetrieval;
+  private readonly scopedSlot = new ScopedRetrievalSlot<ActiveScopedRetrieval>();
+  private get scopedRetrieval(): ActiveScopedRetrieval | undefined {
+    return this.scopedSlot.current;
+  }
   /** Graph presentation is a separate, host-owned result channel. It never
    * becomes lexical UI state or AI evidence. */
   private readonly graph = new GraphOperationOwner<Engine>();
@@ -1118,9 +1122,17 @@ export class SearchController {
     catch{return Promise.resolve(chatFailure('TIMEOUT'));}
     let finish!:(result:ApiResult<T>)=>void;
     const result=new Promise<ApiResult<T>>(resolve=>{finish=resolve;});
-    const operation:ActiveScopedRetrieval={abort,context,revision:this.revision,sourceRevision:this.sourceRevision,
-      finish:result=>{if(!result.ok)finish(result);},retained:{session,owner:Object.freeze({})},retired:false,inFlight:true};
-    this.scopedRetrieval=operation;
+    const operation = new ScopedOperationLifecycle<ApiResult<SearchResponse>, RetainedScopedTurn>({
+      abort,
+      context,
+      revision: this.revision,
+      sourceRevision: this.sourceRevision,
+      resolve: (result) => {
+        if (!result.ok) finish(result);
+      },
+      retained: { session, owner: Object.freeze({}) },
+    });
+    this.scopedSlot.reserve(operation);
     const check=():void=>{
       remainingOperationMs(context);
       if(this.scopedRetrieval!==operation||operation.retired||this.sharedAuthorityTransition()||!this.enabled||this.paused
@@ -1128,7 +1140,10 @@ export class SearchController {
         ||this.retainedSessions.get(session)!==entry||entry.history!==history)throw new ProviderFailure('CANCELLED');
     };
     const clear=():void=>{if(this.retainedSessions.get(session)===entry&&entry.history===history)this.clearRetainedHistory(session);};
-    operation.timer=setTimeout(()=>{clear();this.retireScopedRetrieval(operation,'TIMEOUT');},SCOPED_RETRIEVAL_TIMEOUT_MS);
+    operation.setTimeout(() => {
+      clear();
+      this.retireScopedRetrieval(operation, 'TIMEOUT');
+    }, SCOPED_RETRIEVAL_TIMEOUT_MS);
     void(async()=>{
       try{
         check();
@@ -1153,8 +1168,9 @@ export class SearchController {
         }});
         const value=await complete(history,authority);compatible();
         this.retainedSessions.touch(session, history, Date.now());
-        clearTimeout(operation.timer);
-        operation.inFlight=false;this.scopedRetrieval=undefined;
+        operation.clearTimeout();
+        operation.finishWork();
+        this.scopedSlot.release(operation);
         finish({apiVersion:1,ok:true,value});
       }catch(error){
         if(!operation.retired){
@@ -1162,7 +1178,10 @@ export class SearchController {
           const reason=deadlineFailure(context)?.code??(error instanceof ProviderFailure||error instanceof StandaloneError?error.code:'SOURCE_STALE');
           this.retireScopedRetrieval(operation,reason);
         }
-      }finally{operation.inFlight=false;this.releaseRetiredScopedRetrieval();}
+      } finally {
+        operation.finishWork();
+        this.releaseRetiredScopedRetrieval();
+      }
     })();
     return result;
   }
@@ -1213,9 +1232,11 @@ export class SearchController {
     }
   }
   private withRetainedGeneration<T>(operation:ActiveScopedRetrieval, action:()=>T):T {
-    operation.inFlight=true; operation.retained!.generationBusy=true;
+    operation.startWork();
+    operation.retained!.generationBusy = true;
     try { return action(); } finally {
-      operation.retained!.generationBusy=false; operation.inFlight=false;
+      operation.retained!.generationBusy = false;
+      operation.finishWork();
       this.releaseRetiredScopedRetrieval();
     }
   }
@@ -1385,7 +1406,8 @@ export class SearchController {
     if (!allowed(draft.question.classification) || draft.priorQuestions.some(item=>!allowed(item.classification))
       || (!this.selectedGenerationPolicy()&&draft.evidence.some(item=>!allowed(item.classification))))
       return Promise.reject(new ProviderFailure('DISCLOSURE_DENIED'));
-    operation.inFlight=true;retained.generationBusy=true;
+    operation.startWork();
+    retained.generationBusy = true;
     const result=new Promise<RetainedChatGenerationPreview>((resolve,reject)=>{
       retained.rejectPreview=reject;
       void (async()=>{
@@ -1423,7 +1445,9 @@ export class SearchController {
           this.retireScopedRetrieval(operation,reason.code);
           reject(reason);
         } finally {
-          retained.rejectPreview=undefined;retained.generationBusy=false;operation.inFlight=false;
+          retained.rejectPreview = undefined;
+          retained.generationBusy = false;
+          operation.finishWork();
           this.releaseRetiredScopedRetrieval();
         }
       })();
@@ -1437,7 +1461,8 @@ export class SearchController {
     const operation=this.ownedRetainedTurn(session,owner), retained=operation?.retained, envelope=retained?.preview;
     if (!operation || !retained || operation.inFlight || !envelope || envelope.view!==preview)
       return chatFailure('DISCLOSURE_DENIED');
-    operation.inFlight=true;retained.generationBusy=true;
+    operation.startWork();
+    retained.generationBusy = true;
     // Consume before any callback or source verification can reenter.
     retained.preview=undefined;retained.draft=undefined;
     try {
@@ -1478,7 +1503,7 @@ export class SearchController {
       const claims=await this.generator.run({config,scopeId:grant.scopeId,query:{text:query.text,classification:query.classification},
         candidates,grant},this.generationCredential.secret(owner,binding,envelope.draft.stamp),
       {signal:context.signal,deadlineUnixMs:providerDeadline},async hit=>{
-          operation.physicalReads=(operation.physicalReads??0)+1;
+          const finishPhysicalRead = operation.beginPhysicalRead();
           try {
             if(!current())throw new ProviderFailure('CANCELLED');
             await retained.lease!.verify();
@@ -1486,7 +1511,7 @@ export class SearchController {
             await port.verify(hit);
             if(!current())throw new ProviderFailure('CANCELLED');
           } finally {
-            operation.physicalReads!--;
+            finishPhysicalRead();
             this.releaseRetiredScopedRetrieval();
           }
         },current,policyCheck);
@@ -1506,7 +1531,8 @@ export class SearchController {
       return chatFailure(code);
     } finally {
       this.generationCredential.revoke(owner);
-      retained.generationBusy=false;operation.inFlight=false;
+      retained.generationBusy = false;
+      operation.finishWork();
       this.releaseRetiredScopedRetrieval();
     }
   }
@@ -1543,12 +1569,14 @@ export class SearchController {
     const retained=operation.retained!;
     if (!retained.check || !retained.lease || !retained.response) return Promise.reject(new ProviderFailure('NOT_READY'));
     const replacing=!!retained.credentialBound;
-    operation.inFlight=true;
+    operation.startWork();
     this.generationCredential.revoke(owner);
     if (replacing) {
       this.clearRetainedHistory(session);
       if(retained.prior?.length){
-        this.retireScopedRetrieval(operation,'CANCELLED');operation.inFlight=false;this.releaseRetiredScopedRetrieval();
+        this.retireScopedRetrieval(operation, 'CANCELLED');
+        operation.finishWork();
+        this.releaseRetiredScopedRetrieval();
         return Promise.reject(new ProviderFailure('CANCELLED'));
       }
     }
@@ -1592,7 +1620,7 @@ export class SearchController {
           reject(new ProviderFailure(deadline?.code ?? (error instanceof ProviderFailure ? error.code : 'CANCELLED')));
         } finally {
           retained.rejectCredential=undefined;
-          operation.inFlight=false;
+          operation.finishWork();
           this.releaseRetiredScopedRetrieval();
         }
       })();
@@ -1609,7 +1637,7 @@ export class SearchController {
     const retained = operation.retained!;
     const {lease,response,check} = retained;
     if (!lease || !response || !check) return Promise.resolve(failure('INTERNAL_FAILURE'));
-    operation.inFlight = true;
+    operation.startWork();
     const result = new Promise<ApiResult<RetainedScopedView>>(resolve=>{retained.finishRead=resolve;});
     void (async()=>{
       try {
@@ -1625,7 +1653,7 @@ export class SearchController {
         this.retireScopedRetrieval(operation,code);
       } finally {
         retained.finishRead=undefined;
-        operation.inFlight=false;
+        operation.finishWork();
         this.releaseRetiredScopedRetrieval();
       }
     })();
@@ -1675,10 +1703,16 @@ export class SearchController {
     } catch { return rejected('TIMEOUT'); }
     let finish!: ActiveScopedRetrieval['finish'];
     const result = new Promise<ApiResult<SearchResponse>>(resolve=>{finish=resolve;});
-    const operation: ActiveScopedRetrieval = {abort,context,revision:this.revision,sourceRevision:this.sourceRevision,finish,
-      retained,retired:false,inFlight:true};
+    const operation = new ScopedOperationLifecycle<ApiResult<SearchResponse>, RetainedScopedTurn>({
+      abort,
+      context,
+      revision: this.revision,
+      sourceRevision: this.sourceRevision,
+      resolve: finish,
+      retained,
+    });
     // Reserve before any engine or settings callback can reenter.
-    this.scopedRetrieval = operation;
+    this.scopedSlot.reserve(operation);
     const owned = ():boolean => this.scopedRetrieval === operation && !operation.retired && !this.disposed
       && this.enabled && !this.paused && this.revision === operation.revision
       && this.sourceRevision === operation.sourceRevision && this.engine === engine
@@ -1694,7 +1728,7 @@ export class SearchController {
         this.generationPort?.scopeId() ?? null]);
     };
     const retire = (code:string):void => this.retireScopedRetrieval(operation,code);
-    operation.timer = setTimeout(()=>retire('TIMEOUT'),SCOPED_RETRIEVAL_TIMEOUT_MS);
+    operation.setTimeout(() => retire('TIMEOUT'), SCOPED_RETRIEVAL_TIMEOUT_MS);
     void (async()=>{
       try {
         check();
@@ -1753,20 +1787,19 @@ export class SearchController {
           if (retained) retire(code); else finish(failure(code));
         }
       } finally {
-        operation.inFlight=false;
+        operation.finishWork();
         // A successful retained turn keeps the exact slot and elapsed deadline;
         // legacy retrieval-only callers still release immediately on settlement.
         if (!retained || operation.retired || !retained.response) {
-          clearTimeout(operation.timer);
-          if (this.scopedRetrieval === operation) this.scopedRetrieval=undefined;
+          operation.clearTimeout();
+          this.scopedSlot.release(operation);
         }
       }
     })();
     return Object.freeze({result,cancel:()=>retire('CANCELLED')});
   }
   private releaseRetiredScopedRetrieval(): void {
-    const operation=this.scopedRetrieval;
-    if (operation?.retired && !operation.inFlight && !operation.physicalReads && !this.retirement.running) this.scopedRetrieval=undefined;
+    this.scopedSlot.releaseRetired(this.retirement.running);
   }
   private retireScopedRetrieval(operation: ActiveScopedRetrieval, code: string): void {
     if (this.scopedRetrieval !== operation || operation.retired) return;
@@ -1774,9 +1807,7 @@ export class SearchController {
     this.drainRetirements();
   }
   private revokeScopedRetrieval(operation = this.scopedRetrieval, code = 'SUPERSEDED'): void {
-    if (!operation || this.scopedRetrieval !== operation || operation.retired) return;
-    operation.retired=true;
-    clearTimeout(operation.timer);
+    if (!operation || this.scopedRetrieval !== operation || !operation.seal()) return;
     const reason=cancelActiveDeadline(operation.context);
     const result = failure(reason.code === 'TIMEOUT' ? 'TIMEOUT' : code);
     const retained = operation.retained;
