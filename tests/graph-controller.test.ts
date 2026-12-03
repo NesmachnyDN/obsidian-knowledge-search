@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SearchController, StandaloneApi, uiRequest } from '../plugin/src/search/controller';
+import { GraphOperationOwner } from '../plugin/src/search/graph-operation-owner';
 import { hash, StandaloneError, type EvidenceHit } from '../plugin/src/standalone/contracts';
 import type { EngineState } from '../plugin/src/standalone/engine';
 import type { LocalGraphLease, LocalGraphResult } from '../plugin/src/standalone/graph-retrieval';
@@ -28,7 +29,12 @@ const graph = (requestId = 'synthetic-graph'): LocalGraphResult =>
       rootId: hash('graph-controller-root'),
       generationId: hash('graph-controller-generation'),
       sources: [{ sourceId: 'a.md', sourceSha256: hash('a') }],
-      coverage: { eligible: 1, excluded: 0, partial: 0, unsupported: 'unknown' as const },
+      coverage: {
+        eligible: 1,
+        excluded: 0,
+        partial: 0,
+        unsupported: 'unknown' as const,
+      },
     }),
     expansion: Object.freeze({
       depth: 0,
@@ -77,7 +83,10 @@ const lexical = () => ({
   status: 'ok' as const,
   indexGenerationId: hash('lexical'),
   hits: [] as EvidenceHit[],
-  capabilityReadiness: { lexical: 'ready' as const, dense: 'unavailable' as const },
+  capabilityReadiness: {
+    lexical: 'ready' as const,
+    dense: 'unavailable' as const,
+  },
   error: null,
   staleSourceCount: 0,
 });
@@ -103,6 +112,20 @@ const base = () => ({
   resume: () => {},
   rebuild: () => {},
 });
+test('GC-01(c) Graph owner keeps its exact state and result detached from input aliases', () => {
+  const owner = new GraphOperationOwner<object>();
+  const engine = {};
+  const operation = owner.begin(undefined, engine, 7, 11, () => {});
+  const input = structuredClone(graph('owned'));
+  const admitted = owner.admitResult(operation, input);
+
+  assert.deepEqual(Object.keys(operation), []);
+  assert.throws(() => Object.defineProperty(operation, 'revision', { value: 99 }));
+  assert.equal(Reflect.set(input, 'requestId', 'forged'), true);
+  assert.equal(admitted?.requestId, 'owned');
+  assert.equal(owner.result(operation), admitted);
+  assert.equal(owner.matchesContext(operation, 7, 11, engine), true);
+});
 function host(
   read: (id: string, signal: AbortSignal) => Promise<LocalGraphResult> = async (id) => graph(id),
   verify: () => Promise<void> = async () => {},
@@ -122,7 +145,11 @@ test('06B.3c1 explicit API graph-only immutable publication; lexical and AI stay
   controller.attach(host());
   await controller.search(uiRequest('lexical', 1));
   assert.deepEqual(
-    await api.request({ apiVersion: 1, operation: 'graph-search', request: { synthetic: true } }),
+    await api.request({
+      apiVersion: 1,
+      operation: 'graph-search',
+      request: { synthetic: true },
+    }),
     { apiVersion: 1, ok: false, error: 'GRAPH_REQUEST_INVALID' },
   );
   assert.ok(controller.snapshot().response);
@@ -140,8 +167,13 @@ test('06B.3c1 explicit API graph-only immutable publication; lexical and AI stay
   assert.equal(controller.evidenceOperationStatus('generation').phase, 'idle');
   assert.throws(() => controller.prepareRerank());
   assert.equal(
-    (await api.request({ apiVersion: 1, operation: 'search', request: uiRequest('lexical', 1) }))
-      .ok,
+    (
+      await api.request({
+        apiVersion: 1,
+        operation: 'search',
+        request: uiRequest('lexical', 1),
+      })
+    ).ok,
     true,
   );
   assert.equal(controller.graphSnapshot(), null);
@@ -167,7 +199,11 @@ test('06B.3c1 superseding graph seals old result before abort callback and late 
   );
   const old = controller.graphSearch(request('old')),
     fresh = controller.graphSearch(request('fresh'));
-  assert.deepEqual(await old, { apiVersion: 1, ok: false, error: 'SUPERSEDED' });
+  assert.deepEqual(await old, {
+    apiVersion: 1,
+    ok: false,
+    error: 'SUPERSEDED',
+  });
   const freshResult = await fresh;
   assert.ok(freshResult.ok, JSON.stringify(freshResult));
   first.resolve(graph('old'));
@@ -213,6 +249,37 @@ test('06B.3c1 reentrant lifecycle subscriber supersedes before graph dispatch an
   });
   assert.equal(controller.graphSnapshot(), null);
   off();
+});
+test('GC-01(c) Basic reservation survives Graph abort reentry and keeps Graph result revoked', async () => {
+  const pending = deferred<LocalGraphResult>();
+  let nested: ReturnType<SearchController['search']> | undefined;
+  const controller = new SearchController(async () => {});
+  controller.attach(
+    host(async (_id, signal) => {
+      signal.addEventListener('abort', () => {
+        assert.equal(controller.graphSnapshot(), null);
+        nested = controller.search(uiRequest('nested', 1));
+      });
+      return pending.promise;
+    }),
+  );
+  const graphRequest = controller.graphSearch(request('old'));
+  await Promise.resolve();
+  const outer = controller.search(uiRequest('outer', 1));
+  assert.deepEqual(await graphRequest, {
+    apiVersion: 1,
+    ok: false,
+    error: 'SUPERSEDED',
+  });
+  assert.deepEqual(await outer, {
+    apiVersion: 1,
+    ok: false,
+    error: 'SUPERSEDED',
+  });
+  assert.ok(nested);
+  assert.equal((await nested!).ok, true);
+  assert.equal(controller.graphSnapshot(), null);
+  pending.resolve(graph('old'));
 });
 test('06B.3c1 navigation selects only exact current view; stale, clone, and invalid indexes denied', async () => {
   let checks = 0;
@@ -327,7 +394,11 @@ test('06B.3c2 closing exact graph presentation retires only its own operation', 
   controller.attach(host(async () => pending.promise));
   const work = controller.graphSearch(request('close'), owner);
   controller.retireGraphPresentation(owner);
-  assert.deepEqual(await work, { apiVersion: 1, ok: false, error: 'SUPERSEDED' });
+  assert.deepEqual(await work, {
+    apiVersion: 1,
+    ok: false,
+    error: 'SUPERSEDED',
+  });
   pending.resolve(graph('close'));
   await Promise.resolve();
   assert.equal(controller.graphSnapshot(), null);

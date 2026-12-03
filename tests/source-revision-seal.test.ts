@@ -4,6 +4,7 @@ import {SearchController,uiRequest} from '../plugin/src/search/controller';
 import {hash,type SearchResponse} from '../plugin/src/standalone/contracts';
 import type {EngineState} from '../plugin/src/standalone/engine';
 import type {LocalGraphLease} from '../plugin/src/standalone/graph-retrieval';
+import { graphAbortOwner } from './helpers/graph-operation-owner-probe';
 
 const deferred=()=>{let resolve!:()=>void,reject!:(error:Error)=>void;
   const promise=new Promise<void>((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};};
@@ -156,8 +157,8 @@ test('evidence-only retirement recovery fences the old source revision before it
   const old=capture(c);
   try{
     const graph=c.graphSearch(graphRequest);
-    // Instrument the existing concrete owner, not a separate retirement ledger.
-    const {abort}=(c as unknown as {graphOperation:{abort:AbortController}}).graphOperation;
+    // Instrument the exact opaque owner, not a separate retirement ledger.
+    const abort = graphAbortOwner(c);
     const original=abort.abort.bind(abort);
     abort.abort=()=>{calls++;if(calls===1)throw Error('synthetic abort failure');
       seen.push(old.retired&&!c.sourceAuthorityCurrent(old.revision)&&c.captureSourceAuthority()===null);original();};
