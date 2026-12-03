@@ -60,6 +60,7 @@ import { ResultModal } from './search/probe-result-modal';
 import { FIXTURE_PATH } from './protocol';
 import { Supervisor } from './supervisor';
 import { StandaloneEngine } from './standalone/engine';
+import { StandaloneHostLifecycleOwner } from './standalone/host-lifecycle-owner';
 import { createVerifiedAttachmentPort, type AttachmentPort } from './standalone/attachment-port';
 import { BoundedVaultReader, privateIndexPath } from './standalone/source';
 import { GenerationStore } from './standalone/storage';
@@ -81,7 +82,7 @@ import { obsidianNavigator, obsidianAttachmentLinks } from './search/obsidian-na
 import { verifySpan, type SourceNavigator } from './search/navigation';
 import { SettingsLifecycleQueue } from './search/settings-lifecycle-queue';
 import {
-  captureNativeExclusions,
+  captureNativeHostLease,
   type NativeExclusionLease,
   type NativeExclusionRetirement,
 } from './search/native-exclusions';
@@ -96,14 +97,30 @@ const settingsBarriers = reloadBarrierMap('oks.settings.close-barriers.v1');
 
 export default class SyntheticEvidencePlugin extends Plugin {
   settings: SearchSettings = defaultSettings();
-  private navigator?: SourceNavigator<TFile>;
+  private readonly standaloneHost = new StandaloneHostLifecycleOwner<
+    StandaloneEngine,
+    BoundedVaultReader,
+    SourceNavigator<TFile>,
+    NativeExclusionLease & { readonly rootPath: string }
+  >();
+  private get navigator(): SourceNavigator<TFile> | undefined {
+    return this.standaloneHost.sourceNavigator;
+  }
+  private set navigator(navigator: SourceNavigator<TFile> | undefined) {
+    this.standaloneHost.replaceNavigator(navigator);
+  }
   private chatSettings?: ChatSettingsModal;
   private settingsTab?: SearchSettingsTab;
   private chatOpenEpoch = 0;
   private retiringNavigator?: SourceNavigator<TFile>;
-  private sourceReader?: BoundedVaultReader;
+  private get sourceReader(): BoundedVaultReader | undefined {
+    return this.standaloneHost.sourceReader;
+  }
   /** The one native exclusion authority for the current source owner. */
-  private nativeExclusions?: NativeExclusionLease & { readonly rootPath: string };
+  private get nativeExclusions():
+    (NativeExclusionLease & { readonly rootPath: string }) | undefined {
+    return this.standaloneHost.nativeExclusions;
+  }
   private readonly markingTracker = new NewMaterialTracker<TFile>();
   private lifecycleOwner?: { owner: NativeLifecycleOwner<TFile>; key: string; revision: string };
   private baselineModal?: InitialBaselineModal;
@@ -149,9 +166,13 @@ export default class SyntheticEvidencePlugin extends Plugin {
     request: (input: unknown) => this.denseMachine.request(input),
   });
   private rootId?: string;
-  private initializing?: Promise<void>;
+  private get initializing(): Promise<void> | undefined {
+    return this.standaloneHost.initializing;
+  }
   private layoutReady = false;
-  private lifecycleRevision = 0;
+  private get lifecycleRevision(): number {
+    return this.standaloneHost.lifecycleRevision;
+  }
   /** Structural owner identity is safe to query even during its own physical read. */
   private currentLifecycleEvidenceRevision(scopeId: string): string | null {
     const binding = this.lifecycleOwner,
@@ -369,7 +390,9 @@ export default class SyntheticEvidencePlugin extends Plugin {
   private controller?: ProbeController;
   private resultModal?: ResultModal;
   // Existing native core; public consumers use the validated api object.
-  standalone?: StandaloneEngine;
+  get standalone(): StandaloneEngine | undefined {
+    return this.standaloneHost.standalone;
+  }
   standaloneError: string | null = null;
   async onload(): Promise<void> {
     if (this.loaded || this.unloaded) return;
@@ -879,7 +902,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
         if (this.unloaded) return;
         this.searchController.assertSourceRetirementSettled();
         if (repairing || documentChanged || before.enabled !== settings.enabled) {
-          this.lifecycleRevision++;
+          this.standaloneHost.invalidate();
           await this.stopStandalone();
           await this.initializing;
           this.searchController.assertSourceRetirementSettled();
@@ -1290,13 +1313,10 @@ export default class SyntheticEvidencePlugin extends Plugin {
       await this.advancedHealth.start(this.settings.advanced);
   }
   private initializeStandalone(): Promise<void> {
-    if (this.initializing) return this.initializing;
-    if (this.unloaded || !this.settings.enabled || this.standalone) return Promise.resolve();
-    const revision = this.lifecycleRevision;
-    this.initializing = this.startStandalone(revision).finally(() => {
-      this.initializing = undefined;
-    });
-    return this.initializing;
+    return this.standaloneHost.initialize(
+      (revision) => this.startStandalone(revision),
+      () => !this.unloaded && this.settings.enabled,
+    );
   }
   /** Native retirement is irreversible. Reserve the existing handoff before
    * calling any host or controller observer; restart on the existing settings
@@ -1306,7 +1326,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
     reason: NativeExclusionRetirement,
   ): void {
     if (this.nativeExclusions !== lease || this.unloaded) return;
-    const retiredRevision = ++this.lifecycleRevision;
+    const retiredRevision = this.standaloneHost.invalidate();
     const startup = this.initializing;
     const closing = this.stopStandalone(true);
     const settled = Promise.all([startup, closing]);
@@ -1345,43 +1365,23 @@ export default class SyntheticEvidencePlugin extends Plugin {
     adapter: FileSystemAdapter,
     root: string,
   ): NativeExclusionLease & { readonly rootPath: string } {
-    const app = this.app,
-      vault = app.vault,
-      metadata = app.metadataCache;
-    const current = () =>
-      this.app === app &&
-      app.vault === vault &&
-      app.metadataCache === metadata &&
-      vault.adapter === adapter &&
-      adapter.getBasePath() === root;
-    let lease: (NativeExclusionLease & { readonly rootPath: string }) | undefined;
-    const captured = captureNativeExclusions(
-      {
-        get vault() {
-          return current() ? vault : undefined;
-        },
-        get metadataCache() {
-          return current() ? metadata : undefined;
-        },
-      },
-      { version: apiVersion, desktop: Platform.isDesktopApp, linux: process.platform === 'linux' },
-      (reason) => {
-        if (lease) this.retireNativeExclusions(lease, reason);
-      },
+    return captureNativeHostLease(
+      () => this.app,
+      adapter,
+      root,
+      () => ({
+        version: apiVersion,
+        desktop: Platform.isDesktopApp,
+        linux: process.platform === 'linux',
+      }),
+      (lease, reason) => this.retireNativeExclusions(lease, reason),
     );
-    lease = Object.freeze({ ...captured, rootPath: resolve(root) });
-    return lease;
   }
   private currentNativeScopeId(): string | undefined {
-    const lease = this.nativeExclusions,
-      reader = this.sourceReader;
-    return lease &&
-      reader &&
-      lease.scope.current() &&
-      this.nativeExclusions === lease &&
-      this.sourceReader === reader
-      ? reader.rootId
-      : undefined;
+    return this.standaloneHost.matchingScopeId(
+      (lease) => lease.scope.current(),
+      (reader) => reader.rootId,
+    );
   }
   private nativePathAllowed(path: string): boolean {
     const lease = this.nativeExclusions;
@@ -1405,7 +1405,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
         exclusions.dispose();
         return;
       }
-      this.nativeExclusions = exclusions;
+      this.standaloneHost.installExclusions(exclusions);
       const live = () =>
         valid() && this.nativeExclusions === exclusions && exclusions!.scope.current();
       const documentConfig = this.settings.attachments?.enabled
@@ -1474,24 +1474,26 @@ export default class SyntheticEvidencePlugin extends Plugin {
         await engine.close();
         return;
       }
-      this.standalone = engine;
-      this.navigator = obsidianNavigator(
-        this.app,
+      const current = () => live() && this.standalone === engine && this.sourceReader === provider;
+      const startup = this.standaloneHost.startAdopted(
+        engine,
         provider,
-        () => !live() || this.searchController.sharedAuthorityTransition(),
-        () => !live() || this.searchController.basicNavigationTransition(),
-        (hit) => engine.verifyAttachmentHit(hit),
+        () =>
+          obsidianNavigator(
+            this.app,
+            provider,
+            () => !live() || this.searchController.sharedAuthorityTransition(),
+            () => !live() || this.searchController.basicNavigationTransition(),
+            (hit) => engine.verifyAttachmentHit(hit),
+          ),
+        current,
+        [() => this.attachDenseHost(), () => this.searchController.attach(engine)],
+        () => engine.start(),
       );
-      this.sourceReader = provider;
-      // A scoped inventory is never historical full-domain lifecycle proof.
-      // Keep that optional owner unavailable rather than opening a second reader.
-      this.attachDenseHost();
-      this.searchController.attach(engine);
-      await engine.start();
-      if (!live()) return;
-      this.standaloneError = null;
-      if (this.settings.paused) engine.cancel();
-      if (!this.denseSettingsChanging) engine.configureGraph(configuredGraph(this.settings.graph));
+      if (!startup) return;
+      await startup;
+      if (!current()) return;
+      this.finishStandaloneStart(engine);
     } catch (error) {
       if (!valid()) return; // exact retirement already owns shutdown/recovery
       const code = error instanceof StandaloneError ? error.code : 'INITIALIZATION_FAILED';
@@ -1505,6 +1507,11 @@ export default class SyntheticEvidencePlugin extends Plugin {
         this.searchController.configure(this.settings.enabled, this.settings.paused, code);
       }
     }
+  }
+  private finishStandaloneStart(engine: StandaloneEngine): void {
+    this.standaloneError = null;
+    if (this.settings.paused) engine.cancel();
+    if (!this.denseSettingsChanging) engine.configureGraph(configuredGraph(this.settings.graph));
   }
   private attachDenseHost(): void {
     const engine = this.standalone,
@@ -1600,16 +1607,8 @@ export default class SyntheticEvidencePlugin extends Plugin {
     await close.drain;
   }
   private async stopStandalone(nativeRetirement = false, fromStartup = false): Promise<void> {
-    const navigator = this.navigator,
-      engine = this.standalone,
-      reader = this.sourceReader,
-      rootId = reader?.rootId;
-    const exclusions = this.nativeExclusions,
-      startup = fromStartup ? undefined : this.initializing;
-    this.nativeExclusions = undefined;
-    this.navigator = undefined;
-    this.sourceReader = undefined;
-    this.standalone = undefined;
+    const startup = fromStartup ? undefined : this.initializing;
+    const { navigator, engine, reader, exclusions } = this.standaloneHost.reserveRetirement();
     // Reserve the existing source-owner barrier before disposal, abort
     // callbacks, observer notification or any physical drain.
     const hasSourceOwner = !!exclusions || !!engine || !!navigator || !!reader;
@@ -1619,7 +1618,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
           complete = resolve;
         })
       : Promise.resolve();
-    if (hasSourceOwner && rootId) trackReloadDrain(barriers, rootId, closing);
+    if (hasSourceOwner && reader) trackReloadDrain(barriers, reader.rootId, closing);
     // Startup can retire before its rootId is available, or while the
     // worker/store is being constructed. Fence replacement by path as well.
     if (exclusions) trackReloadDrain(pathBarriers, exclusions.rootPath, closing);
@@ -1880,7 +1879,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
     // Commit one irreversible terminal boundary across all search authorities
     // before any host, abort, view or observer callback is allowed to run.
     this.unloaded = true;
-    this.lifecycleRevision++;
+    this.standaloneHost.invalidate();
     this.denseUi.authority.sealTerminal();
     this.searchController.sealTerminal();
     // Reserve the exact source handoff before any effectful terminal observer.
