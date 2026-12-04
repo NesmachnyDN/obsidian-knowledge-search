@@ -1,4 +1,6 @@
 import { test } from 'node:test';
+import { asynchronousGate, search } from './helpers/standalone-fixture';
+import type { AttachmentPort } from '../plugin/src/standalone/attachment-port';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
 const fsPromises = require('node:fs/promises') as typeof import('node:fs/promises');
@@ -585,38 +587,60 @@ test(
   },
 );
 
+async function nativeTextEngine(
+  parent: string,
+  texts: string[],
+  verify: AttachmentPort['verify'],
+  withCard = false,
+) {
+  const vault = join(parent, 'vault');
+  await mkdir(vault, { mode: 0o700 });
+  await writeFile(join(vault, 'a.txt'), texts.join('\n'));
+  const paths = ['a.txt'];
+  if (withCard) {
+    await writeFile(join(vault, 'card.md'), '[[a.txt]]\n');
+    paths.push('card.md');
+  }
+  const abort = new AbortController();
+  const fixed = captureHardSearchScope({
+    version: HARD_SEARCH_SCOPE_VERSION,
+    excludedFolders: [],
+    excludedFiles: [],
+  });
+  const reader = await BoundedVaultReader.openWithScope(
+    vault,
+    () => paths,
+    { ...fixed, current: () => !abort.signal.aborted, retirementSignal: abort.signal },
+    true,
+  );
+  const engine = new StandaloneEngine(
+    reader,
+    await GenerationStore.open(join(parent, 'index'), reader.rootId),
+    { parse: async (path, raw, id) => parseMarkdown(path, raw, id), close: async () => {} },
+    undefined,
+    undefined,
+    {
+      parse: async (path, raw) => ({
+        ...document(path, Buffer.from(raw).toString('utf8').split('\n')),
+        scopeId: reader.rootId,
+      }),
+      verify,
+      close: async () => {},
+    },
+    withCard ? (_card, target) => target : undefined,
+  );
+  return { engine, vault, abort };
+}
+
 test('native evidence verification failure counts a source once across multiple candidates', async () => {
   await fixture(async (parent) => {
-    const vault = join(parent, 'vault');
-    await mkdir(vault, { mode: 0o700 });
-    const texts = ['needle first', 'needle second'];
-    await writeFile(join(vault, 'a.txt'), texts.join('\n'));
-    const abort = new AbortController();
-    const fixed = captureHardSearchScope({
-      version: HARD_SEARCH_SCOPE_VERSION,
-      excludedFolders: [],
-      excludedFiles: [],
-    });
-    const reader = await BoundedVaultReader.openWithScope(
-      vault,
-      () => ['a.txt'],
-      { ...fixed, current: () => !abort.signal.aborted, retirementSignal: abort.signal },
-      true,
-    );
     let verifications = 0;
-    const engine = new StandaloneEngine(
-      reader,
-      await GenerationStore.open(join(parent, 'index'), reader.rootId),
-      { parse: async (path, raw, id) => parseMarkdown(path, raw, id), close: async () => {} },
-      undefined,
-      undefined,
-      {
-        parse: async () => ({ ...document('a.txt', texts), scopeId: reader.rootId }),
-        verify: async () => {
-          verifications++;
-          throw new Error('synthetic verification failure');
-        },
-        close: async () => {},
+    const { engine, abort } = await nativeTextEngine(
+      parent,
+      ['needle first', 'needle second'],
+      async () => {
+        verifications++;
+        throw new Error('synthetic verification failure');
       },
     );
     try {
@@ -640,3 +664,53 @@ test('native evidence verification failure counts a source once across multiple 
     }
   });
 });
+
+for (const route of ['attachment', 'related'] as const) {
+  test(`native ${route} navigation rejects an exact lease retired during verification`, async () => {
+    await fixture(async (parent) => {
+      const gate = asynchronousGate();
+      let hold = false;
+      const { engine, vault, abort } = await nativeTextEngine(
+        parent,
+        ['needle old'],
+        async () => {
+          if (hold) {
+            gate.enter();
+            await gate.held;
+          }
+        },
+        true,
+      );
+      try {
+        await engine.start();
+        await engine.whenIdle();
+        const old = (await engine.search(search('needle'))).hits[0]!;
+        assert.equal(old.originalExcerpt, 'needle old');
+        assert.equal(old.linkedCards?.length, 1);
+        const navigate = (hit: typeof old) =>
+          route === 'attachment'
+            ? engine.verifyAttachmentHit(hit)
+            : engine.verifyRelatedCard(hit, hit.linkedCards![0]!);
+        await navigate(old);
+        hold = true;
+        const pending = assert.rejects(navigate(old), /NAVIGATION_REJECTED/);
+        await gate.entered;
+        await writeFile(join(vault, 'a.txt'), 'needle new');
+        engine.changed('a.txt');
+        hold = false;
+        gate.release();
+        await pending;
+        await engine.whenIdle();
+        const next = (await engine.search(search('needle'))).hits[0]!;
+        assert.equal(next.originalExcerpt, 'needle new');
+        assert.notEqual(next.indexGenerationId, old.indexGenerationId);
+        await assert.rejects(navigate(old), /NAVIGATION_REJECTED/);
+        await navigate(next);
+      } finally {
+        gate.release();
+        await engine.close();
+        abort.abort();
+      }
+    });
+  });
+}

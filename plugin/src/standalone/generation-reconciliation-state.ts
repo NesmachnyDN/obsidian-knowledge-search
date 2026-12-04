@@ -11,9 +11,9 @@ export type ReconciliationWork = Readonly<{
 
 /**
  * The one mutable owner for a Standalone generation and its reconciliation
- * obligations.  It deliberately knows nothing about parsing, source scope or
- * persistence: the engine supplies those authorities and the store remains the
- * sole CURRENT publisher.
+ * obligations, including the exact attachment cancellation handle and
+ * publication maintenance outcome. The engine supplies parser/source authority;
+ * the store remains the sole CURRENT publisher.
  */
 export class GenerationReconciliationState {
   generation: ActiveGeneration | null = null;
@@ -22,6 +22,8 @@ export class GenerationReconciliationState {
   versionHints: string[] | null = null;
   verifiedAt = 0;
   publishing = false;
+  maintenanceWarning: string | null = null;
+  private attachmentRun?: AbortController;
   private pending = new Set<string>();
   private all = false;
   private revision = 0;
@@ -113,6 +115,20 @@ export class GenerationReconciliationState {
       generation: this.generation,
       revision: this.revision,
     });
+  }
+
+  beginAttachmentRun(enabled: boolean): AbortController | undefined {
+    const run = enabled ? new AbortController() : undefined;
+    this.attachmentRun = run;
+    return run;
+  }
+
+  abortAttachmentRun(): void {
+    this.attachmentRun?.abort();
+  }
+
+  finishAttachmentRun(run: AbortController | undefined): void {
+    if (this.attachmentRun === run) this.attachmentRun = undefined;
   }
 
   beginPublication(): void {

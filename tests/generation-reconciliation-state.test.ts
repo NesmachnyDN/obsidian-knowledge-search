@@ -93,3 +93,18 @@ test('deferred cancellation clears pending work without revoking a publication r
   state.publish(current, new Set());
   assert.equal(state.recoveryNeedsPublication, false);
 });
+
+test('attachment cancellation and release apply only to the exact run handle', () => {
+  const state = new GenerationReconciliationState();
+  const old = state.beginAttachmentRun(true)!;
+  state.abortAttachmentRun();
+  assert.equal(old.signal.aborted, true);
+  state.finishAttachmentRun(old);
+  const successor = state.beginAttachmentRun(true)!;
+  state.finishAttachmentRun(old);
+  assert.equal(successor.signal.aborted, false);
+  state.abortAttachmentRun();
+  assert.equal(successor.signal.aborted, true);
+  state.finishAttachmentRun(successor);
+  assert.equal(state.beginAttachmentRun(false), undefined);
+});
