@@ -403,3 +403,39 @@ test('06B.3c2 closing exact graph presentation retires only its own operation', 
   await Promise.resolve();
   assert.equal(controller.graphSnapshot(), null);
 });
+
+test('GC-01: held graph navigation cannot revoke or publish over its successor', async () => {
+  const held = deferred<void>();
+  const entered = deferred<void>();
+  const opened: string[] = [];
+  let verifyCalls = 0;
+  const controller = new SearchController(async (hit, authority) => {
+    await authority?.verify();
+    opened.push(hit.sourceId);
+  });
+  controller.attach(
+    host(undefined, async () => {
+      if (++verifyCalls === 1) {
+        entered.resolve();
+        await held.promise;
+      }
+    }),
+  );
+  try {
+    const first = await controller.graphSearch(request('first'));
+    assert.ok(first.ok);
+    const navigating = controller.openGraphEvidence(first.value, 0);
+    await entered.promise;
+    const second = await controller.graphSearch(request('successor'));
+    assert.ok(second.ok);
+    held.resolve();
+    assert.deepEqual(await navigating, { apiVersion: 1, ok: false, error: 'NAVIGATION_REJECTED' });
+    assert.equal(controller.graphSnapshot(), second.value);
+    assert.deepEqual(opened, []);
+    assert.equal((await controller.openGraphEvidence(second.value, 0)).ok, true);
+    assert.deepEqual(opened, ['a.md']);
+  } finally {
+    held.resolve();
+    controller.dispose();
+  }
+});

@@ -46,8 +46,7 @@ import type { AdvancedHealth } from '../advanced/health';
 import type { IngestionStatus } from '../advanced/manager';
 import { isRecord, StandaloneError, validateRequest, validProperty, BOUNDS,
   type SearchRequest, type SearchResponse, type Predicate, type EvidenceHit, type SearchMetadata } from '../standalone/contracts';
-import type { ChatScopeLease } from '../standalone/engine';
-import type { GraphExcerpt, LocalGraphResult } from '../standalone/graph-retrieval';
+import type { LocalGraphResult } from '../standalone/graph-retrieval';
 import { parseGraphQuery } from '../standalone/graph-expansion';
 import {
   parseScopeSelector,
@@ -70,7 +69,9 @@ import { ObserverDispatcher, type ObserverChannel } from './observer-dispatcher'
 import { BasicRequestOwner } from './basic-request-owner';
 import { GraphOperationOwner, type GraphOperation } from './graph-operation-owner';
 import { RetainedChatSessionStore, type RetainedChatSession } from './retained-chat-session-owner';
-import { verifyRetainedHistory } from './retained-history-verification';
+import { executeHistoryRead, readRetainedTurn } from './retained-read-execution';
+import { executeScopedTurn, bindRetainedRetrieval } from './scoped-turn-execution';
+import { executeGraphSearch, openGraphEvidence } from './graph-presentation-execution';
 import { ScopedOperationLifecycle, ScopedRetrievalSlot } from './scoped-retrieval-owner';
 import { SourceAuthority, type SourceRevisionSeal } from './source-authority';
 import {
@@ -897,16 +898,23 @@ export class SearchController {
   }
   /** Explicit local graph retrieval. The result is held only as the current
    * presentation authority and is deliberately excluded from lexical state. */
-  graphSearch(input:unknown,presentationOwner?:object):Promise<ApiResult<LocalGraphResult>> {
-    let request:ReturnType<typeof parseGraphQuery>;
-    try { request=parseGraphQuery(input); }
-    catch(error){return Promise.resolve(failure(error instanceof StandaloneError?error.code:'GRAPH_REQUEST_INVALID'));}
-    if(this.disposed||!this.enabled)return Promise.resolve(failure('DISABLED'));
-    if(this.paused)return Promise.resolve(failure('PAUSED'));
-    if(this.explicitRetirementPending)return Promise.resolve(failure('INTERNAL_FAILURE'));
-    if(this.sharedAuthorityTransition()||this.notifying||this.retirement.running)return Promise.resolve(failure('SUPERSEDED'));
-    const engine=this.engine;
-    if(!engine?.captureLocalGraph)return Promise.resolve(failure(this.error??'GRAPH_UNAVAILABLE'));
+  graphSearch(input: unknown, presentationOwner?: object): Promise<ApiResult<LocalGraphResult>> {
+    let request: ReturnType<typeof parseGraphQuery>;
+    try {
+      request = parseGraphQuery(input);
+    } catch (error) {
+      return Promise.resolve(
+        failure(error instanceof StandaloneError ? error.code : 'GRAPH_REQUEST_INVALID'),
+      );
+    }
+    if (this.disposed || !this.enabled) return Promise.resolve(failure('DISABLED'));
+    if (this.paused) return Promise.resolve(failure('PAUSED'));
+    if (this.explicitRetirementPending) return Promise.resolve(failure('INTERNAL_FAILURE'));
+    if (this.sharedAuthorityTransition() || this.notifying || this.retirement.running)
+      return Promise.resolve(failure('SUPERSEDED'));
+    const engine = this.engine;
+    if (!engine?.captureLocalGraph)
+      return Promise.resolve(failure(this.error ?? 'GRAPH_UNAVAILABLE'));
     if (
       this.basic.isActive ||
       this.basic.hasPending ||
@@ -914,8 +922,10 @@ export class SearchController {
       !this.concreteAdmissionAvailable()
     )
       return Promise.resolve(failure('BUSY'));
-    let finish!:(value:ApiResult<LocalGraphResult>)=>void;
-    const result=new Promise<ApiResult<LocalGraphResult>>(resolve=>{finish=resolve;});
+    let finish!: (value: ApiResult<LocalGraphResult>) => void;
+    const result = new Promise<ApiResult<LocalGraphResult>>((resolve) => {
+      finish = resolve;
+    });
     let operation!: GraphOperation;
     const revision = this.resetSharedState(
       {
@@ -927,49 +937,14 @@ export class SearchController {
         operation = this.graph.begin(presentationOwner, engine, owned, this.sourceRevision, finish);
       },
     );
-    if(this.ownsRevision(revision))this.emit();
-    void (async()=>{
-      let value:ApiResult<LocalGraphResult>;
-      try{
-        if(!this.graphCurrent(operation)||this.sharedAuthorityTransition())throw new StandaloneError('SUPERSEDED');
-        if (
-          !this.graph.captureLease(operation, (exactEngine, signal) =>
-            exactEngine.captureLocalGraph!(request, signal),
-          )
-        )
-          throw new StandaloneError('SUPERSEDED');
-        if(!this.graphCurrent(operation))throw new StandaloneError('SUPERSEDED');
-        const graph = await this.graph.read(operation);
-        if (
-          !this.graphCurrent(operation) ||
-          graph.requestId !== request.requestId ||
-          JSON.stringify(graph.scope.selector) !== JSON.stringify(request.scope)
-        )
-          throw new StandaloneError('GRAPH_SOURCE_STALE');
-        // Exact graph read ends with full-catalog authentication. No async work
-        // between that verified completion and graph-only publication.
-        const admitted = this.graph.admitResult(operation, graph);
-        if (!admitted) throw new StandaloneError('SUPERSEDED');
-        this.graph.exitInFlight(operation);
-        this.emit();
-        if(!this.graphCurrent(operation)||this.sharedAuthorityTransition())throw new StandaloneError('SUPERSEDED');
-        value = { apiVersion: 1, ok: true, value: admitted };
-      }catch(error){
-        value = failure(
-          !this.graph.isLive(operation)
-            ? 'SUPERSEDED'
-            : error instanceof StandaloneError
-              ? error.code
-              : 'INTERNAL_FAILURE',
-        );
-        if (this.graph.isCurrent(operation)) {
-          this.revokeGraphOperation(operation, value.error);
-          this.drainRetirements();
-        }
-      }
-      this.graph.exitInFlight(operation);
-      this.graph.settle(operation, value);
-    })();
+    if (this.ownsRevision(revision)) this.emit();
+    void executeGraphSearch(this.graph, operation, request, {
+      current: (operation) => this.graphCurrent(operation),
+      sharedTransition: () => this.sharedAuthorityTransition(),
+      emit: () => this.emit(),
+      revoke: (operation, code) => this.revokeGraphOperation(operation, code),
+      drain: () => this.drainRetirements(),
+    });
     return result;
   }
   /** A closing panel may retire only its own graph operation. */
@@ -986,60 +961,20 @@ export class SearchController {
   }
   /** Only exact current result identity and bounded indexes select evidence.
    * A cloned/foreign/previous view cannot open a newer result by index. */
-  async openGraphEvidence(expected:LocalGraphResult,index:number,step?:number,anchor?:number):Promise<ApiResult<null>> {
-    const operation = this.graph.current(),
-      result = operation ? this.graph.result(operation) : undefined;
-    if (!result || !this.graphNavigationAllowed(operation, result, expected, index))
-      return failure('NAVIGATION_REJECTED');
-    const candidate = result.candidates[index];
-    if(!candidate)return failure('NAVIGATION_REJECTED');
-    let excerpt:GraphExcerpt=candidate;
-    if(step!==undefined||anchor!==undefined){
-      if(!Number.isSafeInteger(step)||!Number.isSafeInteger(anchor)||step!<0||anchor!<0)return failure('NAVIGATION_REJECTED');
-      const item=candidate.path[step!]?.anchorEvidence[anchor!];
-      if(!item)return failure('NAVIGATION_REJECTED');
-      excerpt=item;
-    }
-    const authority:NavigationAuthority={
-      current:()=>{if(!this.graphCurrent(operation)||this.sharedAuthorityTransition())throw new StandaloneError('NAVIGATION_REJECTED');},
-      verify: async () => {
-        authority.current();
-        await this.graph.verify(operation);
-        authority.current();
-      },
-    };
-    this.graph.enterNavigation(operation);
-    try{
-      authority.current();
-      await this.navigate(this.graphExcerptHit(excerpt,expected.generationId),authority);
-      authority.current();
-      return {apiVersion:1,ok:true,value:null};
-    }catch{
-      if (this.graph.isCurrent(operation)) {
-        this.revokeGraphOperation(operation, 'NAVIGATION_REJECTED');
-        this.reserveRetirementPublication();
-        this.drainRetirements();
-      }
-      return failure('NAVIGATION_REJECTED');
-    } finally {
-      this.graph.exitInFlight(operation);
-    }
-  }
-  private graphNavigationAllowed(
-    operation: GraphOperation | undefined,
-    result: LocalGraphResult,
+  openGraphEvidence(
     expected: LocalGraphResult,
     index: number,
-  ): operation is GraphOperation {
-    return (
-      !!operation &&
-      result === expected &&
-      this.graphCurrent(operation) &&
-      !this.sharedAuthorityTransition() &&
-      Number.isSafeInteger(index) &&
-      index >= 0 &&
-      !this.graph.isInFlight(operation)
-    );
+    step?: number,
+    anchor?: number,
+  ): Promise<ApiResult<null>> {
+    return openGraphEvidence(this.graph, expected, index, step, anchor, {
+      current: (operation) => this.graphCurrent(operation),
+      sharedTransition: () => this.sharedAuthorityTransition(),
+      navigate: (hit, authority) => this.navigate(hit, authority),
+      revoke: (operation, code) => this.revokeGraphOperation(operation, code),
+      reservePublication: () => this.reserveRetirementPublication(),
+      drain: () => this.drainRetirements(),
+    });
   }
   private graphCurrent(operation: GraphOperation): boolean {
     return (
@@ -1054,11 +989,6 @@ export class SearchController {
       !this.paused &&
       this.graph.leaseCurrent(operation)
     );
-  }
-  private graphExcerptHit(excerpt:GraphExcerpt,generationId:string):EvidenceHit {
-    return {sourceId:excerpt.sourceId,sourceSha256:excerpt.sourceSha256,originalExcerpt:excerpt.excerpt,
-      sourceLocators:[structuredClone(excerpt.locator)],rank:1,lexicalRank:1,retrievalMode:'lexical',indexGenerationId:generationId,
-      score:0,headings:[],wikiLinks:[],properties:[]};
   }
   private revokeGraphOperation(operation = this.graph.current(), code = 'SUPERSEDED'): void {
     this.graph.retire(operation, code, (owner, revision) => {
@@ -1181,12 +1111,21 @@ export class SearchController {
       return null;
     });
   }
-  private withVerifiedRetainedChatHistory<T>(session:RetainedChatSessionOwner,empty:ApiResult<T>,
-    complete:(history:readonly CompletedChatTurn[],authority:NavigationAuthority)=>T|Promise<T>):Promise<ApiResult<T>> {
-    const entry=this.retainedSessions.get(session),engine=this.engine,port=this.generationPort;
-    if(!entry||this.disposed||!this.enabled||this.paused||this.sharedAuthorityTransition())return Promise.resolve(chatFailure('CANCELLED'));
-    if(!entry.history.length)return Promise.resolve(empty);
-    if(!engine?.captureChatScope||!port)return Promise.resolve(chatFailure('NOT_READY'));
+  private withVerifiedRetainedChatHistory<T>(
+    session: RetainedChatSessionOwner,
+    empty: ApiResult<T>,
+    complete: (
+      history: readonly CompletedChatTurn[],
+      authority: NavigationAuthority,
+    ) => T | Promise<T>,
+  ): Promise<ApiResult<T>> {
+    const entry = this.retainedSessions.get(session),
+      engine = this.engine,
+      port = this.generationPort;
+    if (!entry || this.disposed || !this.enabled || this.paused || this.sharedAuthorityTransition())
+      return Promise.resolve(chatFailure('CANCELLED'));
+    if (!entry.history.length) return Promise.resolve(empty);
+    if (!engine?.captureChatScope || !port) return Promise.resolve(chatFailure('NOT_READY'));
     if (
       !this.embeddingAdmissionAvailable() ||
       this.basic.isActive ||
@@ -1194,12 +1133,21 @@ export class SearchController {
       !this.concreteAdmissionAvailable()
     )
       return Promise.resolve(chatFailure('BUSY'));
-    const abort=new AbortController(),history=entry.history;
-    let context:CallContext;
-    try{context=bindActiveDeadline({signal:abort.signal,deadlineUnixMs:Date.now()+SCOPED_RETRIEVAL_TIMEOUT_MS},SCOPED_RETRIEVAL_TIMEOUT_MS);}
-    catch{return Promise.resolve(chatFailure('TIMEOUT'));}
-    let finish!:(result:ApiResult<T>)=>void;
-    const result=new Promise<ApiResult<T>>(resolve=>{finish=resolve;});
+    const abort = new AbortController(),
+      history = entry.history;
+    let context: CallContext;
+    try {
+      context = bindActiveDeadline(
+        { signal: abort.signal, deadlineUnixMs: Date.now() + SCOPED_RETRIEVAL_TIMEOUT_MS },
+        SCOPED_RETRIEVAL_TIMEOUT_MS,
+      );
+    } catch {
+      return Promise.resolve(chatFailure('TIMEOUT'));
+    }
+    let finish!: (result: ApiResult<T>) => void;
+    const result = new Promise<ApiResult<T>>((resolve) => {
+      finish = resolve;
+    });
     const operation = new ScopedOperationLifecycle<ApiResult<SearchResponse>, RetainedScopedTurn>({
       abort,
       context,
@@ -1215,57 +1163,43 @@ export class SearchController {
       },
     });
     this.scopedSlot.reserve(operation);
-    const check=():void=>{
+    const check = (): void => {
       remainingOperationMs(context);
-      if(this.scopedRetrieval!==operation||operation.retired||this.sharedAuthorityTransition()||!this.enabled||this.paused
-        ||this.engine!==engine||this.generationPort!==port||this.revision!==operation.revision||this.sourceRevision!==operation.sourceRevision
-        ||this.retainedSessions.get(session)!==entry||entry.history!==history)throw new ProviderFailure('CANCELLED');
+      if (
+        this.scopedRetrieval !== operation ||
+        operation.retired ||
+        this.sharedAuthorityTransition() ||
+        !this.enabled ||
+        this.paused ||
+        this.engine !== engine ||
+        this.generationPort !== port ||
+        this.revision !== operation.revision ||
+        this.sourceRevision !== operation.sourceRevision ||
+        this.retainedSessions.get(session) !== entry ||
+        entry.history !== history
+      )
+        throw new ProviderFailure('CANCELLED');
     };
-    const clear=():void=>{if(this.retainedSessions.get(session)===entry&&entry.history===history)this.clearRetainedHistory(session);};
+    const clear = (): void => {
+      if (this.retainedSessions.get(session) === entry && entry.history === history)
+        this.clearRetainedHistory(session);
+    };
     operation.setTimeout(() => {
       clear();
       this.retireScopedRetrieval(operation, 'TIMEOUT');
     }, SCOPED_RETRIEVAL_TIMEOUT_MS);
-    void(async()=>{
-      try{
-        check();
-        const scope=await engine.captureChatScope!(structuredClone(history[0]!.lineage.selector),abort.signal);check();
-        const compatible=():void=>{
-          check();
-          const pref=port.config();
-          if(pref.state!=='configured'||port.scopeId()!==scope.snapshot.rootId||!scope.current()
-            ||!this.historyCompatible(entry,scope.snapshot,pref))throw new ProviderFailure('SOURCE_STALE');
-          check();
-        };
-        await verifyRetainedHistory(
-          {
-            operation,
-            current: compatible,
-            history,
-            scope: { snapshot: scope.snapshot, verify: () => scope.verify() },
-            citations: { verify: (citation) => port.verify(citation) },
-          },
-          async (authority) => {
-            const value = await complete(history, authority);
-            compatible();
-            this.retainedSessions.touch(session, history, Date.now());
-            operation.clearTimeout();
-            operation.finishWork();
-            this.scopedSlot.release(operation);
-            finish({ apiVersion: 1, ok: true, value });
-          },
-        );
-      }catch(error){
-        if(!operation.retired){
-          clear();
-          const reason=deadlineFailure(context)?.code??(error instanceof ProviderFailure||error instanceof StandaloneError?error.code:'SOURCE_STALE');
-          this.retireScopedRetrieval(operation,reason);
-        }
-      } finally {
-        operation.finishWork();
-        this.releaseRetiredScopedRetrieval();
-      }
-    })();
+    void executeHistoryRead(operation, engine, port, entry, history, complete, {
+      check,
+      clear,
+      finish,
+      compatible: (entry, scope, config) => this.historyCompatible(entry, scope, config),
+      touch: () => {
+        this.retainedSessions.touch(session, history, Date.now());
+      },
+      release: (operation) => this.scopedSlot.release(operation),
+      retire: (operation, code) => this.retireScopedRetrieval(operation, code),
+      releaseRetired: () => this.releaseRetiredScopedRetrieval(),
+    });
     return result;
   }
   private selectedPriorIds(session:RetainedChatSessionOwner,value:unknown):readonly string[] {
@@ -1484,49 +1418,54 @@ export class SearchController {
   /** Local-only read. A non-cancellable verification occupies the same physical
    * slot until it settles; cancellation settles the caller without transferring
    * the lease or allowing a new turn to bypass the drain. */
-  readRetainedChatTurn(session: RetainedChatSessionOwner, owner: RetainedChatTurnOwner): Promise<ApiResult<RetainedScopedView>> {
-    const operation = this.ownedRetainedTurn(session,owner);
-    if (!operation) return Promise.resolve(failure('SUPERSEDED'));
-    if (operation.inFlight) return Promise.resolve(failure('BUSY'));
-    const retained = operation.retained!;
-    const {lease,response,check} = retained;
-    if (!lease || !response || !check) return Promise.resolve(failure('INTERNAL_FAILURE'));
-    operation.startWork();
-    const result = new Promise<ApiResult<RetainedScopedView>>(resolve=>{retained.finishRead=resolve;});
-    void (async()=>{
-      try {
-        await operation.read(check, () => lease.verify());
-        const detached = structuredClone({scope:lease.snapshot,response});
-        check();
-        retained.finishRead?.({apiVersion:1,ok:true,value:detached});
-      } catch(error) {
-        const code = deadlineFailure(operation.context)?.code ?? (error instanceof StandaloneError || error instanceof ProviderFailure
-          ? error.code : 'INTERNAL_FAILURE');
-        this.retireScopedRetrieval(operation,code);
-      } finally {
-        retained.finishRead=undefined;
-        operation.finishWork();
-        this.releaseRetiredScopedRetrieval();
-      }
-    })();
-    return result;
+  readRetainedChatTurn(
+    session: RetainedChatSessionOwner,
+    owner: RetainedChatTurnOwner,
+  ): Promise<ApiResult<RetainedScopedView>> {
+    return readRetainedTurn(this.ownedRetainedTurn(session, owner), {
+      retire: (operation, code) => this.retireScopedRetrieval(operation, code),
+      releaseRetired: () => this.releaseRetiredScopedRetrieval(),
+    });
   }
-  private beginScopedRetrieval(selector: unknown, input: unknown, retained?: RetainedScopedTurn): ScopedRetrievalTurn {
-    const rejected = (code:string):ScopedRetrievalTurn =>
-      Object.freeze({result:Promise.resolve(failure(code)),cancel:()=>{}});
+  private beginScopedRetrieval(
+    selector: unknown,
+    input: unknown,
+    retained?: RetainedScopedTurn,
+  ): ScopedRetrievalTurn {
+    const rejected = (code: string): ScopedRetrievalTurn =>
+      Object.freeze({ result: Promise.resolve(failure(code)), cancel: () => {} });
     let request: ScopedSearch, selection: ScopeSelector;
     try {
-      if (!isRecord(input) || Object.keys(input).some(key => !['requestId','query','limit','matchMode'].includes(key)))
+      if (
+        !isRecord(input) ||
+        Object.keys(input).some(
+          (key) => !['requestId', 'query', 'limit', 'matchMode'].includes(key),
+        )
+      )
         throw new StandaloneError('INVALID_REQUEST');
-      const parsed = parseSearch({protocolVersion:2,requestId:input.requestId,query:input.query,requestedMode:'lexical',
-        limit:input.limit,...(input.matchMode === undefined ? {} : {matchMode:input.matchMode})});
-      request = {requestId:parsed.requestId,query:parsed.query,limit:parsed.limit,matchMode:parsed.matchMode};
+      const parsed = parseSearch({
+        protocolVersion: 2,
+        requestId: input.requestId,
+        query: input.query,
+        requestedMode: 'lexical',
+        limit: input.limit,
+        ...(input.matchMode === undefined ? {} : { matchMode: input.matchMode }),
+      });
+      request = {
+        requestId: parsed.requestId,
+        query: parsed.query,
+        limit: parsed.limit,
+        matchMode: parsed.matchMode,
+      };
       selection = parseScopeSelector(selector);
-    } catch(error) { return rejected(error instanceof StandaloneError ? error.code : 'INVALID_REQUEST'); }
+    } catch (error) {
+      return rejected(error instanceof StandaloneError ? error.code : 'INVALID_REQUEST');
+    }
     if (this.disposed || !this.enabled) return rejected('DISABLED');
     if (retained && !this.retainedSessions.has(retained.session)) return rejected('SUPERSEDED');
     if (this.paused) return rejected('PAUSED');
-    if (this.runtimeSettingsChanging || this.sharedRetirementTransition()) return rejected('SUPERSEDED');
+    if (this.runtimeSettingsChanging || this.sharedRetirementTransition())
+      return rejected('SUPERSEDED');
     // Preserve the physical-slot BUSY result during an ordinary standalone drain.
     if (this.retirement.running) return rejected('BUSY');
     const engine = this.engine;
@@ -1550,11 +1489,17 @@ export class SearchController {
     const abort = new AbortController();
     let context: CallContext;
     try {
-      context = bindActiveDeadline({signal:abort.signal,deadlineUnixMs:Date.now()+SCOPED_RETRIEVAL_TIMEOUT_MS},
-        SCOPED_RETRIEVAL_TIMEOUT_MS);
-    } catch { return rejected('TIMEOUT'); }
+      context = bindActiveDeadline(
+        { signal: abort.signal, deadlineUnixMs: Date.now() + SCOPED_RETRIEVAL_TIMEOUT_MS },
+        SCOPED_RETRIEVAL_TIMEOUT_MS,
+      );
+    } catch {
+      return rejected('TIMEOUT');
+    }
     let finish!: ActiveScopedRetrieval['finish'];
-    const result = new Promise<ApiResult<SearchResponse>>(resolve=>{finish=resolve;});
+    const result = new Promise<ApiResult<SearchResponse>>((resolve) => {
+      finish = resolve;
+    });
     const operation = new ScopedOperationLifecycle<ApiResult<SearchResponse>, RetainedScopedTurn>({
       abort,
       context,
@@ -1565,90 +1510,56 @@ export class SearchController {
     });
     // Reserve before any engine or settings callback can reenter.
     this.scopedSlot.reserve(operation);
-    const owned = ():boolean => this.scopedRetrieval === operation && !operation.retired && !this.disposed
-      && this.enabled && !this.paused && this.revision === operation.revision
-      && this.sourceRevision === operation.sourceRevision && this.engine === engine
-      && (!retained || this.retainedSessions.has(retained.session))
-      && !this.sharedAuthorityTransition() && !abort.signal.aborted;
-    const check = ():void => {
+    const owned = (): boolean =>
+      this.scopedRetrieval === operation &&
+      !operation.retired &&
+      !this.disposed &&
+      this.enabled &&
+      !this.paused &&
+      this.revision === operation.revision &&
+      this.sourceRevision === operation.sourceRevision &&
+      this.engine === engine &&
+      (!retained || this.retainedSessions.has(retained.session)) &&
+      !this.sharedAuthorityTransition() &&
+      !abort.signal.aborted;
+    const check = (): void => {
       remainingOperationMs(context);
       if (!owned()) throw new StandaloneError('SUPERSEDED');
     };
-    const configBinding = ():string => {
+    const configBinding = (): string => {
       const pref = this.generationPort?.config();
-      return JSON.stringify([pref?.state === 'configured' ? configDigest('generation',pref) : pref?.state ?? null,
-        this.generationPort?.scopeId() ?? null]);
+      return JSON.stringify([
+        pref?.state === 'configured' ? configDigest('generation', pref) : (pref?.state ?? null),
+        this.generationPort?.scopeId() ?? null,
+      ]);
     };
-    const retire = (code:string):void => this.retireScopedRetrieval(operation,code);
+    const retire = (code: string): void => this.retireScopedRetrieval(operation, code);
     operation.setTimeout(() => retire('TIMEOUT'), SCOPED_RETRIEVAL_TIMEOUT_MS);
-    void (async()=>{
-      try {
-        check();
-        const config = configBinding();check();
-        const generation = engine.status().generationId;check();
-        if (!generation) throw new StandaloneError('INDEX_UNAVAILABLE');
-        const current = (lease:ChatScopeLease):void => {
-          check();
-          if (configBinding() !== config || engine.status().generationId !== generation
-            || lease.snapshot.generationId !== generation || !lease.current()) throw new StandaloneError('SCOPE_CHANGED');
-          check();
-        };
-        const lease = await engine.captureChatScope!(selection,abort.signal);
-        current(lease);
-        const response = await lease.search(request);
-        current(lease);
-        await lease.verify();
-        current(lease);
-        if (response.indexGenerationId !== generation || response.requestId !== request.requestId
-          || response.requestedMode !== 'lexical' || response.executedMode !== 'lexical')
-          throw new StandaloneError('SCOPE_CHANGED');
-        const detached = structuredClone(response);current(lease);
-        if (retained) {
-          // Reserve the exact verified response and lease before publishing a
-          // detached copy; the shared admission slot remains continuously owned.
-          retained.lease=lease;
-          retained.response=structuredClone(detached);
-          retained.question=request.query;
-          retained.check=()=>current(lease);
-          retained.configuration=config;
-          const entry=this.retainedSessions.get(retained.session);
-          const scopeDigest=hash(JSON.stringify(lease.snapshot));
-          const selected=retained.priorIds ?? [];
-          const pref=this.generationPort?.config();
-          if(entry?.history.length&&(pref?.state!=='configured'||!this.historyCompatible(entry,lease.snapshot,pref)))
-            this.clearRetainedHistory(retained.session);
-          current(lease);
-          if (entry?.history.some(turn=>turn.scopeDigest!==scopeDigest || turn.configuration!==config
-              || turn.generationId!==generation || turn.sourceRevision!==this.sourceRevision)) this.clearRetainedHistory(retained.session);
-          const prior=selected.map(id=>entry?.history.find(turn=>turn.id===id));
-          if (!entry || prior.some((turn):turn is undefined=>!turn)
-            || prior.some(turn=>turn!.scopeDigest!==scopeDigest || turn!.configuration!==config
-              || turn!.generationId!==generation || turn!.sourceRevision!==this.sourceRevision)) {
-            this.clearRetainedHistory(retained.session);
-            throw new StandaloneError('SCOPE_CHANGED');
-          }
-          retained.prior=Object.freeze(prior.map(turn=>Object.freeze({id:turn!.id,question:turn!.question,questionDigest:turn!.questionDigest})));
-          this.retainedSessions.touch(retained.session, entry.history, Date.now());
-        }
-        finish({apiVersion:1,ok:true,value:detached});
-      } catch(error) {
-        if (!operation.retired) {
-          const expired = deadlineFailure(context);
-          const code=expired?.code ?? (error instanceof StandaloneError || error instanceof ProviderFailure
-            ? error.code : 'INTERNAL_FAILURE');
-          if (retained) retire(code); else finish(failure(code));
-        }
-      } finally {
-        operation.finishWork();
-        // A successful retained turn keeps the exact slot and elapsed deadline;
-        // legacy retrieval-only callers still release immediately on settlement.
-        if (!retained || operation.retired || !retained.response) {
-          operation.clearTimeout();
-          this.scopedSlot.release(operation);
-        }
-      }
-    })();
-    return Object.freeze({result,cancel:()=>retire('CANCELLED')});
+    void executeScopedTurn(operation, engine, selection, request, {
+      check,
+      configBinding,
+      retire,
+      finish,
+      release: (operation) => this.scopedSlot.release(operation),
+      bindRetained: (retained, lease, detached, config, generation, current) =>
+        bindRetainedRetrieval(
+          retained,
+          lease,
+          detached,
+          request.query,
+          config,
+          generation,
+          current,
+          {
+            sessions: this.retainedSessions,
+            preference: () => this.generationPort?.config(),
+            compatible: (entry, scope, config) => this.historyCompatible(entry, scope, config),
+            clearHistory: (session) => this.clearRetainedHistory(session),
+            sourceRevision: () => this.sourceRevision,
+          },
+        ),
+    });
+    return Object.freeze({ result, cancel: () => retire('CANCELLED') });
   }
   private releaseRetiredScopedRetrieval(): void {
     this.scopedSlot.releaseRetired(this.retirement.running);
@@ -1693,35 +1604,19 @@ export class SearchController {
       !this.basic.hasPending
     )
       return;
-    const job = this.basic.takePending();
-    if (!job) return;
-    if (this.disposed || job.revision !== this.revision || !this.engine) {
-      job.resolve(failure('SUPERSEDED')); return;
-    }
-    if (!this.basic.start(job)) {
-      job.resolve(failure('SUPERSEDED'));
-      return;
-    }
-    let result: ApiResult<SearchResponse>;
-    try {
-      // Public callers must never receive references into immutable engine generations.
-      const response = structuredClone(await this.engine.search(job.request));
-      result = { apiVersion: 1, ok: true, value: response };
-    } catch (error) { result = failure(error instanceof StandaloneError ? error.code : 'INTERNAL_FAILURE'); }
-    if (!this.observeSourceScope() || job.revision !== this.revision || this.disposed) result = failure('SUPERSEDED');
-    else {
-      if (result.ok) this.basic.admitLexicalResult(job.revision, job.request, result.value);
-      this.state = !result.ok ? { phase: 'error', message: result.error, response: null }
-        : { phase: result.value.status === 'failed' ? 'error' : 'results', response: structuredClone(result.value),
-          message: result.value.error ? safeCode(result.value.error)! : result.value.hits.length ? 'Verified at search time; checked again on open.' : 'No matching evidence.' };
-      this.emit();
-    }
-    // Keep the active slot until publication finishes. A callback may have
-    // superseded this result while receiving it.
-    if (!this.observeSourceScope() || job.revision !== this.revision || this.disposed) result = failure('SUPERSEDED');
-    this.basic.finish(job);
-    job.resolve(result);
-    void this.pump();
+    return this.basic.executePending({
+      admitted: (revision) => !this.disposed && revision === this.revision && !!this.engine,
+      search: (request) => this.engine!.search(request),
+      current: (revision) =>
+        this.observeSourceScope() && revision === this.revision && !this.disposed,
+      publish: (state) => {
+        this.state = state;
+        this.emit();
+      },
+      pump: () => {
+        void this.pump();
+      },
+    });
   }
   private port(role: EvidenceRole): RerankPort | undefined {
     return role === 'reranking' ? this.rerankPort : this.generationPort;
