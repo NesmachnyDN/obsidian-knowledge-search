@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { ApiDenseHost } from '../plugin/src/ai/dense-host';
+import { configDigest } from '../plugin/src/ai/disclosure';
+import { asynchronousGate } from './helpers/standalone-fixture';
 import { test } from 'node:test';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -427,6 +429,64 @@ test('D6 storage admission refuses failed prior writer shutdown and cancellation
       assert.equal(f.calls(), before);
     } finally {
       await waiting.host.close();
+    }
+  });
+});
+
+test('dense machine verification retains its exact physical job until stale corpus read drains', async (t) => {
+  await fixture(async (f) => {
+    const { host, rebuild, query } = denseHost(f);
+    const gate = asynchronousGate();
+    const signal = new AbortController().signal;
+    try {
+      assert.equal(
+        (await host.confirm(await host.prepare(rebuild), 'synthetic', token)).status,
+        'ok',
+      );
+      const result = await host.confirm(await host.prepare(query), 'synthetic', token);
+      assert.ok('hits' in result && result.status === 'ok');
+      const before = f.calls();
+      const fence = {
+        digest: configDigest('embedding', f.config),
+        expiresUnixMs: Date.now() + 300000,
+      };
+      const verified = await host.verifyMachineResult(query, fence, result, signal);
+      assert.equal(verified(), true);
+      const original = f.engine.captureDenseCorpus.bind(f.engine);
+      let hold = true;
+      t.mock.method(
+        f.engine,
+        'captureDenseCorpus',
+        async (...args: Parameters<typeof original>) => {
+          const lease = await original(...args);
+          if (hold) {
+            hold = false;
+            gate.enter();
+            await gate.held;
+          }
+          return lease;
+        },
+      );
+      const stale = assert.rejects(
+        host.verifyMachineResult(query, fence, result, signal),
+        /SOURCE_STALE/,
+      );
+      await gate.entered;
+      host.invalidate();
+      assert.equal(verified(), false);
+      await assert.rejects(host.prepare(query), /QUOTA_EXCEEDED/);
+      gate.release();
+      await stale;
+      const fresh = await host.verifyMachineResult(query, fence, result, signal);
+      assert.equal(fresh(), true);
+      assert.equal(verified(), false);
+      assert.equal(f.calls(), before);
+      const next = await host.prepare(query);
+      assert.ok(host.isPreviewCurrent(next));
+      assert.equal(fresh(), false);
+    } finally {
+      gate.release();
+      await host.close();
     }
   });
 });
