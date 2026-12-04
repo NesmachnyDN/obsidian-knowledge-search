@@ -3,48 +3,77 @@ import test from 'node:test';
 import type { SearchController } from '../plugin/src/search/controller';
 import { ChatViewSession } from '../plugin/src/search/chat-view-session';
 
-test('GC-05: close/reopen retires a pending history read and rejects its stale callback', () => {
-  const closed: object[] = [];
-  const controller = {
-    sourceAuthorityRevision: () => 7,
-    sourceAuthorityCurrent: (revision: number) => revision === 7,
-    sourceIdentityCurrent: (revision: number) => revision === 7,
-    status: () => ({ generationId: 'generation' }),
-    openRetainedChatSession: () => ({}),
-    closeRetainedChatSession: (session: object) => closed.push(session),
-    cancelRetainedChatTurn: () => {},
-    readRetainedChatHistory: () => [],
-  } as unknown as SearchController;
-  const presentation = {
-    clearPrior: () => {},
-    resetScope: () => {},
-    clearWork: () => {},
-    clearTranscript: () => {},
-    setPhase: () => {},
-    setSendEnabled: () => {},
-  };
-  const chat = new ChatViewSession(
-    controller,
-    () => 'configured-local-generation',
-    () => 'properties-on',
-    () => true,
-    () => false,
-  );
-
-  chat.pin();
-  chat.state.select({ mode: 'vault-wide' });
-  const { generation } = chat.state.begin();
-  const first = chat.open();
-  chat.readingHistory = true;
-
-  chat.reset(true, presentation);
-  chat.pin();
-  const reopened = chat.open();
-
-  assert.deepEqual(closed, [first]);
-  assert.notEqual(reopened, first);
-  assert.equal(chat.live(generation, first, false), false);
-});
+for (const oldSuccess of [true, false]) {
+  test(`GC-05: delayed verified history (${oldSuccess ? 'success' : 'error'}) cannot publish or retire a reopened session`, async () => {
+    type Result = Awaited<ReturnType<SearchController['readVerifiedRetainedChatHistory']>>;
+    const reads: { session: object; settle: (result: Result) => void }[] = [];
+    const closed: object[] = [];
+    const events: string[] = [];
+    const controller = {
+      sourceAuthorityRevision: () => 7,
+      sourceAuthorityCurrent: (revision: number) => revision === 7,
+      sourceIdentityCurrent: (revision: number) => revision === 7,
+      status: () => ({ generationId: 'generation' }),
+      openRetainedChatSession: () => ({}),
+      closeRetainedChatSession: (session: object) => closed.push(session),
+      cancelRetainedChatTurn: () => {},
+      readRetainedChatHistory: () => [],
+      readVerifiedRetainedChatHistory: (session: object) =>
+        new Promise<Result>((settle) => reads.push({ session, settle })),
+    } as unknown as SearchController;
+    const presentation = {
+      clearPrior: () => {},
+      resetScope: () => {},
+      clearWork: () => {},
+      clearTranscript: () => events.push('transcript'),
+      setPhase: () => {},
+      setSendEnabled: () => {},
+      disposed: () => false,
+      error: () => events.push('error'),
+      render: () => events.push('render'),
+    };
+    const chat = new ChatViewSession(
+      controller,
+      () => 'config',
+      () => 'settings',
+      () => true,
+      () => false,
+    );
+    chat.pin();
+    chat.state.select({ mode: 'vault-wide' });
+    const { generation } = chat.state.begin();
+    const first = chat.open();
+    const old = chat.refreshHistory(generation, first, 'old', new Set(), presentation);
+    assert.equal(chat.readingHistory, true);
+    assert.equal(reads[0]!.session, first);
+    chat.reset(true, presentation);
+    chat.pin();
+    chat.state.select({ mode: 'vault-wide' });
+    const nextGeneration = chat.state.begin().generation;
+    const reopened = chat.open();
+    const next = chat.refreshHistory(nextGeneration, reopened, 'new', new Set(), presentation);
+    assert.equal(reads[1]!.session, reopened);
+    assert.deepEqual(closed, [first]);
+    assert.notEqual(reopened, first);
+    events.length = 0;
+    reads[0]!.settle(
+      oldSuccess
+        ? { apiVersion: 1, ok: true, value: [] }
+        : { apiVersion: 1, ok: false, error: 'CANCELLED' },
+    );
+    await old;
+    assert.deepEqual(events, []);
+    assert.equal(chat.currentSession, reopened);
+    assert.equal(chat.readingHistory, true);
+    assert.deepEqual(closed, [first]);
+    assert.equal(chat.live(generation, first, false), false);
+    reads[1]!.settle({ apiVersion: 1, ok: true, value: [] });
+    await next;
+    assert.deepEqual(events, ['transcript', 'render']);
+    assert.equal(chat.readingHistory, false);
+    assert.equal(chat.currentSession, reopened);
+  });
+}
 
 test('GC-05: a settled old retrieval cannot read or publish into a reopened view', async () => {
   type Turn = ReturnType<SearchController['startRetainedChatTurn']>;

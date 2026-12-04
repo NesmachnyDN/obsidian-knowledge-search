@@ -72,6 +72,7 @@ export class ChatViewSession {
       | 'closeRetainedChatSession'
       | 'cancelRetainedChatTurn'
       | 'readRetainedChatHistory'
+      | 'readVerifiedRetainedChatHistory'
       | 'startRetainedChatTurn'
       | 'readRetainedChatTurn'
     >,
@@ -190,6 +191,28 @@ export class ChatViewSession {
   }
   setCoverage(id: string, coverage: string): void {
     if (coverage) this.coverage.set(id, coverage);
+  }
+  async refreshHistory(
+    generation: number,
+    session: RetainedChatSessionOwner,
+    coverage: string,
+    priorIds: ReadonlySet<string>,
+    presentation: Presentation & { disposed(): boolean; error(code: string): void; render(): void },
+  ): Promise<void> {
+    this.reading = true;
+    const verified = await this.controller.readVerifiedRetainedChatHistory(session);
+    if (!this.live(generation, session, presentation.disposed())) return;
+    this.reading = false;
+    if (!verified.ok) {
+      this.rejectHistory(presentation);
+      this.retireTurn(presentation);
+      presentation.error(verified.error);
+      return;
+    }
+    this.replaceHistory(verified.value, presentation);
+    const latest = this.projectedHistory.filter((turn) => !priorIds.has(turn.id));
+    if (latest.length === 1) this.setCoverage(latest[0]!.id, coverage);
+    presentation.render();
   }
   reconcileHistory(presentation: Presentation): boolean {
     if (!this.session || !this.history.length) return true;

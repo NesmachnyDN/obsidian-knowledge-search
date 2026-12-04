@@ -495,20 +495,12 @@ export class ChatView extends ItemView {
     coverage: string,
     priorIds: ReadonlySet<string>,
   ): Promise<void> {
-    this.chat.readingHistory = true;
-    const verified = await this.controller.readVerifiedRetainedChatHistory(session);
-    if (!this.live(generation, session)) return;
-    this.chat.readingHistory = false;
-    if (!verified.ok) {
-      this.chat.rejectHistory(this.presentation());
-      this.retireTurn();
-      this.tellError(verified.error);
-      return;
-    }
-    this.chat.replaceHistory(verified.value, this.presentation());
-    const latest = this.chat.projectedHistory.filter((turn) => !priorIds.has(turn.id));
-    if (latest.length === 1) this.chat.setCoverage(latest[0]!.id, coverage);
-    this.renderHistory(session);
+    await this.chat.refreshHistory(generation, session, coverage, priorIds, {
+      ...this.presentation(),
+      disposed: () => this.disposed,
+      error: (code) => this.tellError(code),
+      render: () => this.renderHistory(session),
+    });
   }
   private renderHistory(session: RetainedChatSessionOwner): void {
     const root = this.transcript!;
