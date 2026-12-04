@@ -1,4 +1,3 @@
-import { setImmediate } from 'node:timers';
 import {
   BOUNDS,
   PROTOCOL,
@@ -18,7 +17,6 @@ import type { AttachmentPort } from './attachment-port';
 import type { AttachmentAuthority } from './attachment-extraction';
 import {
   collectAttachmentCards,
-  filterAttachmentCards,
   verifyAttachmentCard,
   type AttachmentCardRef,
   type AttachmentLinkResolver,
@@ -58,12 +56,6 @@ import {
 } from './graph-lifecycle';
 import { parseGraphQuery } from './graph-expansion';
 import {
-  collectLexicalCandidates,
-  orderLexicalCandidates,
-  prepareLexicalQuery,
-  prepareLexicalSelection,
-} from './lexical-candidates';
-import {
   graphDeadline,
   materializeGraph,
   verifyRetainedGraph,
@@ -72,7 +64,6 @@ import {
   type LocalGraphResult,
 } from './graph-retrieval';
 import { loadedStatus, projectEngineState } from './engine-state';
-import { lexicalCompletion, projectLexicalResponse, searchInventoryDrift } from './search-response';
 import {
   ReconciliationInventory,
   auditExistingSources,
@@ -84,8 +75,9 @@ import {
   GenerationReconciliationState,
   type ActiveGeneration,
 } from './generation-reconciliation-state';
-import { collectVerifiedEvidence, finalizeEvidenceHits } from './search-evidence';
 import { captureDenseCorpus as captureDenseCorpusLease } from './dense-corpus';
+import { LocalReadSettlementOwner } from './local-read-settlement';
+import { executeLexicalQuery } from './lexical-query-execution';
 
 export type {
   AttachmentCoverage,
@@ -95,13 +87,6 @@ export type {
 } from './engine-contracts';
 import type { EngineState, SelectedCorpus, ChatScopeLease } from './engine-contracts';
 
-// Query-driven bounded audit; no recurring timer or hidden background scanner.
-// Every search checks the complete path catalog and lstat-based version hints.
-// Returned evidence is always rehashed from the live original, so a stale hit is
-// never published. A slower full-content audit remains as the independent missed-
-// event recovery path for pathological same-metadata changes. It remains
-// query-driven at the accepted 30-second freshness interval; there is no timer.
-const SOURCE_FULL_AUDIT_INTERVAL_MS = 30_000;
 const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 export class StandaloneEngine {
@@ -118,10 +103,7 @@ export class StandaloneEngine {
   };
   private work: Promise<void> | null = null;
   // One shared physical slot for parser-backed local policy/graph operations.
-  private localRead: Promise<unknown> | null = null;
-  // Callback-bearing policy operations also own logical publication until
-  // their final callback and callback-free settlement fence have completed.
-  private localSettlement: Promise<unknown> | null = null;
+  private readonly localReads = new LocalReadSettlementOwner();
   private graphMapping: GraphMapping | null = null;
   private graphRevision = 0;
   private graphCache: GraphProjection | null = null;
@@ -332,8 +314,7 @@ export class StandaloneEngine {
       this.stopped ||
       this.paused ||
       this.work ||
-      this.localRead ||
-      this.localSettlement
+      this.localReads.busy()
     )
       return;
     // Publish the reservation before run() can enter any source callback.
@@ -362,7 +343,8 @@ export class StandaloneEngine {
       // run between the last inspection of reservations and returning idle.
       this.scopeCurrent();
       this.schedulePendingLocalWork();
-      const pending = this.work ?? this.localRead ?? this.localSettlement;
+      const { physical, logical } = this.localReads.state();
+      const pending = this.work ?? physical ?? logical;
       if (!pending) return;
       await pending.catch(() => {});
     }
@@ -372,19 +354,8 @@ export class StandaloneEngine {
    * invoking a port between that test and the promise assignments. */
   private localAdmissionBusy(): boolean {
     return (
-      this.stopped ||
-      !this.initialized ||
-      this.paused ||
-      !!(this.work || this.localRead || this.localSettlement)
+      this.stopped || !this.initialized || this.paused || !!this.work || this.localReads.busy()
     );
-  }
-  /** A logical denial does not release an outstanding physical operation. */
-  private releaseLocalRead(physical: Promise<unknown>): void {
-    const live = this.scopeCurrent();
-    if (this.localRead !== physical) return;
-    this.localRead = null;
-    if (live && !this.stopped && !this.paused && this.reconciliation.hasPendingWork)
-      this.schedule();
   }
   /** Separate physical drain from callback-bearing logical publication.
    * A callback may reenter synchronously or queue a revocation microtask.
@@ -399,47 +370,17 @@ export class StandaloneEngine {
     confirm: (value: T) => void,
     normalize: (error: unknown) => unknown,
   ): Promise<T> {
-    this.localRead = physical;
-    const drain = () => this.releaseLocalRead(physical);
-    void physical.then(drain, drain);
-    const logical = new Promise<T>((resolve, reject) => {
-      const finish = (settled: { value: T } | { error: unknown }) => {
-        // A task boundary drains the callback's entire queued microtask
-        // chain, not just its first microtask, before terminal publication.
-        setImmediate(() => {
-          try {
-            if ('error' in settled) reject(normalize(settled.error));
-            else {
-              observePublication(settled.value);
-              // Linearization cut: only local state, intrinsic signal reads,
-              // and the already-bound budget are allowed after observation.
-              confirm(settled.value);
-              resolve(settled.value);
-            }
-          } catch (error) {
-            reject(normalize(error));
-          } finally {
-            if (this.localSettlement === logical) this.localSettlement = null;
-            // Do not call another host port between the terminal fence and
-            // publication. Schedule pending work only after direct settlement.
-            queueMicrotask(() => this.schedulePendingLocalWork());
-          }
-        });
-      };
-      void outcome.then(
-        (value) => {
-          try {
-            prepare(value);
-            finish({ value });
-          } catch (error) {
-            finish({ error });
-          }
-        },
-        (error) => finish({ error }),
-      );
-    });
-    this.localSettlement = logical;
-    return logical;
+    return this.localReads.settle(
+      physical,
+      outcome,
+      prepare,
+      observePublication,
+      confirm,
+      normalize,
+      () => this.scopeCurrent(),
+      () => this.scheduleAfterPhysicalRelease(),
+      () => this.schedulePendingLocalWork(),
+    );
   }
   /** Observe the source owner on every exceptional exit, then classify
    * using the same lifecycle seals and terminal budget as success. A live
@@ -452,6 +393,16 @@ export class StandaloneEngine {
   ): unknown {
     if (!this.scopeCurrent() || !localLive()) return revoked();
     return terminal() ?? error;
+  }
+  private reserveLocalRead(physical: Promise<unknown>): void {
+    this.localReads.reserve(
+      physical,
+      () => this.scopeCurrent(),
+      () => this.scheduleAfterPhysicalRelease(),
+    );
+  }
+  private scheduleAfterPhysicalRelease(): void {
+    if (!this.stopped && !this.paused && this.reconciliation.hasPendingWork) this.schedule();
   }
   private schedulePendingLocalWork(): void {
     if (this.scopeCurrent() && !this.stopped && !this.paused && this.reconciliation.hasPendingWork)
@@ -744,7 +695,7 @@ export class StandaloneEngine {
     const observe = () => {
       this.scopeCurrent();
     };
-    return Promise.allSettled([this.localRead, this.localSettlement]).then(observe, observe);
+    return this.localReads.drain().then(observe, observe);
   }
   /** Explicit internal host configuration. Invalid or null input revokes the
    * prior graph; ordinary lexical search is unchanged. */
@@ -823,7 +774,7 @@ export class StandaloneEngine {
     check();
     const read = async (): Promise<T> => {
       check();
-      if (this.localRead || this.localSettlement) throw new StandaloneError('GRAPH_BUSY');
+      if (this.localReads.busy()) throw new StandaloneError('GRAPH_BUSY');
       // check() may execute a host/store callback, including on its last
       // observation. Recheck local lifecycle after it and claim without a port.
       if (
@@ -914,9 +865,7 @@ export class StandaloneEngine {
           throw error;
         }
       });
-      this.localRead = physical;
-      const release = () => this.releaseLocalRead(physical);
-      void physical.then(release, release);
+      this.reserveLocalRead(physical);
       try {
         const result = await (deadline ? deadline.wait(physical) : physical);
         check();
@@ -1470,176 +1419,47 @@ export class StandaloneEngine {
       },
     };
   }
-  async search(input: unknown): Promise<SearchResponse> {
-    this.scopeCurrent();
-    validateRequest(input);
-    const req: SearchRequest = input.range ? structuredClone(input) : input;
-    const range = req.range;
-    const captured = this.reconciliation.capture();
-    const rangeRevision = captured.revision;
-    const gen = captured.generation; // Pin ALL response fields to this immutable snapshot.
-    const response = (
-      status: SearchResponse['status'],
-      error: string | null,
-      hits: EvidenceHit[],
-      stale: number,
-      snapshot: IndexGeneration | SegmentedGeneration | null = gen,
-    ): SearchResponse => projectLexicalResponse(req, status, error, hits, stale, snapshot);
-    // Snapshot pinning is valid for an ordinary A->B publication, but an
-    // unauthenticated CURRENT or unload irrevocably revokes ALL in-flight hits.
-    // Recheck after asynchronous reads and immediately before returning evidence.
-    const visibilityFailure = (): string | null =>
-      !this.scopeCurrent()
-        ? 'SEARCH_SCOPE_INVALID'
-        : this.stopped
-          ? 'LIFECYCLE_INVALID'
-          : this.publicationUncertain()
-            ? 'INDEX_PUBLICATION_UNCERTAIN'
-            : this.generation === null
-              ? (this.state.error ?? 'INDEX_UNAVAILABLE')
-              : null;
-    const denied = (reason: string): SearchResponse => response('failed', reason, [], 0, null);
-    if (!this.scopeCurrent()) return denied('SEARCH_SCOPE_INVALID');
-    if (this.stopped) return denied('LIFECYCLE_INVALID');
-    if (req.requestedMode !== 'lexical') return response('failed', 'CAPABILITY_UNAVAILABLE', [], 0);
-    if (!gen) return denied(this.state.error ?? 'INDEX_UNAVAILABLE');
-    if (!this.attachments && req.scope?.some((path) => !validPath(path)))
-      return denied('INVALID_REQUEST');
-    const unavailableFormats =
-      !this.attachments && req.formats?.some((format) => format !== 'markdown');
-    if (unavailableFormats && !req.formats?.includes('markdown'))
-      return denied('CAPABILITY_UNAVAILABLE');
+  search(input: unknown): Promise<SearchResponse> {
     try {
-      // Events alone are insufficient. Every search validates the bounded path
-      // list AND cheap filesystem version hints, including when there are no
-      // lexical candidates. Drift is reconciled immediately; a much less frequent
-      // full-content audit independently recovers pathological missed events while
-      // live hit hashing below keeps stale evidence from ever being published.
-      const paths = await this.provider.list();
-      this.requireScope();
-      const hints = await this.provider.versionHints(paths);
-      this.requireScope();
-      const drift = searchInventoryDrift(
-        gen.documents,
-        this.reconciliation.unavailableAttachments,
-        paths,
-        hints,
-        this.reconciliation.versionHints,
-      );
-      const age = this.now() - this.reconciliation.verifiedAt;
-      const due = age < 0 || age >= SOURCE_FULL_AUDIT_INTERVAL_MS;
-      if ((drift || due) && !this.stopped && !this.paused && !this.work) this.reconcile();
-      if (range) {
-        const selected = gen.documents.find((doc) => doc.sourceId === range.sourceId);
-        if (!selected || selected.sha256 !== range.sourceSha256 || !paths.includes(range.sourceId))
-          throw new StandaloneError('SOURCE_STALE');
-        this.requireScope();
-        const bytes = await this.provider.read(range.sourceId);
-        this.requireScope();
-        verifyOriginalRange(range, bytes);
-        if (this.revision !== rangeRevision || this.generation !== gen)
-          throw new StandaloneError('SOURCE_STALE');
-      }
-      // Protocol-v2 default is unchanged ranked terms. The explicit literal mode
-      // checks original physical source lines, not query tokens or heading context.
-      const query = prepareLexicalQuery(req);
-      const selection = prepareLexicalSelection(req);
-      const { scope, folderAllows, predicates } = selection;
-      const nativeCurrent = () =>
-        this.scopeCurrent() && !this.stopped && this.reconciliation.isCurrent(gen, rangeRevision);
-      const nativeAuthority: AttachmentAuthority = {
-        current: nativeCurrent,
-        allows: (path) =>
-          nativeCurrent() && (!this.hardSearchScope || this.hardSearchScope.allows(path)),
-      };
-      const cardIndex =
-        this.attachments && this.resolveAttachmentLink && !range && nativeCurrent()
-          ? collectAttachmentCards(
-              gen.documents,
-              this.resolveAttachmentLink,
-              (path) => nativeAuthority.allows(path) && folderAllows(path),
-              scope,
-            )
-          : new Map();
-      const cardFilter = predicates.length > 0 || req.metadata !== undefined;
-      const admittedAttachment = (sourceId: string) =>
-        !cardFilter ||
-        filterAttachmentCards(cardIndex.get(sourceId) ?? [], predicates, req.metadata).length > 0;
-      const { candidates, segmented: segmentedDocs } = collectLexicalCandidates({
-        documents: gen.documents,
-        metadata: req.metadata,
-        range,
-        query,
-        selection,
-        attachmentsEnabled: !!this.attachments,
-        attachmentAdmitted: admittedAttachment,
-      });
-      if (segmentedDocs.length) {
-        if (!this.segmentedStore) throw new StandaloneError('INDEX_INCOMPATIBLE');
-        const materialized = await this.segmentedStore.candidates(segmentedDocs, {
-          literal: query.literal,
-          needle: query.needle,
-          tokens: query.tokens,
-          mandatoryIds: query.mandatoryIds,
-          limit: Math.min(BOUNDS.limit * 8, BOUNDS.practicalSources + req.limit),
-        });
-        this.requireScope();
-        for (const row of materialized) candidates.push(row);
-      }
-      orderLexicalCandidates(candidates);
-      const { hits, stale, nativeVerified } = await collectVerifiedEvidence({
-        candidates,
-        documents: gen.documents,
+      this.scopeCurrent();
+      validateRequest(input);
+      const req: SearchRequest = input.range ? structuredClone(input) : input;
+      const captured = this.reconciliation.capture();
+      const visibilityFailure = (): string | null =>
+        !this.scopeCurrent()
+          ? 'SEARCH_SCOPE_INVALID'
+          : this.stopped
+            ? 'LIFECYCLE_INVALID'
+            : this.publicationUncertain()
+              ? 'INDEX_PUBLICATION_UNCERTAIN'
+              : this.generation === null
+                ? (this.state.error ?? 'INDEX_UNAVAILABLE')
+                : null;
+      return executeLexicalQuery(req, captured, {
         provider: this.provider,
         attachments: this.attachments,
         resolveAttachmentLink: this.resolveAttachmentLink,
-        authority: nativeAuthority,
-        current: nativeCurrent,
-        requireCurrent: () => this.requireScope(),
-        generationId: gen.generationId,
-        request: req,
-        range,
-        predicates,
-        cardFilter,
-        cardIndex,
+        segmentedStore: () => this.segmentedStore,
+        hardAllows: (path) => !this.hardSearchScope || this.hardSearchScope.allows(path),
+        requireScope: () => this.requireScope(),
+        sourceScopeCurrent: () => this.scopeCurrent(),
+        stopped: () => this.stopped,
+        current: () => this.scopeCurrent() && !this.stopped,
+        visibleFailure: visibilityFailure,
+        snapshotCurrent: () =>
+          this.reconciliation.isCurrent(captured.generation, captured.revision),
+        generationIdentityCurrent: () => this.generation === captured.generation,
+        unavailableAttachments: () => this.reconciliation.unavailableAttachments,
+        previousHints: () => this.reconciliation.versionHints,
+        verifiedAt: () => this.reconciliation.verifiedAt,
+        now: () => this.now(),
+        state: () => this.state,
+        busy: () => this.work !== null,
+        requestReconcile: () => this.reconcile(),
+        canReconcile: () => !this.stopped && !this.paused && !this.work,
       });
-      if (range) {
-        // Even a zero-hit answer must authenticate the selected source before publication.
-        this.requireScope();
-        const currentPaths = await this.provider.list();
-        this.requireScope();
-        const bytes = await this.provider.read(range.sourceId);
-        this.requireScope();
-        verifyOriginalRange(range, bytes);
-        if (
-          !currentPaths.includes(range.sourceId) ||
-          stale ||
-          this.revision !== rangeRevision ||
-          this.generation !== gen
-        )
-          throw new StandaloneError('SOURCE_STALE');
-      }
-      finalizeEvidenceHits(hits, nativeVerified && !nativeCurrent());
-      // A missed event never defeats live hash suppression; queue reconciliation for recovery.
-      if (stale && !this.stopped && !this.paused && !this.work) this.reconcile();
-      const revoked = visibilityFailure();
-      if (revoked) return denied(revoked);
-      const switched = this.generation !== gen;
-      const outcome = lexicalCompletion({
-        unavailableFormats,
-        drift,
-        due,
-        switched,
-        status: this.state.status,
-        busy: this.work !== null,
-        stale,
-        error: this.state.error,
-      });
-      return response(outcome.status, outcome.error, hits, stale);
     } catch (error) {
-      if (!this.stopped && !this.paused && !this.work) this.reconcile();
-      const revoked = visibilityFailure();
-      return revoked ? denied(revoked) : response('failed', code(error), [], 0);
+      return Promise.reject(error);
     }
   }
   /** Local Basic navigation only. Reauthenticate the pinned extracted block,
@@ -1764,8 +1584,10 @@ export class StandaloneEngine {
       this.scopeCurrent();
       if (this.work) await this.work;
       this.scopeCurrent();
-      if (this.localRead) await this.localRead.catch(() => {});
-      if (this.localSettlement) await this.localSettlement.catch(() => {});
+      const physical = this.localReads.state().physical;
+      if (physical) await physical.catch(() => {});
+      const logical = this.localReads.state().logical;
+      if (logical) await logical.catch(() => {});
       this.scopeCurrent();
       this.recordState('unavailable', 'LIFECYCLE_INVALID');
     } finally {

@@ -1631,7 +1631,7 @@ test('06UX-INDEX.1 active storm, rename and delete retain dirty work in bounded 
                 assert.equal(owner.signal.aborted, mode !== 'before');
                 assert.equal(c.graphSnapshot(), null);
                 if (route === 'graph') {
-                  assert.ok(e.localRead);
+                  assert.ok(e.localReads.physical);
                   await assert.rejects(
                     e.retrieveLocalGraph(graph(), new AbortController().signal),
                     /GRAPH_BUSY/,
@@ -1665,7 +1665,7 @@ test('06UX-INDEX.1 active storm, rename and delete retain dirty work in bounded 
                 assert.equal(attempts, 1);
                 gate.release();
                 await e.whenIdle();
-                await until(() => (route === 'graph' ? !e.localRead : !c.scopedRetrieval));
+                await until(() => !(route === 'graph' ? e.localReads.physical : c.scopedRetrieval));
                 assert.equal(c.graphSnapshot(), null);
                 if (mode !== 'normal') {
                   assert.ok(c.retirement.obligations.includes(pin));
@@ -1991,7 +1991,7 @@ test('06UX-INDEX.1 active storm, rename and delete retain dirty work in bounded 
               g.release();
               await f.engine.whenIdle();
               await until(() =>
-                route === 'graph' ? !(f.engine as any).localRead : !c.scopedRetrieval,
+                route === 'graph' ? !(f.engine as any).localReads.physical : !c.scopedRetrieval,
               );
               assert.ok(c.retirement.obligations.includes(pin));
               c.dispose();
