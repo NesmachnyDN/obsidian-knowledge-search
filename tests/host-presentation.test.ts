@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { HostPresentation } from '../plugin/src/search/host-presentation';
+import { openPinnedHostChat } from '../plugin/src/search/host-chat-opening';
+import type { ScopeSelector } from '../plugin/src/standalone/chat-scope';
 
 type Leaf = {
   view: unknown;
@@ -147,4 +149,51 @@ test('chat rechecks the exact editor pin after layout and omits reveal if apply 
     true,
   );
   assert.deepEqual(f.revealed, []);
+});
+
+test('GC-02 superseded editor capture cannot apply a stale chat scope after bytes settle', async () => {
+  const f = fixture();
+  const chat = { kind: 'chat' };
+  const leaf: Leaf = { view: chat, setViewState: async () => assert.fail('already mounted') };
+  f.leaves.set('chat', [leaf]);
+  const file = { path: 'fixture.md' };
+  const text = '# Synthetic\n';
+  const editor = { getValue: () => text, listSelections: () => [] };
+  const view = { file, editor };
+  const waiting = deferred();
+  let reads = 0;
+  const reader = {
+    read: async () => {
+      reads++;
+      await waiting.promise;
+      return Buffer.from(text);
+    },
+  };
+  const applied: ScopeSelector[] = [];
+  const host = {
+    presentation: f.presentation,
+    sourceRevision: () => 1,
+    sourceCurrent: (revision: number) => revision === 1,
+    unloaded: () => false,
+    settingsChanging: () => false,
+    reader: () => reader,
+    activeView: () => view as never,
+    isFile: (value: unknown): value is typeof file => value === file,
+    fileAt: () => file,
+    pathAllowed: () => true,
+    chatType: 'chat',
+    isChatView: (value: unknown): value is typeof chat => value === chat,
+    applyScope: (_view: typeof chat, scope: ScopeSelector) => {
+      applied.push(scope);
+    },
+  };
+  const stale = openPinnedHostChat('active-note', host);
+  assert.equal(reads, 1);
+  const fresh = openPinnedHostChat('active-note', host);
+  assert.equal(reads, 2);
+  waiting.resolve();
+  await assert.rejects(stale, { message: 'SOURCE_CHANGED' });
+  await fresh;
+  assert.deepEqual(applied, [{ mode: 'selected', kind: 'active-note', sourceId: file.path }]);
+  assert.deepEqual(f.revealed, [leaf]);
 });

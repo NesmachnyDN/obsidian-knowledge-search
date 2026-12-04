@@ -7,27 +7,13 @@ import {
   type GenerationPolicyHostState,
 } from './ai/generation-policy-host';
 import { GenerationCredentialAuthority } from './ai/generation-credential';
-import { GenerationPolicyGate, type ProcessingPolicyInput } from './ai/generation-policy';
-import {
-  constructPolicyHostState,
-  policyHostSelected,
-  type PolicyHostConfiguration,
-  type PolicyHostRuntime,
-} from './ai/host-policy-input';
+import { GenerationPolicyGate } from './ai/generation-policy';
+import { policyHostSelected } from './ai/host-policy-input';
 import { NewMaterialTracker } from './ai/new-material-tracker';
 import { NativeLifecycleHost } from './search/native-lifecycle-host';
 import { InitialBaselineModal, baselineNotice } from './ai/native-baseline-modal';
-import {
-  decideEffectivePolicy,
-  validEffectivePolicyConfig,
-  type EffectivePolicyConfig,
-  type EffectivePolicyDecision,
-} from './ai/effective-policy';
-import {
-  decideNewMaterialMarking,
-  type NewMaterialRuleConfig,
-  type NewMaterialDecision,
-} from './ai/new-material-policy';
+import { type EffectivePolicyConfig, type EffectivePolicyDecision } from './ai/effective-policy';
+import { type NewMaterialRuleConfig, type NewMaterialDecision } from './ai/new-material-policy';
 import { DenseMachine } from './ai/dense-machine';
 import { DenseUiController } from './ai/dense-ui-controller';
 import { ApiDenseHost } from './ai/dense-host';
@@ -70,12 +56,20 @@ import { SearchSettingsTab } from './search/settings-tab';
 import { SearchView, SEARCH_VIEW } from './search/view';
 import { ChatView, CHAT_VIEW } from './search/chat-view';
 import { ChatSettingsModal } from './search/chat-settings-modal';
-import { editorChatScope } from './search/chat-native-scope';
+import { openPinnedHostChat } from './search/host-chat-opening';
+import {
+  readHostPolicyState,
+  verifyHostAiEvidence,
+  previewHostNewMaterial,
+  previewHostEffectivePolicy,
+  type PolicyReadPort,
+  type HostPolicyInput,
+} from './search/host-policy-reads';
 import * as hostPresentation from './search/host-presentation';
 import { settingsLocale } from './search/settings-i18n';
 import { registerCoreCommands, registerAdvancedCommands } from './search/host-commands';
 import { nativeSourceObligations, registerNativeSourceEvents } from './search/host-source-events';
-import { verifySpan, type SourceNavigator } from './search/navigation';
+import type { SourceNavigator } from './search/navigation';
 import { SettingsLifecycleQueue } from './search/settings-lifecycle-queue';
 import { enqueueSettingsTransaction } from './search/settings-transaction';
 import { persistQueuedSettings } from './search/settings-persistence';
@@ -253,34 +247,8 @@ export default class SyntheticEvidencePlugin extends Plugin {
     (input) => this.denseHost?.resolvedPolicyScope(input) ?? null,
     this.nativeLifecycle.observer,
   );
-  private policyHostState(
-    input: Pick<
-      ProcessingPolicyInput<'generation' | 'reranking' | 'embedding'>,
-      'role' | 'scopeId' | 'scopeSources' | 'sources'
-    >,
-  ): GenerationPolicyHostState | null {
-    const preference = this.settings.ai[input.role];
-    const reader = this.sourceReader;
-    const configuration: PolicyHostConfiguration = {
-      preference,
-      markingRules: () => this.settings.markingRules,
-      effectivePolicy: () => this.settings.effectivePolicy,
-    };
-    const runtime: PolicyHostRuntime = {
-      unloaded: this.unloaded,
-      settingsChanging: this.denseSettingsChanging,
-      sourceRootId: reader?.rootId,
-      currentScopeId: () => this.currentNativeScopeId(),
-      sourceAuthorityRevision: () => this.searchController.sourceAuthorityRevision(),
-      trustedFilesystem: () => {
-        const adapter = this.app.vault.adapter;
-        return (
-          adapter instanceof FileSystemAdapter && !!reader?.matchesRootPath(adapter.getBasePath())
-        );
-      },
-      pathAllowed: (sourceId) => this.nativePathAllowed(sourceId),
-    };
-    return constructPolicyHostState(input, configuration, runtime);
+  private policyHostState(input: HostPolicyInput): GenerationPolicyHostState | null {
+    return readHostPolicyState(input, this.policyReadPort());
   }
   readonly searchController: SearchController = new SearchController(
     async (hit, authority) => {
@@ -334,25 +302,8 @@ export default class SyntheticEvidencePlugin extends Plugin {
       }
     });
   }
-  private async verifyAiEvidence(hit: EvidenceHit): Promise<void> {
-    if (
-      this.unloaded ||
-      this.settings.attachments?.enabled ||
-      !this.nativePathAllowed(hit.sourceId)
-    )
-      throw new StandaloneError('SOURCE_REJECTED');
-    const reader = this.sourceReader,
-      file = this.app.vault.getAbstractFileByPath(hit.sourceId);
-    if (!reader || !(file instanceof TFile) || file.path !== hit.sourceId)
-      throw new StandaloneError('SOURCE_REJECTED');
-    verifySpan(hit, await reader.read(hit.sourceId));
-    if (
-      this.unloaded ||
-      this.sourceReader !== reader ||
-      this.app.vault.getAbstractFileByPath(hit.sourceId) !== file ||
-      !this.nativePathAllowed(hit.sourceId)
-    )
-      throw new StandaloneError('SOURCE_CHANGED');
+  private verifyAiEvidence(hit: EvidenceHit): Promise<void> {
+    return verifyHostAiEvidence(hit, this.policyReadPort());
   }
   readonly api = new StandaloneApi(this.searchController);
   private loaded = false;
@@ -542,164 +493,52 @@ export default class SyntheticEvidencePlugin extends Plugin {
       }
     });
   }
-  /** Explicit, read-only active-note preview, never an admission or a writer. */
-  private async previewNewMaterial(config: NewMaterialRuleConfig): Promise<NewMaterialDecision> {
-    // Revocable engine preview requires an independent host operation
-    // authority; the legacy callback-only host cannot provide it (#78/#79).
-    if (!this.legacySourceRouteAdmitted()) throw new StandaloneError('SOURCE_REJECTED');
-    const engine = this.standalone,
-      reader = this.sourceReader,
-      file = this.app.workspace.getActiveFile();
-    if (
-      !engine ||
-      !reader ||
-      !(file instanceof TFile) ||
-      this.unloaded ||
-      this.denseSettingsChanging
-    )
-      throw new StandaloneError('SOURCE_REJECTED');
-    const path = file.path,
-      revision = this.searchController.sourceAuthorityRevision();
-    if (this.settings.effectivePolicy) throw new StandaloneError('SOURCE_REJECTED');
-    const lifecycle = this.markingTracker.state(path, file);
-    const current = () =>
-      !this.unloaded &&
-      !this.denseSettingsChanging &&
-      this.standalone === engine &&
-      this.sourceReader === reader &&
-      this.searchController.sourceAuthorityCurrent(revision) &&
-      this.app.workspace.getActiveFile() === file &&
-      file.path === path &&
-      this.app.vault.getAbstractFileByPath(path) === file &&
-      this.markingTracker.state(path, file) === lifecycle;
-    if (!current()) throw new StandaloneError('SOURCE_CHANGED');
-    const proof = await engine.previewPolicyMetadata(path, current);
-    if (!current()) throw new StandaloneError('SOURCE_CHANGED');
-    return decideNewMaterialMarking(config, {
-      sourceId: path,
-      sha256: proof.sha256,
-      rootId: reader.rootId,
-      proof,
-      lifecycle: { state: lifecycle, sourceId: path, sha256: proof.sha256, rootId: reader.rootId },
-      provenance: null,
-    });
+  private policyReadPort(): PolicyReadPort<TFile> {
+    return {
+      reader: () => this.sourceReader,
+      engine: () => this.standalone,
+      activeFile: () => this.app.workspace.getActiveFile(),
+      fileAt: (path) => this.app.vault.getAbstractFileByPath(path),
+      adapter: () => this.app.vault.adapter,
+      isFile: (value): value is TFile => value instanceof TFile,
+      isAdapter: (value): value is FileSystemAdapter => value instanceof FileSystemAdapter,
+      unloaded: () => this.unloaded,
+      settingsChanging: () => this.denseSettingsChanging,
+      settings: () => this.settings,
+      pathAllowed: (path) => this.nativePathAllowed(path),
+      scopeId: () => this.currentNativeScopeId(),
+      sourceRevision: () => this.searchController.sourceAuthorityRevision(),
+      sourceCurrent: (revision) => this.searchController.sourceAuthorityCurrent(revision),
+      beginPreview: () => this.searchController.beginLocalPolicyPreview(),
+      markingState: (path, file) => this.markingTracker.state(path, file),
+    };
   }
-  /** Prospective local decision over one current original; no admission or lifecycle registration. */
-  private async previewEffectivePolicy(
-    config: EffectivePolicyConfig,
-  ): Promise<EffectivePolicyDecision> {
-    const engine = this.standalone,
-      reader = this.sourceReader,
-      file = this.app.workspace.getActiveFile(),
-      adapter = this.app.vault.adapter;
-    if (
-      !engine ||
-      !reader ||
-      !(file instanceof TFile) ||
-      !(adapter instanceof FileSystemAdapter) ||
-      this.unloaded ||
-      this.denseSettingsChanging
-    )
-      throw new StandaloneError('SOURCE_REJECTED');
-    const path = file.path,
-      root = adapter.getBasePath();
-    if (
-      !validEffectivePolicyConfig(config) ||
-      !this.nativePathAllowed(path) ||
-      this.currentNativeScopeId() !== reader.rootId
-    )
-      throw new StandaloneError('SOURCE_REJECTED');
-    const snapshot = structuredClone(config),
-      operation = this.searchController.beginLocalPolicyPreview();
-    const current = () =>
-      operation.current() &&
-      !this.unloaded &&
-      !this.denseSettingsChanging &&
-      this.standalone === engine &&
-      this.sourceReader === reader &&
-      this.app.vault.adapter === adapter &&
-      adapter.getBasePath() === root &&
-      reader.matchesRootPath(root) &&
-      this.app.workspace.getActiveFile() === file &&
-      file.path === path &&
-      this.app.vault.getAbstractFileByPath(path) === file &&
-      this.nativePathAllowed(path) &&
-      operation.current();
-    try {
-      if (!current()) throw new StandaloneError('SOURCE_CHANGED');
-      const proof = await engine.previewPolicyMetadata(path, current, true, operation.signal);
-      if (!current()) throw new StandaloneError('SOURCE_CHANGED');
-      return decideEffectivePolicy(snapshot, {
-        sourceId: path,
-        sha256: proof.sha256,
-        rootId: reader.rootId,
-        proof,
-        origin: null,
-      });
-    } finally {
-      operation.release();
-    }
+  private previewNewMaterial(config: NewMaterialRuleConfig): Promise<NewMaterialDecision> {
+    return previewHostNewMaterial(config, () => this.policyReadPort());
+  }
+  private previewEffectivePolicy(config: EffectivePolicyConfig): Promise<EffectivePolicyDecision> {
+    return previewHostEffectivePolicy(config, this.policyReadPort());
   }
   async openSearch(): Promise<void> {
     await this.presentation.openSearch(SEARCH_VIEW);
   }
   /** Explicit editor capture is pinned before opening the chat leaf. */
-  async openChat(kind?: 'active-note' | 'editor-selection'): Promise<void> {
-    const presentation = this.presentation;
-    const fence = presentation.beginChat();
-    const revision = this.searchController.sourceAuthorityRevision();
-    const current = () =>
-      !this.unloaded &&
-      !this.denseSettingsChanging &&
-      presentation.current(fence) &&
-      this.searchController.sourceAuthorityCurrent(revision);
-    if (!current()) throw new StandaloneError('SOURCE_CHANGED');
-    let captured: ReturnType<typeof editorChatScope> | undefined;
-    let pinned = () => current();
-    if (kind) {
-      const reader = this.sourceReader,
-        view = this.app.workspace.getActiveViewOfType(MarkdownView),
-        file = view?.file;
-      if (!reader || !view || !(file instanceof TFile))
-        throw new StandaloneError('SOURCE_REJECTED');
-      const path = file.path,
-        editor = view.editor;
-      if (!current() || !this.nativePathAllowed(path)) throw new StandaloneError('SOURCE_REJECTED');
-      const editorText = editor.getValue();
-      const selections = () =>
-        editor.listSelections().map((item) => ({
-          anchor: { line: item.anchor.line, utf16Column: item.anchor.ch },
-          head: { line: item.head.line, utf16Column: item.head.ch },
-        }));
-      const selected = selections(),
-        selectionKey = JSON.stringify(selected);
-      if (kind === 'editor-selection' && selected.length !== 1)
-        throw new StandaloneError('SCOPE_INVALID');
-      pinned = () =>
-        current() &&
-        this.sourceReader === reader &&
-        view.file === file &&
-        file.path === path &&
-        this.app.vault.getAbstractFileByPath(path) === file &&
-        view.editor === editor &&
-        this.nativePathAllowed(path) &&
-        editor.getValue() === editorText &&
-        (kind !== 'editor-selection' || JSON.stringify(selections()) === selectionKey);
-      const active = () =>
-        pinned() && this.app.workspace.getActiveViewOfType(MarkdownView) === view;
-      if (!active()) throw new StandaloneError('SOURCE_CHANGED');
-      const bytes = await reader.read(path);
-      if (!active()) throw new StandaloneError('SOURCE_CHANGED');
-      captured = editorChatScope(kind, path, editorText, bytes, selected[0]);
-    }
-    const opened = await presentation.openChat(
-      CHAT_VIEW,
-      { pinned, current },
-      captured,
-      (view): view is ChatView => view instanceof ChatView,
-      (chat, scope) => chat.applyHostScope(scope),
-    );
-    if (!opened) throw new StandaloneError('SOURCE_CHANGED');
+  openChat(kind?: 'active-note' | 'editor-selection'): Promise<void> {
+    return openPinnedHostChat(kind, {
+      presentation: this.presentation,
+      sourceRevision: () => this.searchController.sourceAuthorityRevision(),
+      sourceCurrent: (revision) => this.searchController.sourceAuthorityCurrent(revision),
+      unloaded: () => this.unloaded,
+      settingsChanging: () => this.denseSettingsChanging,
+      reader: () => this.sourceReader,
+      activeView: () => this.app.workspace.getActiveViewOfType(MarkdownView),
+      isFile: (value): value is TFile => value instanceof TFile,
+      fileAt: (path) => this.app.vault.getAbstractFileByPath(path),
+      pathAllowed: (path) => this.nativePathAllowed(path),
+      chatType: CHAT_VIEW,
+      isChatView: (view): view is ChatView => view instanceof ChatView,
+      applyScope: (chat, scope) => chat.applyHostScope(scope),
+    });
   }
   private openChatSettings(): void {
     if (this.unloaded) return;
