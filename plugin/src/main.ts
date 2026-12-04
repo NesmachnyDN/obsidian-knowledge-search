@@ -83,6 +83,8 @@ import { nativeSourceObligations, registerNativeSourceEvents } from './search/ho
 import { obsidianNavigator, obsidianAttachmentLinks } from './search/obsidian-navigation';
 import { verifySpan, type SourceNavigator } from './search/navigation';
 import { SettingsLifecycleQueue } from './search/settings-lifecycle-queue';
+import { enqueueSettingsTransaction } from './search/settings-transaction';
+import { persistQueuedSettings } from './search/settings-persistence';
 import {
   captureNativeHostLease,
   type NativeExclusionLease,
@@ -734,49 +736,32 @@ export default class SyntheticEvidencePlugin extends Plugin {
       : undefined;
   }
   private persistSettings(settings: SearchSettings): Promise<void> {
-    const key = this.settingsStorageKey();
-    const prior = key === undefined ? undefined : settingsBarriers.get(key);
-    // Only persistence, not the later storage-owner drain, blocks reload.
-    const writing = Promise.resolve(prior).then(() => {
-      // A queued write is not an admitted write. Unload may happen while
-      // waiting for the previous barrier (or before this microtask runs).
-      if (!this.unloaded) return this.saveData(settings);
+    return persistQueuedSettings(settingsBarriers, this.settingsStorageKey(), settings, {
+      unloaded: () => this.unloaded,
+      save: (snapshot) => this.saveData(snapshot),
     });
-    if (key !== undefined) {
-      const barrier = writing.then(
-        () => undefined,
-        () => undefined,
-      );
-      settingsBarriers.set(key, barrier);
-      void barrier.then(() => {
-        if (settingsBarriers.get(key) === barrier) settingsBarriers.delete(key);
-      });
-    }
-    return writing;
   }
   private queueSettings(change: (current: SearchSettings) => SearchSettings): Promise<void> {
-    if (this.unloaded) return Promise.resolve();
-    const task = this.settingsLifecycleQueue.enqueue(async () => {
-      if (this.purgeInFlight) await this.purgeInFlight.catch(() => {});
-      if (this.unloaded) return;
-      const settings = parseSettings(change(this.settings));
-      if (this.unloaded) return;
-      const recovering = this.settingsLifecycleQueue.recovering;
-      const repairing = this.settingsLifecycleQueue.repairing;
-      if (!recovering && JSON.stringify(settings) === JSON.stringify(this.settings)) return;
-      // A view preference never revokes live requests, grants or index state.
-      const { presentationMode: _oldMode, ...beforeRuntime } = this.settings;
-      const { presentationMode: _newMode, ...afterRuntime } = settings;
-      if (!recovering && JSON.stringify(beforeRuntime) === JSON.stringify(afterRuntime)) {
-        await this.persistSettings(settings);
-        if (!this.unloaded) this.settings = settings;
-        return;
-      }
-      this.denseSettingsChanging = true;
-      this.settingsTab?.invalidateEffectivePreview();
-      this.retireLifecycleOwner();
-      if (this.settings.effectivePolicy || settings.effectivePolicy) this.markingTracker.clear();
-      try {
+    return enqueueSettingsTransaction(this.settingsLifecycleQueue, change, {
+      settings: () => this.settings,
+      unloaded: () => this.unloaded,
+      purgeInFlight: () => this.purgeInFlight,
+      persist: (settings) => this.persistSettings(settings),
+      load: () => this.loadData(),
+      publish: (settings) => {
+        this.settings = settings;
+      },
+      publishCommitted: (settings) => {
+        this.settings = settings;
+        this.standaloneError = null;
+      },
+      fencePreparation: (settings) => {
+        this.denseSettingsChanging = true;
+        this.settingsTab?.invalidateEffectivePreview();
+        this.retireLifecycleOwner();
+        if (this.settings.effectivePolicy || settings.effectivePolicy) this.markingTracker.clear();
+      },
+      retireRuntime: (settings) => {
         // Revoke graph leases before any persistence or synchronous observers.
         this.standalone?.configureGraph(null);
         const retiringHost = this.denseHost;
@@ -785,106 +770,27 @@ export default class SyntheticEvidencePlugin extends Plugin {
           !settings.enabled ||
             JSON.stringify(this.settings.ai.reranking) !== JSON.stringify(settings.ai.reranking),
         );
-        // Retirement publishes synchronous lifecycle observers. An observer
-        // can unload this instance and start a replacement before persistence
-        // has been reserved. Never start a new write after terminal unload.
-        if (this.unloaded) return;
-        this.settingsLifecycleQueue.reserveRuntimeBase(this.settings);
-        try {
-          await this.persistSettings(settings);
-        } catch (error) {
-          // A rejection is not proof of rollback. Read the durable snapshot
-          // while the admission fence is still closed; future edits start
-          // from that snapshot, not from superseded role preferences.
-          if (!this.unloaded) {
-            try {
-              const durable = parseSettings(await this.loadData());
-              if (!this.unloaded) {
-                if (
-                  !durable.enabled ||
-                  JSON.stringify(this.settings.ai.reranking) !==
-                    JSON.stringify(durable.ai.reranking)
-                )
-                  this.searchController.revokeRerankProfile();
-                this.settings = durable;
-              }
-            } catch {
-              // An unreadable/ambiguous store cannot authorize the old
-              // runtime. Retain the requested snapshot for explicit retry.
-              if (!this.unloaded) this.settings = settings;
-            }
-          }
-          throw error;
-        }
-        if (this.unloaded) return;
-        // Persistence committed. Admission has remained fenced since the first
-        // retirement; publish the persisted preferences before any fallible
-        // teardown so recovery cannot resurrect the previous configuration.
-        const before = this.settingsLifecycleQueue.runtimeBase();
-        const documentChanged =
-          JSON.stringify(before.attachments) !== JSON.stringify(settings.attachments);
-        this.settingsLifecycleQueue.markRuntimeApplicationInterrupted();
-        this.settings = settings;
-        this.standaloneError = null;
-        this.searchController.assertSourceRetirementSettled();
-        const wasPaused = this.searchController.status().paused;
-        this.searchController.configure(settings.enabled, settings.paused);
-        if (this.unloaded) return;
-        this.searchController.assertSourceRetirementSettled();
-        if (
-          repairing ||
-          documentChanged ||
-          before.ingestion.enabled !== settings.ingestion.enabled
-        ) {
-          await this.stopDenseHost();
-        }
-        if (this.unloaded) return;
-        this.searchController.assertSourceRetirementSettled();
-        if (repairing || JSON.stringify(before.ingestion) !== JSON.stringify(settings.ingestion))
-          await this.stopIngestion();
-        if (this.unloaded) return;
-        this.searchController.assertSourceRetirementSettled();
-        if (
-          !repairing &&
-          !documentChanged &&
-          !settings.ingestion.enabled &&
-          this.standalone &&
-          !this.denseHost
-        )
-          this.attachDenseHost();
-        if (repairing || JSON.stringify(before.advanced) !== JSON.stringify(settings.advanced)) {
-          await this.stopAdvanced();
-          this.searchController.assertSourceRetirementSettled();
-          if (settings.advanced.enabled && this.layoutReady && !this.unloaded)
-            await this.initializeAdvanced();
-        }
-        if (this.unloaded) return;
-        this.searchController.assertSourceRetirementSettled();
-        if (repairing || documentChanged || before.enabled !== settings.enabled) {
-          this.standaloneHost.invalidate();
-          await this.stopStandalone();
-          await this.initializing;
-          this.searchController.assertSourceRetirementSettled();
-          if (settings.enabled && this.layoutReady && !this.unloaded)
-            await this.initializeStandalone();
-        } else if (
-          this.standalone &&
-          (wasPaused !== settings.paused || before.paused !== settings.paused)
-        ) {
-          if (settings.paused) this.standalone.cancel();
-          else this.standalone.resume();
-        }
-        this.searchController.assertSourceRetirementSettled();
-        this.standalone?.configureGraph(configuredGraph(settings.graph));
-        this.settingsLifecycleQueue.completeRuntimeApplication();
-      } finally {
-        // A successful host retirement alone cannot reconcile a failed save
-        // or partially applied runtime. Keep authority closed until retry.
-        this.denseSettingsChanging = this.settingsLifecycleQueue.runtimeApplicationPending;
+      },
+      finishFence: (pending) => {
+        this.denseSettingsChanging = pending;
         if (!this.denseSettingsChanging) this.searchController.endRuntimeSettingsChange();
-      }
+      },
+      controller: this.searchController,
+      layoutReady: () => this.layoutReady,
+      denseHostPresent: () => !!this.denseHost,
+      standalone: () => this.standalone,
+      stopDense: () => this.stopDenseHost(),
+      attachDense: () => this.attachDenseHost(),
+      stopIngestion: () => this.stopIngestion(),
+      stopAdvanced: () => this.stopAdvanced(),
+      initializeAdvanced: () => this.initializeAdvanced(),
+      invalidateStandalone: () => {
+        this.standaloneHost.invalidate();
+      },
+      stopStandalone: () => this.stopStandalone(),
+      initializing: () => this.initializing,
+      initializeStandalone: () => this.initializeStandalone(),
     });
-    return task;
   }
   /** A deliberate disabled-only operation, serialized against restart and reload. */
   async purgeIndex(): Promise<number> {
