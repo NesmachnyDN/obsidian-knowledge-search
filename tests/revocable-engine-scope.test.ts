@@ -625,19 +625,38 @@ for (const stage of [
     }
   });
 
-// Inspect owner state before status()/current() can repair the missing fence.
+// Inspect engine state before status()/current() can repair the missing fence.
 const ownerState = (engine: StandaloneEngine) =>
   engine as unknown as {
     scopeRetired: boolean;
     generation: unknown;
     graphCache: unknown;
-    localRead: Promise<unknown> | null;
-    localSettlement: Promise<unknown> | null;
+    localReads: { physical: Promise<unknown> | null; logical: Promise<unknown> | null };
     work: Promise<void> | null;
     reconciliation: { all: boolean; pending: Set<string> };
     yieldJob: () => Promise<void>;
     scopeCurrent(): boolean;
   };
+const assertLocalIdle = (owner: ReturnType<typeof ownerState>) => {
+  assert.equal(owner.localReads.physical, null);
+  assert.equal(owner.localReads.logical, null);
+};
+async function assertDeniedReadDrains(
+  engine: StandaloneEngine,
+  timing: string,
+  retire: () => void,
+  release: () => void,
+): Promise<void> {
+  const owner = ownerState(engine);
+  assert.ok(owner.localReads.physical, 'logical denial must not release physical slot');
+  assert.equal(owner.scopeRetired, timing === 'before-terminal');
+  if (timing !== 'before-terminal') retire();
+  release();
+  await engine.whenIdle();
+  assert.equal(owner.localReads.physical, null);
+  assert.equal(owner.scopeRetired, true);
+  assert.equal(owner.generation, null);
+}
 const graphRequest = {
   requestId: 'synthetic-graph',
   query: 'unique',
@@ -793,17 +812,7 @@ for (const terminal of ['abort', 'timeout'] as const)
         if (terminal === 'abort') abort.abort();
         else t.mock.timers.tick(30001);
         await rejected;
-        assert.ok(ownerState(engine).localRead, 'logical denial must not release physical slot');
-        if (timing === 'before-terminal') assert.equal(ownerState(engine).scopeRetired, true);
-        else {
-          assert.equal(ownerState(engine).scopeRetired, false);
-          f.change(['one.md']);
-        }
-        release();
-        await engine.whenIdle();
-        assert.equal(ownerState(engine).localRead, null);
-        assert.equal(ownerState(engine).scopeRetired, true);
-        assert.equal(ownerState(engine).generation, null);
+        await assertDeniedReadDrains(engine, timing, () => f.change(['one.md']), release);
         assert.equal(reads, 1);
         await denied(engine);
       } finally {
@@ -911,17 +920,7 @@ for (const route of ['preview', 'policy'] as const)
         if (route === 'preview') t.mock.timers.tick(5001);
         else abort.abort();
         await settled;
-        assert.ok(ownerState(engine).localRead, 'logical denial must not release physical slot');
-        if (timing === 'before-terminal') assert.equal(ownerState(engine).scopeRetired, true);
-        else {
-          assert.equal(ownerState(engine).scopeRetired, false);
-          f.change(['one.md']);
-        }
-        release();
-        await engine.whenIdle();
-        assert.equal(ownerState(engine).localRead, null);
-        assert.equal(ownerState(engine).scopeRetired, true);
-        assert.equal(ownerState(engine).generation, null);
+        await assertDeniedReadDrains(engine, timing, () => f.change(['one.md']), release);
         assert.equal(reads, 1);
         assert.equal(previews(), 0);
         await denied(engine);
@@ -1513,7 +1512,7 @@ for (const stage of [
           if (stage === 'snapshot-error') throw Error('synthetic snapshot error');
           if (stage === 'snapshot-reentrant' && !nested) {
             nested = assert.rejects(evaluate(engine, host, context), /BUSY/);
-            assert.ok(owner.localRead, 'reserve before entering host callback');
+            assert.ok(owner.localReads.physical, 'reserve before entering host callback');
           }
           return wrapped;
         },
@@ -1540,7 +1539,7 @@ for (const stage of [
       ].includes(stage);
       try {
         const pending = evaluate(engine, host, context),
-          physical = owner.localRead;
+          physical = owner.localReads.physical;
         assert.ok(physical);
         if (expectRevoked) await assert.rejects(pending, /CANCELLED/);
         else {
@@ -1562,7 +1561,7 @@ for (const stage of [
         assert.equal(owner.scopeRetired, expectRevoked);
         assert.equal(owner.generation === null, expectRevoked);
         assert.equal(owner.graphCache === null, expectRevoked);
-        assert.equal(owner.localRead, null);
+        assert.equal(owner.localReads.physical, null);
         assert.equal(lateDispatch, 0);
         assert.equal(lateMetadata, 0);
         assert.equal(lateHashes, 0);
@@ -1676,7 +1675,7 @@ for (const route of ['policy', 'preview'] as const)
         };
         const nested: Promise<void>[] = [];
         const current = () => {
-          if (owner.localRead !== null) return true;
+          if (owner.localReads.physical !== null) return true;
           finalCalls++;
           if (mode === 'revoke') revoke();
           if (mode === 'microtask-revoke' || mode === 'microtask-throw') queueMicrotask(revoke);
@@ -1746,7 +1745,7 @@ for (const route of ['policy', 'preview'] as const)
         assert.equal(owner.scopeRetired, retired);
         assert.equal(owner.generation === null, retired);
         if (retired) assert.equal(owner.graphCache, null);
-        assert.equal(owner.localRead, null);
+        assert.equal(owner.localReads.physical, null);
         assert.equal(lateReads, 0);
         await Promise.all(nested);
         assert.equal(previews(), 1);
@@ -1776,7 +1775,7 @@ test('local policy terminal whenIdle waits for queued reconciliation', async () 
     });
     let finalCalls = 0;
     const pending = preview(engine, 'one.md', () => {
-      if (owner.localRead === null) {
+      if (owner.localReads.physical === null) {
         finalCalls++;
         reader.list = async () => {
           entered = true;
@@ -1896,7 +1895,7 @@ for (const route of ['policy', 'preview'] as const)
         const invalidate = () => {
           if (fired) return;
           fired = true;
-          held = owner.localSettlement !== null;
+          held = owner.localReads.logical !== null;
           if (mode.startsWith('host-')) {
             hostLive = false;
             authority.abort();
@@ -1910,7 +1909,7 @@ for (const route of ['policy', 'preview'] as const)
           else f.change(['one.md'], mode !== 'native-missed-change');
         };
         const current = () => {
-          if (owner.localRead === null && !armed) {
+          if (owner.localReads.physical === null && !armed) {
             armed = true;
             if (mode === 'host-revoke') queueMicrotask(invalidate);
             else if (mode === 'host-nested-revoke')
@@ -2057,8 +2056,7 @@ for (const route of ['policy', 'preview'] as const)
         assert.equal(reads, 0);
         assert.equal(previews(), 0);
         const owner = ownerState(engine);
-        assert.equal(owner.localRead, null);
-        assert.equal(owner.localSettlement, null);
+        assertLocalIdle(owner);
         assert.ok(owner.generation);
         assert.equal(owner.scopeRetired, false);
       } finally {
@@ -2082,13 +2080,13 @@ for (const route of ['policy', 'preview'] as const)
         observed = false;
       const nested: Promise<void>[] = [];
       const current = () => {
-        if (owner.localRead === null && !armed) {
+        if (owner.localReads.physical === null && !armed) {
           armed = true;
           queueMicrotask(() =>
             f.onConfigRead(() => {
               if (observed || !(new Error().stack ?? '').includes('observePublication')) return;
               observed = true;
-              assert.ok(owner.localSettlement);
+              assert.ok(owner.localReads.logical);
               nested.push(
                 assert.rejects(
                   evaluate(engine, { snapshot: () => snapshot, current: () => true }, context),
@@ -2126,8 +2124,8 @@ for (const route of ['policy', 'preview'] as const)
       assert.equal(nested.length, 3);
       await Promise.all(nested);
       assert.equal(previews(), 1);
-      assert.equal(owner.localSettlement, null);
-      assert.equal(owner.localRead, null);
+      assert.equal(owner.localReads.logical, null);
+      assert.equal(owner.localReads.physical, null);
     } finally {
       await f.cleanup();
     }
@@ -2145,7 +2143,7 @@ test('native retirement queued by the last getter is after direct publication an
       queued = false,
       revoked = false;
     const current = () => {
-      if (owner.localRead === null && !armed) {
+      if (owner.localReads.physical === null && !armed) {
         armed = true;
         queueMicrotask(() =>
           f.onConfigRead(() => {
@@ -2264,7 +2262,7 @@ for (const reason of ['source-stale', 'private', 'marking-denied', 'restricted']
         f.onConfigRead(() => {
           if (observed || !(new Error().stack ?? '').includes('observePublication')) return;
           observed = true;
-          held = owner.localSettlement !== null;
+          held = owner.localReads.logical !== null;
           if (retire) authority.abort();
         });
         const result = engine.evaluateProcessingPolicy(
@@ -2290,8 +2288,7 @@ for (const reason of ['source-stale', 'private', 'marking-denied', 'restricted']
         assert.equal(owner.scopeRetired, false);
         assert.ok(owner.generation);
         await engine.processingPolicyDrain();
-        assert.equal(owner.localRead, null);
-        assert.equal(owner.localSettlement, null);
+        assertLocalIdle(owner);
       } finally {
         await f.cleanup();
       }
@@ -2339,7 +2336,7 @@ for (const accessor of [
           if (nested) return;
           nested = preview(engine, 'two.md', () => true);
           void nested.catch(() => {});
-          claimed = owner.localRead;
+          claimed = owner.localReads.physical;
         };
         const host: PolicyHost = {
           snapshot: () => snapshot,
@@ -2380,7 +2377,7 @@ for (const accessor of [
           assert.equal(entered, true);
           assert.equal(finished, false);
           assert.equal(idle, false);
-          assert.equal(owner.localRead, claimed);
+          assert.equal(owner.localReads.physical, claimed);
           release();
           await waiting;
         }
@@ -2389,8 +2386,7 @@ for (const accessor of [
         assert.equal(previews(), 1);
         assert.equal(finished, true);
         await engine.whenIdle();
-        assert.equal(owner.localRead, null);
-        assert.equal(owner.localSettlement, null);
+        assertLocalIdle(owner);
       } finally {
         release();
         await f.cleanup();
@@ -2451,7 +2447,7 @@ for (const outerRoute of ['policy', 'preview'] as const)
                 fired = true;
                 nested = invoke(innerRoute);
                 void nested.catch(() => {});
-                claimed = owner.localRead;
+                claimed = owner.localReads.physical;
               }
               return method;
             },
@@ -2474,13 +2470,12 @@ for (const outerRoute of ['policy', 'preview'] as const)
           ]);
           assert.equal(entered, true);
           assert.equal(idle, false);
-          assert.equal(owner.localRead, claimed);
+          assert.equal(owner.localReads.physical, claimed);
           release();
           await nested;
           await waiting;
           assert.equal(previews(), innerRoute === 'graph' ? 0 : 1);
-          assert.equal(owner.localRead, null);
-          assert.equal(owner.localSettlement, null);
+          assertLocalIdle(owner);
         } finally {
           release();
           await f.cleanup();
@@ -2520,8 +2515,7 @@ for (const mode of ['throw', 'pause', 'revision', 'close', 'host-revoke', 'sourc
       await engine.whenIdle();
       assert.equal(previews(), 0);
       const owner = ownerState(engine);
-      assert.equal(owner.localRead, null);
-      assert.equal(owner.localSettlement, null);
+      assertLocalIdle(owner);
       if (mode === 'source-revoke') assert.equal(owner.scopeRetired, true);
       if (mode === 'throw' || mode === 'host-revoke')
         assert.equal((await preview(engine, 'one.md', () => true)).sourceId, 'one.md');
@@ -2563,18 +2557,18 @@ test('throwing accessor cannot release a nested physical reservation', async () 
     };
     await assert.rejects(engine.evaluateProcessingPolicy(host, context), /CONFIG_INVALID/);
     assert.ok(nested);
-    assert.ok(owner.localRead);
+    assert.ok(owner.localReads.physical);
     const waiting = engine.whenIdle().then(() => {
       idle = true;
     });
     await new Promise<void>((r) => setImmediate(r));
     assert.equal(entered, true);
     assert.equal(idle, false);
-    assert.ok(owner.localRead);
+    assert.ok(owner.localReads.physical);
     release();
     await nested;
     await waiting;
-    assert.equal(owner.localRead, null);
+    assert.equal(owner.localReads.physical, null);
   } finally {
     release();
     await f.cleanup();
@@ -2669,7 +2663,7 @@ for (const reason of ['source-unresolved', 'profile-unadmitted', 'authority-chan
             (new Error().stack ?? '').includes('observePublication')
           ) {
             observed = true;
-            assert.ok(owner.localSettlement);
+            assert.ok(owner.localReads.logical);
             expireActiveDeadline(context);
           }
         });
@@ -2714,8 +2708,7 @@ for (const reason of ['source-unresolved', 'profile-unadmitted', 'authority-chan
         );
         assert.equal(reads, 0);
         assert.equal(previews(), 0);
-        assert.equal(owner.localRead, null);
-        assert.equal(owner.localSettlement, null);
+        assertLocalIdle(owner);
       } finally {
         await f.cleanup();
       }
@@ -2756,8 +2749,8 @@ for (const route of ['policy', 'preview'] as const)
             else t.mock.timers.tick(5001);
           };
           const current = () => {
-            if (owner.localRead !== null) return true;
-            assert.ok(owner.localSettlement);
+            if (owner.localReads.physical !== null) return true;
+            assert.ok(owner.localReads.logical);
             finalCalls++;
             if (stage.startsWith('timeout')) expire();
             if (stage.includes('cancel')) abort.abort();
@@ -2793,8 +2786,7 @@ for (const route of ['policy', 'preview'] as const)
           await engine.whenIdle();
           assert.equal(finalCalls, 1);
           assert.equal(previews(), 1);
-          assert.equal(owner.localRead, null);
-          assert.equal(owner.localSettlement, null);
+          assertLocalIdle(owner);
           assert.equal(owner.scopeRetired, stage === 'timeout-source-revoke');
         } finally {
           t.mock.restoreAll();
@@ -2861,13 +2853,13 @@ for (const route of ['policy', 'preview'] as const)
                   assert.equal(value.reason, stage === 'timeout' ? 'timeout' : 'cancelled');
                 });
           await started;
-          const claimed = owner.localRead;
+          const claimed = owner.localReads.physical;
           assert.ok(claimed);
           if (stage === 'timeout') t.mock.timers.tick(5001);
           else abort.abort();
           await settled;
-          assert.equal(owner.localRead, claimed);
-          assert.equal(owner.localSettlement, null);
+          assert.equal(owner.localReads.physical, claimed);
+          assert.equal(owner.localReads.logical, null);
           await assert.rejects(engine.evaluateProcessingPolicy(host, context), /BUSY/);
           await assert.rejects(
             preview(engine, 'two.md', () => true),
@@ -2883,8 +2875,7 @@ for (const route of ['policy', 'preview'] as const)
           release();
           await waiting;
           assert.equal(owner.scopeRetired, true);
-          assert.equal(owner.localRead, null);
-          assert.equal(owner.localSettlement, null);
+          assertLocalIdle(owner);
           assert.equal(reads, 1);
           assert.equal(previews(), 0);
         } finally {
@@ -2935,8 +2926,7 @@ for (const callback of ['current', 'snapshot'] as const)
         assert.equal(calls, 1);
         assert.equal(previews(), 0);
         await engine.processingPolicyDrain();
-        assert.equal(owner.localRead, null);
-        assert.equal(owner.localSettlement, null);
+        assertLocalIdle(owner);
       } finally {
         await f.cleanup();
       }
@@ -3012,8 +3002,7 @@ for (const accessor of ['authority', 'requireOriginalProof', 'marking', 'parser'
         assert.equal(callbacks, 0);
         assert.equal(reads, 0);
         assert.equal(previews(), 0);
-        assert.equal(owner.localRead, null);
-        assert.equal(owner.localSettlement, null);
+        assertLocalIdle(owner);
         assert.equal(owner.scopeRetired, false);
         assert.equal(authority.signal.aborted, false);
       } finally {
@@ -3079,8 +3068,7 @@ for (const route of ['policy', 'preview'] as const)
         await assert.rejects(result, { code: expected });
         assert.equal(calls, 1);
         assert.equal(previews(), 0);
-        assert.equal(owner.localRead, null);
-        assert.equal(owner.localSettlement, null);
+        assertLocalIdle(owner);
         assert.equal(owner.scopeRetired, mode === 'source-revoke');
         Object.defineProperty(parser, 'policyMetadata', { value: method });
         await closing;
@@ -3128,7 +3116,7 @@ for (const stage of ['expire', 'cancel'] as const)
           get marking(): never {
             nested = preview(engine, 'two.md', () => true);
             void nested.catch(() => {});
-            claimed = owner.localRead;
+            claimed = owner.localReads.physical;
             if (stage === 'expire') expireActiveDeadline(context);
             else abort.abort();
             throw Error('synthetic reentrant accessor');
@@ -3138,7 +3126,7 @@ for (const stage of ['expire', 'cancel'] as const)
         await assert.rejects(outer, { code: stage === 'expire' ? 'TIMEOUT' : 'CANCELLED' });
         assert.ok(nested);
         assert.ok(claimed);
-        assert.equal(owner.localRead, claimed);
+        assert.equal(owner.localReads.physical, claimed);
         const waiting = engine.whenIdle().then(() => {
           idle = true;
         });
@@ -3146,13 +3134,12 @@ for (const stage of ['expire', 'cancel'] as const)
         assert.equal(entered, true);
         assert.equal(idle, false);
         await assert.rejects(engine.evaluateProcessingPolicy(host, context), { code: 'BUSY' });
-        assert.equal(owner.localRead, claimed);
+        assert.equal(owner.localReads.physical, claimed);
         release();
         await nested;
         await waiting;
         assert.equal(previews(), 1);
-        assert.equal(owner.localRead, null);
-        assert.equal(owner.localSettlement, null);
+        assertLocalIdle(owner);
       } finally {
         release();
         await f.cleanup();
