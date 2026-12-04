@@ -1,3 +1,7 @@
+import type { BigIntStats } from 'node:fs';
+import { hash } from './source-contracts';
+import { StandaloneError } from './shared';
+
 export type OriginalVersionProof = Readonly<{
   rootId: string;
   sourceId: string;
@@ -27,4 +31,52 @@ export function sameLifecycleProof(
     a.version.sha256 === b.version.sha256 &&
     a.version.versionId === b.version.versionId
   );
+}
+
+export function originalVersionId(
+  rootId: string,
+  path: string,
+  sha256: string,
+  fields: string[],
+): string {
+  return hash(JSON.stringify(['oks-original-version-v1', rootId, path, sha256, fields]));
+}
+export function versionProof(
+  rootId: string,
+  relative: string,
+  observed: { bytes: Uint8Array; version: string[] },
+): OriginalVersionProof {
+  const sha256 = hash(observed.bytes);
+  return Object.freeze({
+    rootId: rootId,
+    sourceId: relative,
+    sha256,
+    versionId: originalVersionId(rootId, relative, sha256, observed.version),
+  });
+}
+
+/** Projection only; never opens or authenticates an original. */
+export function verifiedOriginalRead(
+  rootId: string,
+  relative: string,
+  observed: { bytes: Uint8Array; version: string[]; info: BigIntStats },
+): VerifiedOriginalRead {
+  const birthtime = observed.info.birthtimeNs;
+  // Linux filesystems which cannot supply a real creation time must not
+  // manufacture an identity from mutable timestamps.
+  if (birthtime <= 0n) throw new StandaloneError('LIFECYCLE_IDENTITY_UNSUPPORTED');
+  const version = versionProof(rootId, relative, observed);
+  const proof = Object.freeze({
+    version,
+    stableIdentity: hash(
+      JSON.stringify([
+        'oks-lifecycle-descriptor-identity-v1',
+        rootId,
+        observed.info.dev.toString(),
+        observed.info.ino.toString(),
+        birthtime.toString(),
+      ]),
+    ),
+  });
+  return Object.freeze({ bytes: observed.bytes, proof });
 }
