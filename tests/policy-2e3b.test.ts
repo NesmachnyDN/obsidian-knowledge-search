@@ -436,3 +436,50 @@ test('bounded committed tombstone inventory is retained without resolving owners
     assert.deepEqual(value.exportCommittedLifecycleEvidence(f.context)?.entries, records);
   });
 });
+
+test('restore reauthenticates after the detached candidate handoff', async () => {
+  for (const change of ['retire', 'owner'] as const)
+    await fixture(async (f) => {
+      const proof = await f.reader.readLifecycleProof('a.md');
+      await f.commit([active(proof)]);
+      await f.reopen();
+      const value = tracker(f.context),
+        controller = new AbortController();
+      let nativeOwner = f.owner;
+      const replacement = {};
+      const read = f.ledger.read.bind(f.ledger);
+      let reads = 0;
+      Object.defineProperty(f.ledger, 'read', {
+        configurable: true,
+        value: async () => {
+          const loaded = await read();
+          if (++reads === 2) {
+            // Run after the final ledger read continuation has obtained the
+            // detached candidate, but before its owner publishes the epoch.
+            queueMicrotask(() =>
+              queueMicrotask(() => {
+                if (change === 'retire') controller.abort();
+                else nativeOwner = replacement;
+              }),
+            );
+          }
+          return loaded;
+        },
+      });
+      const restored = await value.restoreCommittedLifecycle(f.context, f.ledger, f.reader, {
+        signal: controller.signal,
+        current: () => !controller.signal.aborted,
+        resolveNativeOwner: () => nativeOwner,
+      });
+      assert.equal(reads, 2);
+      assert.equal(restored, change === 'owner');
+      assert.equal(value.lifecycleState(f.context, f.owner, proof), 'unresolved');
+      assert.equal(value.lifecycleState(f.context, replacement, proof), 'unresolved');
+      if (change === 'retire')
+        assert.equal(value.exportCommittedLifecycleEvidence(f.context), null);
+      else
+        assert.deepEqual(value.exportCommittedLifecycleEvidence(f.context)?.entries, [
+          { sourceId: 'a.md', state: 'ambiguous' },
+        ]);
+    });
+});
