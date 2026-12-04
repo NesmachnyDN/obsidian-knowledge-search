@@ -1,4 +1,6 @@
 import type { DescriptorLifecycleProof } from '../standalone/source-proof';
+import type { BoundedVaultReader } from '../standalone/source';
+import type { DurableLifecycleLedger } from './lifecycle-ledger';
 import type { LedgerEntry } from './lifecycle-ledger-schema';
 import {
   admitted,
@@ -81,4 +83,48 @@ export class LifecycleRestoreProjection<T extends object> {
     }
     return true;
   }
+}
+
+/** Detached projection; no epoch mutation. Keep the final ledger/owner fence
+ * with the tracker after the asynchronous candidate returns. */
+export async function collectLifecycleRestoreCandidate<T extends object>(input: {
+  ledger: DurableLifecycleLedger;
+  reader: BoundedVaultReader;
+  host: LifecycleRestoreHost<T>;
+  rootId: string;
+  current: () => boolean;
+}) {
+  const { ledger, reader, host, rootId, current } = input;
+  if (!current()) return null;
+  const loaded = await ledger.read();
+  if (!loaded || loaded.snapshot.rootId !== rootId || !current()) return null;
+  const draft = new LifecycleRestoreProjection<T>();
+  const restored = draft.entries;
+  for (const record of loaded.snapshot.entries) {
+    if (!current()) return null;
+    if (!('proof' in record)) {
+      restored.set(record.sourceId, record.state);
+      continue;
+    }
+    const path = record.sourceId,
+      first = host.resolveNativeOwner(path);
+    if (!objectIdentity(first) || !draft.bind(first, path)) {
+      restored.set(path, 'ambiguous');
+      continue;
+    }
+    let observed: DescriptorLifecycleProof;
+    try {
+      observed = await reader.readLifecycleProof(path);
+    } catch {
+      restored.set(path, 'ambiguous');
+      continue;
+    }
+    if (!current()) return null;
+    draft.observe(record, first, host.resolveNativeOwner(path), observed);
+  }
+  if (!current() || restored.size !== loaded.snapshot.entries.length) return null;
+  // The backend verifies the current committed anchor on each read. The
+  // trusted host serializes this whole operation with writes and close.
+  const committed = await ledger.read();
+  return { draft, loaded, committed };
 }

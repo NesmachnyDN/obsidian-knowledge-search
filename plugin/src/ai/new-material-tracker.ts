@@ -1,15 +1,11 @@
-import { LifecycleRestoreProjection } from './lifecycle-restore-projection';
-import { projectLiveTransition } from './lifecycle-transition-projection';
-import { observeLifecycleEntries } from './lifecycle-observation';
+import { collectLifecycleRestoreCandidate } from './lifecycle-restore-projection';
+import { executeInitialBaseline } from './lifecycle-baseline-execution';
+import { executeLiveTransition, type LiveAdmissionAuthority } from './lifecycle-live-execution';
+import { collectLifecycleObservationCandidate } from './lifecycle-observation';
 import { LegacyCreationEvidence } from './legacy-creation-evidence';
 import { BOUNDS, isDigest, validPath } from '../standalone/contracts';
 import { BoundedVaultReader, type DescriptorLifecycleProof } from '../standalone/source';
-import {
-  DurableLifecycleLedger,
-  InitialBaselinePublicationError,
-  LiveTransitionPublicationError,
-  type LiveTransitionDelta,
-} from './lifecycle-ledger';
+import { DurableLifecycleLedger } from './lifecycle-ledger';
 import type { LedgerAnchor } from './lifecycle-ledger-schema';
 
 import {
@@ -19,15 +15,12 @@ import {
   validProof,
   copyProof,
   sameProof,
-  sameLedgerEntry,
   admitted,
-  sameLiveDelta,
   sameLedgerAnchor,
   captureLifecycleObservationRequests,
   captureBaselineInventory,
   baselineAdmissionEntry,
   projectLifecycleEvidence,
-  sameLifecycleObservations,
   type LifecycleState,
   type LifecycleContext,
   type NativeLifecycleEvent,
@@ -363,8 +356,8 @@ export class NewMaterialTracker<T extends object> {
         return false;
       }
     };
-    const observe = () =>
-      observeLifecycleEntries({
+    try {
+      const observed = await collectLifecycleObservationCandidate({
         ledger,
         reader,
         host,
@@ -374,13 +367,13 @@ export class NewMaterialTracker<T extends object> {
         rootId: capturedContext.rootId,
         current,
       });
-    try {
-      const first = await observe();
-      if (!first || !current()) return null;
-      const final = await observe();
-      if (!final || !sameLifecycleObservations(first, final)) return null;
-      const anchor = await ledger.read();
-      if (!anchor || !sameLedgerAnchor(anchor.anchor, expectedAnchor) || !current()) return null;
+      if (
+        !observed ||
+        !observed.anchor ||
+        !sameLedgerAnchor(observed.anchor.anchor, expectedAnchor) ||
+        !current()
+      )
+        return null;
       // The anchor read is asynchronous, so resolve every native owner once
       // more before publishing the point-in-time result.
       for (const request of copied) {
@@ -392,7 +385,7 @@ export class NewMaterialTracker<T extends object> {
         )
           return null;
       }
-      return intact() && ledger.committedAnchorCurrent(expectedAnchor) ? final : null;
+      return intact() && ledger.committedAnchorCurrent(expectedAnchor) ? observed.final : null;
     } catch {
       return null;
     }
@@ -569,7 +562,6 @@ export class NewMaterialTracker<T extends object> {
     const abort = () => this.sealLifecycle();
     signal.addEventListener('abort', abort, { once: true });
     this.admissionSignalCleanup = () => signal.removeEventListener('abort', abort);
-    let lastNow = preview.startedAt;
     const intact = (): boolean =>
       this.admissionPending &&
       !this.restorePending &&
@@ -582,108 +574,29 @@ export class NewMaterialTracker<T extends object> {
       this.exact.size === 0 &&
       !this.baselineDone &&
       ledger.rootAvailable(capturedContext.rootId);
-    const current = (): boolean => {
-      if (!intact()) return false;
-      try {
-        const now = monotonicNow();
-        if (!Number.isFinite(now) || now < lastNow || now >= preview.expiresAt || !intact())
-          return false;
-        lastNow = now;
-        return hostCurrent() === true && intact();
-      } catch {
-        return false;
-      }
-    };
-    const ownersCurrent = (): boolean => {
-      if (!current()) return false;
-      for (const candidate of preview.candidates) {
-        if (
-          !intact() ||
-          resolveNativeOwner(candidate.proof.version.sourceId) !== candidate.owner ||
-          !intact()
-        )
-          return false;
-      }
-      return current();
-    };
-    const observe = async (): Promise<boolean> => {
-      if (!current()) return false;
-      const inventory = await reader.completeMarkdownInventory(signal);
-      if (
-        !current() ||
-        inventory.rootId !== capturedContext.rootId ||
-        inventory.sources.length !== preview.candidates.length
-      )
-        return false;
-      if (
-        !inventory.sources.every((proof, index) =>
-          sameProof(proof, preview.candidates[index]!.proof),
-        )
-      )
-        return false;
-      return ownersCurrent();
-    };
-    const guard = { signal, revalidate: observe, current: ownersCurrent };
-    let publicationInFlight = false,
-      durableCommitted = false;
-    try {
-      if (!(await observe()) || !current()) return 'denied';
-      let empty = await ledger.read();
-      if (!current()) return 'denied';
-      if (empty === null) {
-        publicationInFlight = true;
-        empty = await ledger.initializeEmptyEpochForInitialBaseline(guard);
-        publicationInFlight = false;
-      }
-      if (
-        !current() ||
-        empty.snapshot.rootId !== capturedContext.rootId ||
-        empty.snapshot.revision !== 0 ||
-        empty.snapshot.baselineAdmitted ||
-        empty.snapshot.entries.length !== 0
-      )
-        return 'denied';
-      const entries = preview.candidates.map((candidate) =>
-        Object.freeze({
-          sourceId: candidate.proof.version.sourceId,
-          state: 'existing' as const,
-          origin: 'baseline' as const,
-          originVersionId: candidate.proof.version.versionId,
-          proof: copyProof(candidate.proof),
-        }),
-      );
-      publicationInFlight = true;
-      const committed = await ledger.commitInitialBaseline(
-        empty.anchor.snapshotSha256,
-        entries,
-        guard,
-      );
-      publicationInFlight = false;
-      durableCommitted = true;
-      // The commit result does not confer live authority. Re-observe all
-      // originals and owners; fence the exact ledger anchor before publication.
-      if (
-        !(await observe()) ||
-        !ownersCurrent() ||
-        !ledger.committedAnchorCurrent(committed.anchor) ||
-        !intact()
-      )
-        return 'committed-not-live';
-      for (const candidate of preview.candidates)
-        this.exact.set(candidate.proof.version.sourceId, baselineAdmissionEntry(candidate));
-      this.baselineDone = true;
-      this.durableEpoch = true;
-      this.durableAnchor = committed.anchor;
-      this.durableSignal = signal;
-      return 'admitted';
-    } catch (error) {
-      if (durableCommitted) return 'committed-not-live';
-      if (error instanceof InitialBaselinePublicationError) return error.outcome;
-      return publicationInFlight ? 'uncertain-publication' : 'denied';
-    } finally {
-      if (!this.baselineDone) this.sealLifecycle();
-      this.admissionPending = false;
-    }
+    return executeInitialBaseline({
+      ledger,
+      reader,
+      preview,
+      rootId: capturedContext.rootId,
+      signal,
+      hostCurrent,
+      monotonicNow,
+      resolveNativeOwner,
+      intact,
+      publish: (anchor) => {
+        for (const candidate of preview.candidates)
+          this.exact.set(candidate.proof.version.sourceId, baselineAdmissionEntry(candidate));
+        this.baselineDone = true;
+        this.durableEpoch = true;
+        this.durableAnchor = anchor;
+        this.durableSignal = signal;
+      },
+      finish: () => {
+        if (!this.baselineDone) this.sealLifecycle();
+        this.admissionPending = false;
+      },
+    });
   }
 
   /**
@@ -737,37 +650,16 @@ export class NewMaterialTracker<T extends object> {
     const current = () => intact() && host.current() === true && intact();
     let published = false;
     try {
-      if (!current()) return false;
-      const loaded = await ledger.read();
-      if (!loaded || loaded.snapshot.rootId !== capturedContext.rootId || !current()) return false;
-      const draft = new LifecycleRestoreProjection<T>();
+      const candidate = await collectLifecycleRestoreCandidate({
+        ledger,
+        reader,
+        host,
+        rootId: capturedContext.rootId,
+        current,
+      });
+      if (!candidate) return false;
+      const { draft, loaded, committed } = candidate;
       const restored = draft.entries;
-      for (const record of loaded.snapshot.entries) {
-        if (!current()) return false;
-        if (!('proof' in record)) {
-          restored.set(record.sourceId, record.state);
-          continue;
-        }
-        const path = record.sourceId,
-          first = host.resolveNativeOwner(path);
-        if (!objectIdentity(first) || !draft.bind(first, path)) {
-          restored.set(path, 'ambiguous');
-          continue;
-        }
-        let observed: DescriptorLifecycleProof;
-        try {
-          observed = await reader.readLifecycleProof(path);
-        } catch {
-          restored.set(path, 'ambiguous');
-          continue;
-        }
-        if (!current()) return false;
-        draft.observe(record, first, host.resolveNativeOwner(path), observed);
-      }
-      if (!current() || restored.size !== loaded.snapshot.entries.length) return false;
-      // The backend verifies the current committed anchor on each read. The
-      // trusted host serializes this whole operation with writes and close.
-      const committed = await ledger.read();
       if (!committed || !sameLedgerAnchor(committed.anchor, loaded.anchor) || !current())
         return false;
       // All native owners are resolved again after the last await. Detect
@@ -813,201 +705,71 @@ export class NewMaterialTracker<T extends object> {
     // Reserve before reading any caller-owned object, including accessors
     // and proxies. Capture the original authority before any reentrant code.
     this.admissionPending = true;
-    let durableCommitted = false,
-      published = false;
-    try {
-      const capturedContext = this.context,
-        revision = this.lifecycleRevision,
-        sequence = this.eventSequence;
-      const signal = this.durableSignal,
-        expectedAnchor = this.durableAnchor;
-      if (
-        !this.durableEpoch ||
-        !expectedAnchor ||
-        !signal ||
-        !capturedContext ||
-        this.restorePending ||
-        !this.current(capturedContext) ||
-        !this.baselineDone ||
-        this.pending ||
-        this.legacyTouched ||
-        !this.legacy.pristine() ||
-        !(ledger instanceof DurableLifecycleLedger) ||
-        !(reader instanceof BoundedVaultReader)
-      )
-        return 'denied';
-      const suppliedContext = Object.freeze({
-        rootId: context.rootId,
-        scopeId: context.scopeId,
-        rulesRevision: context.rulesRevision,
-        host: context.host,
-        session: context.session,
-      });
-      const suppliedEvent = input?.event;
-      if (!suppliedEvent || !host) return 'denied';
-      const event = Object.freeze({ kind: suppliedEvent.kind, sequence: suppliedEvent.sequence });
-      input = Object.freeze({
-        event,
-        owner: input.owner,
-        sourceId: input.sourceId,
-        destinationId: input.destinationId,
-        current: input.current,
-      });
-      host = Object.freeze({
-        signal: host.signal,
-        current: host.current,
-        resolveNativeOwner: host.resolveNativeOwner,
-      });
-      const intact = () =>
-        ledger.rootAvailable(capturedContext.rootId) &&
-        this.admissionPending &&
-        !this.restorePending &&
-        !signal.aborted &&
-        this.current(capturedContext) &&
-        this.lifecycleRevision === revision &&
-        this.eventSequence === sequence &&
-        this.durableAnchor === expectedAnchor &&
-        this.durableSignal === signal &&
-        !this.legacyTouched &&
-        this.legacy.pristine();
-      if (
-        !this.current(suppliedContext) ||
-        reader.rootId !== capturedContext.rootId ||
-        host.signal !== signal ||
-        !(signal instanceof AbortSignal) ||
-        typeof host.current !== 'function' ||
-        typeof host.resolveNativeOwner !== 'function' ||
-        !objectIdentity(input.owner) ||
-        typeof input.current !== 'function' ||
-        !Number.isSafeInteger(event.sequence) ||
-        event.sequence !== sequence + 1 ||
-        !['create', 'modify', 'rename', 'delete'].includes(event.kind) ||
-        !validPath(input.sourceId) ||
-        (event.kind === 'rename'
-          ? !validPath(input.destinationId ?? '') || input.destinationId === input.sourceId
-          : input.destinationId !== undefined) ||
-        !intact()
-      )
-        return 'denied';
-      const current = (): boolean => {
-        if (!intact()) return false;
-        try {
-          return host.current() === true && intact() && input.current() === true && intact();
-        } catch {
-          return false;
-        }
-      };
-      const expected = (): boolean => {
-        for (const entry of this.exact.values()) {
-          if (!admitted(entry) && entry === 'ambiguous') return false;
-        }
-        return true;
-      };
-      const prior = (): Admitted<T> | null => {
-        const value = this.exact.get(input.sourceId);
-        return admitted(value) ? value : null;
-      };
-      const ownerBindings = (records: ReadonlyMap<string, Entry<T>>): boolean => {
-        if (!current()) return false;
-        const seen = new Set<T>();
-        for (const [path, entry] of records) {
-          if (!admitted(entry)) {
-            if (entry !== 'deleted' || host.resolveNativeOwner(path) !== null || !current())
-              return false;
-            continue;
-          }
-          if (seen.has(entry.owner) || host.resolveNativeOwner(path) !== entry.owner || !current())
-            return false;
-          seen.add(entry.owner);
-        }
-        return current();
-      };
-      if (!expected() || !current()) return 'denied';
-      const loaded = await ledger.read();
-      if (
-        !loaded ||
-        !sameLedgerAnchor(loaded.anchor, expectedAnchor) ||
-        !loaded.snapshot.baselineAdmitted ||
-        loaded.snapshot.rootId !== capturedContext.rootId ||
-        !current() ||
-        loaded.snapshot.entries.length !== this.exact.size ||
-        !loaded.snapshot.entries.every((record) =>
-          sameLedgerEntry(this.exact.get(record.sourceId), record),
-        )
-      )
-        return 'denied';
-      const old = prior();
-      if (event.kind === 'create') {
-        if (
-          old ||
-          this.exact.get(input.sourceId) === 'ambiguous' ||
-          host.resolveNativeOwner(input.sourceId) !== input.owner ||
-          !current()
-        )
-          return 'denied';
-      } else if (
-        !old ||
-        old.owner !== input.owner ||
-        !sameLedgerEntry(
-          old,
-          loaded.snapshot.entries.find((record) => record.sourceId === input.sourceId),
-        )
-      ) {
-        return 'denied';
-      }
-      const observe = async (): Promise<{
-        delta: LiveTransitionDelta;
-        records: Map<string, Entry<T>>;
-      } | null> => {
-        if (!current()) return null;
-        const inventory = await reader.completeMarkdownInventory(signal);
-        if (!current() || inventory.rootId !== capturedContext.rootId) return null;
-        return projectLiveTransition(
-          inventory.sources,
-          this.exact,
-          input,
-          old,
-          host,
-          current,
-          ownerBindings,
-        );
-      };
-      const first = await observe();
-      if (!first || !current()) return 'denied';
-      const committed = await ledger.commitLiveTransition(loaded.anchor, first.delta, {
-        signal,
-        revalidate: async () => {
-          const checked = await observe();
-          return !!checked && sameLiveDelta(checked.delta, first.delta) && current();
-        },
-        current: () => ownerBindings(first.records),
-      });
-      durableCommitted = true;
-      const final = await observe();
-      if (
-        !final ||
-        !sameLiveDelta(final.delta, first.delta) ||
-        !ownerBindings(final.records) ||
-        !ledger.committedAnchorCurrent(committed.anchor) ||
-        !intact()
-      )
-        return 'committed-not-live';
-      // No callback or await after the final anchor and authority fence.
-      this.exact.clear();
-      for (const [path, entry] of final.records) this.exact.set(path, entry);
-      this.eventSequence = event.sequence;
-      this.lifecycleRevision++;
-      this.durableAnchor = committed.anchor;
-      published = true;
-      return 'admitted';
-    } catch (error) {
-      if (durableCommitted) return 'committed-not-live';
-      if (error instanceof LiveTransitionPublicationError) return error.outcome;
-      return 'denied';
-    } finally {
-      if (!published) this.sealLifecycle();
-      this.admissionPending = false;
-    }
+    return executeLiveTransition({
+      context,
+      ledger,
+      reader,
+      host,
+      input,
+      exact: this.exact,
+      capture: () => this.captureLiveAuthority(ledger, reader),
+      publish: (records, sequence, anchor) => {
+        this.exact.clear();
+        for (const [path, entry] of records) this.exact.set(path, entry);
+        this.eventSequence = sequence;
+        this.lifecycleRevision++;
+        this.durableAnchor = anchor;
+      },
+      finish: (published) => {
+        if (!published) this.sealLifecycle();
+        this.admissionPending = false;
+      },
+    });
+  }
+  private captureLiveAuthority(
+    ledger: DurableLifecycleLedger,
+    reader: BoundedVaultReader,
+  ): LiveAdmissionAuthority | null {
+    const capturedContext = this.context,
+      revision = this.lifecycleRevision,
+      sequence = this.eventSequence;
+    const signal = this.durableSignal,
+      expectedAnchor = this.durableAnchor;
+    if (
+      !this.durableEpoch ||
+      !expectedAnchor ||
+      !signal ||
+      !capturedContext ||
+      this.restorePending ||
+      !this.current(capturedContext) ||
+      !this.baselineDone ||
+      this.pending ||
+      this.legacyTouched ||
+      !this.legacy.pristine() ||
+      !(ledger instanceof DurableLifecycleLedger) ||
+      !(reader instanceof BoundedVaultReader)
+    )
+      return null;
+    const intact = () =>
+      ledger.rootAvailable(capturedContext.rootId) &&
+      this.admissionPending &&
+      !this.restorePending &&
+      !signal.aborted &&
+      this.current(capturedContext) &&
+      this.lifecycleRevision === revision &&
+      this.eventSequence === sequence &&
+      this.durableAnchor === expectedAnchor &&
+      this.durableSignal === signal &&
+      !this.legacyTouched &&
+      this.legacy.pristine();
+    return {
+      capturedContext,
+      sequence,
+      signal,
+      expectedAnchor,
+      intact,
+      contextCurrent: (context) => this.current(context),
+    };
   }
   /** Immutable bounded evidence for a future host-authorized ledger commit. */
   exportCommittedLifecycleEvidence(context: LifecycleContext): LifecycleRestoreEvidence | null {

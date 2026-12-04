@@ -7,6 +7,7 @@ import {
   objectIdentity,
   sameLedgerAnchor,
   sameLedgerEntry,
+  sameLifecycleObservations,
   sameProof,
   type Entry,
   type Admitted,
@@ -105,4 +106,20 @@ export async function observeLifecycleEntries<T extends object>(input: {
     );
   }
   return current() ? Object.freeze(observations) : null;
+}
+
+/** Candidate collection only. The tracker performs the final epoch and owner
+ * fence after this asynchronous handoff, before returning evidence. */
+export async function collectLifecycleObservationCandidate<T extends object>(
+  input: Parameters<typeof observeLifecycleEntries<T>>[0],
+): Promise<{
+  final: readonly LifecycleObservation[];
+  anchor: Awaited<ReturnType<DurableLifecycleLedger['read']>>;
+} | null> {
+  const first = await observeLifecycleEntries(input);
+  if (!first || !input.current()) return null;
+  const final = await observeLifecycleEntries(input);
+  if (!final || !sameLifecycleObservations(first, final)) return null;
+  const anchor = await input.ledger.read();
+  return { final, anchor };
 }
