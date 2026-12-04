@@ -15,7 +15,11 @@ import os from 'node:os';
 import { EvidenceGenerator, type GeneratedEvidenceClaim } from '../ai/generation-evidence';
 import { EvidenceReranker } from '../ai/rerank-evidence';
 import { pilotConfig } from '../ai/loopback-rerank';
-import { bindActiveDeadline, remainingOperationMs, deadlineFailure, cancelActiveDeadline } from '../ai/active-deadline';
+import {
+  bindActiveDeadline,
+  remainingOperationMs,
+  cancelActiveDeadline,
+} from '../ai/active-deadline';
 import { RerankRuntimeProfiles, type RerankAdmission } from '../ai/rerank-profile';
 import { configDigest, type Classification } from '../ai/disclosure';
 import {
@@ -89,14 +93,15 @@ import { ActiveEvidenceOperationOwner } from './active-evidence-operation-owner'
 import {
   PreparedEvidencePreviewOwner,
   preparedEvidencePreviewConfigurationCurrent,
-  type PreparedEvidenceRole,
 } from './prepared-evidence-preview-owner';
 import { OptionalPolicyOperationOwner } from './optional-policy-operation-owner';
 import {
   GenerationTransitionOwner,
   type GenerationTransition,
 } from './generation-transition-owner';
-import { dispatchConfirmedEvidence } from './confirmed-evidence-dispatch';
+import { prepareOptionalEvidence } from './optional-evidence-prepare';
+import { prepareOptionalPolicy, type PreparationIdentity } from './optional-policy-preparation';
+import { confirmOptionalEvidence } from './optional-evidence-confirm';
 import {
   RetainedGenerationLifecycle,
   type RetainedChatClassificationDraft,
@@ -156,13 +161,15 @@ const MAX_SOURCE_RETIREMENT_OBLIGATIONS = 4096;
 // admitting a new one. Source events never consume concrete reservations.
 const MAX_CONCRETE_RETIREMENT_OWNERS = 8;
 export type { SourceRevisionSeal } from './source-authority';
-type EvidenceRole = PreparedEvidenceRole;
-export const EVIDENCE_PREVIEW_TTL_MS = 300_000;
-export type RerankPreview = { role: EvidenceRole; sequence: number; revision: number; expiresUnixMs: number; config: ProviderConfig; scopeId: string; query: string; hits: EvidenceHit[]; runtimeProfileBinding?: string; runtimeProfileDigest?: string; credentialStamp?:GenerationCredentialStamp; policy?:GenerationPolicyBinding };
-// Internal elapsed-time deadlines are never taken from the returned preview.
-type BoundGenerationCredential = {owner:object;viewOwner:object;configuration:string;stamp:GenerationCredentialStamp};
-type ActiveEvidenceOperation = { abort: AbortController; context: CallContext; revision: number; credential?:BoundGenerationCredential };
-type PendingEvidencePreview = { preview: RerankPreview; monotonicStartedMs: number; bootStartedSeconds: number; credential?:BoundGenerationCredential; policyContext?:CallContext;policyAbort?:AbortController; policyPort?:GenerationPolicyPort|RerankPolicyPort };
+import {
+  EVIDENCE_PREVIEW_TTL_MS,
+  type EvidenceRole,
+  type RerankPreview,
+  type BoundGenerationCredential,
+  type ActiveEvidenceOperation,
+  type PendingEvidencePreview,
+} from './optional-evidence-contracts';
+export { EVIDENCE_PREVIEW_TTL_MS, type RerankPreview } from './optional-evidence-contracts';
 import {
   SCOPED_RETRIEVAL_TIMEOUT_MS,
   MAX_CHAT_SESSIONS,
@@ -1668,30 +1675,36 @@ export class SearchController {
   async prepareRerankWithPolicy(token:string,viewOwner:object=this.defaultGenerationView):Promise<RerankPreview> {
     return this.preparePolicyEvidence('reranking',token,viewOwner);
   }
-  private async preparePolicyEvidence(
+  private preparePolicyEvidence(
     role: EvidenceRole,
     token: string,
     viewOwner: object,
   ): Promise<RerankPreview> {
+    return prepareOptionalPolicy(role, token, viewOwner, this.optionalPolicyOperations, {
+      admit: (role, viewOwner) => this.admitPolicyPreparation(role, viewOwner),
+      prepare: (role, token, viewOwner) =>
+        role === 'generation'
+          ? this.prepareGenerationUnchecked(token, viewOwner, false)
+          : this.prepareEvidence(role, token, viewOwner, false),
+      prepared: (role) => this.prepared[role],
+      owns: (preparation, pending, preview, policy, viewOwner) =>
+        this.policyPreparationCurrent(role, preparation, pending, preview, policy, viewOwner),
+      evaluate: (preview, context, credential, current) =>
+        this.evaluatePolicy(preview, context, credential, current),
+      schedule: (role, pending, delay) => this.previewExpiry.schedule(role, pending, delay),
+      currentPreview: (role) => this.currentPreview(role),
+      emit: () => this.emitEvidence(),
+      cancel: (role) => this.cancelEvidence(role),
+    });
+  }
+  private admitPolicyPreparation(
+    role: EvidenceRole,
+    viewOwner: object,
+  ): GenerationPolicyPort | RerankPolicyPort {
     const policy =
       role === 'generation' ? this.selectedGenerationPolicy() : this.selectedRerankPolicy();
     if (!policy) throw new ProviderFailure('NOT_READY');
-    if (
-      this.generationCredential.exclusiveBusy ||
-      this.generationAdmissionDepth ||
-      this.generationPolicyPreparation ||
-      this.generationPolicyGate.busy ||
-      this.generationTransition ||
-      this.generationPreviewReading ||
-      this.scopedRetrieval ||
-      (role === 'reranking' &&
-        (this.prepared.generation ||
-          this.activeEvidence.generation ||
-          (this.prepared.reranking?.credential &&
-            this.prepared.reranking.credential.viewOwner !== viewOwner))) ||
-      (role === 'generation' &&
-        (this.prepared.reranking?.credential || this.activeEvidence.reranking?.credential))
-    )
+    if (this.policyPreparationBusy() || this.policyRoleBusy(role, viewOwner))
       throw new ProviderFailure('BUSY');
     if (
       !this.generationViewCurrent(viewOwner) ||
@@ -1700,72 +1713,67 @@ export class SearchController {
     )
       throw new ProviderFailure('NOT_READY');
     if (!this.concreteAdmissionAvailable()) throw new ProviderFailure('BUSY');
-    const preparation = this.optionalPolicyOperations.claimPreparation(role);
-    let pending: PendingEvidencePreview | undefined;
-    try {
-      // Do not publish a credential-bearing policy preview before the exact
-      // host binding exists.  An observer must only ever see a preview whose
-      // synchronous currentness guard can validate its selected policy port.
-      const preview =
-        role === 'generation'
-          ? this.prepareGenerationUnchecked(token, viewOwner, false)
-          : this.prepareEvidence(role, token, viewOwner, false);
-      pending = this.prepared[role];
-      this.optionalPolicyOperations.bindPreparation(preparation, pending);
-      if (pending) pending.policyPort = policy;
-      const owns = () =>
-        !!pending &&
-        this.generationPolicyPreparation === preparation &&
-        !preparation.abort.signal.aborted &&
-        this.prepared[role] === pending &&
-        pending.preview.sequence === preview.sequence &&
-        this.revision === preview.revision &&
-        !this.sharedAuthorityTransition() &&
-        !this.disposed &&
-        !!pending.credential &&
-        pending.credential.viewOwner === viewOwner &&
-        this.boundCredentialCurrent(pending.credential) &&
-        this.evidencePreviewConfigurationCurrent(preview) &&
-        this.profileCurrent(preview) &&
-        (role === 'generation' ? this.selectedGenerationPolicy() : this.selectedRerankPolicy()) ===
-          policy &&
-        this.prepared[role] === pending &&
-        this.revision === preview.revision &&
-        !preparation.abort.signal.aborted;
-      if (!owns()) throw new ProviderFailure('CANCELLED');
-      const context = bindActiveDeadline(
-        {
-          signal: preparation.abort.signal,
-          deadlineUnixMs: Math.min(
-            preview.expiresUnixMs,
-            Date.now() + preview.config.limits.timeoutMs,
-          ),
-        },
-        preview.config.limits.timeoutMs,
-      );
-      this.optionalPolicyOperations.bindPreparation(preparation, pending, context);
-      const binding = await this.evaluatePolicy(preview, context, pending!.credential!, owns);
-      if (!owns()) throw new ProviderFailure('CANCELLED');
-      pending!.preview = Object.freeze({
-        ...preview,
-        policy: binding,
-        expiresUnixMs: binding.deadlineUnixMs,
-      }) as RerankPreview;
-      pending!.policyContext = context;
-      pending!.policyAbort = preparation.abort;
-      this.previewExpiry.schedule(role, pending!, remainingOperationMs(context));
-      if (this.currentPreview(role) !== pending) throw new ProviderFailure('CANCELLED');
-      this.emitEvidence();
-      // Evidence listeners are synchronous and may replace or revoke policy.
-      // Recheck after publication before returning a usable preview capability.
-      if (this.currentPreview(role) !== pending) throw new ProviderFailure('CANCELLED');
-      return structuredClone(pending!.preview);
-    } catch (error) {
-      if (pending && this.prepared[role] === pending) this.cancelEvidence(role);
-      throw error instanceof ProviderFailure ? error : new ProviderFailure('DISCLOSURE_DENIED');
-    } finally {
-      this.optionalPolicyOperations.releasePreparation(preparation);
-    }
+    return policy;
+  }
+  private policyPreparationBusy(): boolean {
+    return !!(
+      this.generationCredential.exclusiveBusy ||
+      this.generationAdmissionDepth ||
+      this.generationPolicyPreparation ||
+      this.generationPolicyGate.busy ||
+      this.generationTransition ||
+      this.generationPreviewReading ||
+      this.scopedRetrieval
+    );
+  }
+  private policyRoleBusy(role: EvidenceRole, viewOwner: object): boolean {
+    return !!(
+      (role === 'reranking' &&
+        (this.prepared.generation ||
+          this.activeEvidence.generation ||
+          (this.prepared.reranking?.credential &&
+            this.prepared.reranking.credential.viewOwner !== viewOwner))) ||
+      (role === 'generation' &&
+        (this.prepared.reranking?.credential || this.activeEvidence.reranking?.credential))
+    );
+  }
+  private policyPreparationCurrent(
+    role: EvidenceRole,
+    preparation: PreparationIdentity,
+    pending: PendingEvidencePreview,
+    preview: RerankPreview,
+    policy: GenerationPolicyPort | RerankPolicyPort,
+    viewOwner: object,
+  ): boolean {
+    return (
+      this.policyPreparationOwned(role, preparation, pending, preview) &&
+      !!pending.credential &&
+      pending.credential.viewOwner === viewOwner &&
+      this.boundCredentialCurrent(pending.credential) &&
+      this.evidencePreviewConfigurationCurrent(preview) &&
+      this.profileCurrent(preview) &&
+      (role === 'generation' ? this.selectedGenerationPolicy() : this.selectedRerankPolicy()) ===
+        policy &&
+      this.prepared[role] === pending &&
+      this.revision === preview.revision &&
+      !preparation.abort.signal.aborted
+    );
+  }
+  private policyPreparationOwned(
+    role: EvidenceRole,
+    preparation: PreparationIdentity,
+    pending: PendingEvidencePreview,
+    preview: RerankPreview,
+  ): boolean {
+    return (
+      this.generationPolicyPreparation === preparation &&
+      !preparation.abort.signal.aborted &&
+      this.prepared[role] === pending &&
+      pending.preview.sequence === preview.sequence &&
+      this.revision === preview.revision &&
+      !this.sharedAuthorityTransition() &&
+      !this.disposed
+    );
   }
   private prepareGenerationUnchecked(token:string,viewOwner:object,publish=true):RerankPreview {
     if (!this.generationViewCurrent(viewOwner)) throw new ProviderFailure('NOT_READY');
@@ -1925,124 +1933,59 @@ export class SearchController {
     viewOwner: object = this.defaultGenerationView,
     publish = true,
   ): RerankPreview {
-    if (this.generationCredential.exclusiveBusy) throw new ProviderFailure('BUSY');
-    if (this.sharedAuthorityTransition() || this.roleRetirement(role))
-      throw new ProviderFailure('NOT_READY');
-    // Replacing consent is a single commit. In particular no observer can
-    // prepare another preview between clearing the old timer and owning the new one.
-    const transition =
-      role === 'generation' || token !== undefined
-        ? this.generationTransitions.claim({}, role, viewOwner)
-        : undefined;
-    const revision = this.revision;
-    const removed = this.clearPreview(role);
-    let changed = removed;
-    try {
-      const port = this.port(role),
-        pref = port?.config();
-      if (role === 'reranking' && pref?.state !== 'configured') this.rerankProfiles.revoke();
-      if (!pref || pref.state === 'disabled') throw new ProviderFailure('DISABLED');
-      if (pref.state !== 'configured') throw new ProviderFailure('CONFIG_INVALID');
-      const config = pilotConfig(pref);
-      const scopeId = port?.scopeId(),
-        response = this.state.response;
-      if (
-        this.disposed ||
-        !this.enabled ||
-        this.paused ||
-        this.activeEvidence.current(role) ||
-        !isDigest(scopeId) ||
-        !this.lastQuery.trim() ||
-        !response ||
-        response.status !== 'ok' ||
-        response.executedMode !== 'lexical' ||
-        !response.hits.length ||
-        this.engine?.status().attachmentCoverage !== undefined ||
-        response.hits.some((hit) =>
-          hit.sourceLocators.some((loc) => loc.locatorKind !== 'markdown'),
-        ) ||
-        this.engine?.status().generationId !== response.indexGenerationId
-      )
-        throw new ProviderFailure('NOT_READY');
-      if (
-        response.hits.length > config.limits.maxCandidates ||
-        Buffer.byteLength(this.lastQuery) +
-          response.hits.reduce((n, hit) => n + Buffer.byteLength(hit.originalExcerpt), 0) >
-          config.limits.maxInputBytes
-      )
-        throw new ProviderFailure('LIMIT_EXCEEDED');
-      const admission =
-        role === 'reranking' ? this.currentRerankAdmission(config, scopeId) : undefined;
-      const monotonicStartedMs = performance.now();
-      const bootStartedSeconds = os.uptime();
-      const expiresUnixMs = Date.now() + EVIDENCE_PREVIEW_TTL_MS;
-      if (![monotonicStartedMs, bootStartedSeconds, expiresUnixMs].every(Number.isFinite))
-        throw new ProviderFailure('NOT_READY');
-      let credential: BoundGenerationCredential | undefined;
-      if (transition) {
-        const configuration = configDigest(role, config);
-        const nowScope = port?.scopeId(),
-          now = port?.config();
+    return prepareOptionalEvidence(role, token, viewOwner, publish, {
+      transitions: this.generationTransitions,
+      credential: this.generationCredential,
+      admit: (role) => {
+        if (this.generationCredential.exclusiveBusy) throw new ProviderFailure('BUSY');
+        if (this.sharedAuthorityTransition() || this.roleRetirement(role))
+          throw new ProviderFailure('NOT_READY');
+      },
+      clear: (role) => this.clearPreview(role),
+      port: (role) => this.port(role),
+      revokeProfile: () => this.rerankProfiles.revoke(),
+      response: () => this.state.response,
+      requireLexicalEvidence: (role, scopeId, response) => {
         if (
-          now?.state !== 'configured' ||
-          configDigest(role, now) !== configuration ||
-          nowScope !== scopeId ||
-          this.generationTransition !== transition ||
-          this.revision !== revision ||
-          this.sharedAuthorityTransition() ||
-          !this.generationViewCurrent(viewOwner)
+          this.disposed ||
+          !this.enabled ||
+          this.paused ||
+          this.activeEvidence.current(role) ||
+          !isDigest(scopeId) ||
+          !this.lastQuery.trim() ||
+          !response ||
+          response.status !== 'ok' ||
+          response.executedMode !== 'lexical' ||
+          !response.hits.length ||
+          !this.lexicalEvidenceSourceCurrent(response)
         )
-          throw new ProviderFailure('CANCELLED');
-        const attempt = this.generationCredential.begin(transition.owner, configuration);
-        credential = {
-          owner: transition.owner,
-          viewOwner,
-          configuration,
-          stamp: this.generationCredential.complete(attempt, token),
-        };
-      }
-      const preview = structuredClone({
-        role,
-        sequence: ++this.sequence,
-        revision: this.revision,
-        expiresUnixMs,
-        config,
-        scopeId,
-        query: this.lastQuery,
-        hits: response.hits,
-        ...(admission
-          ? {
-              runtimeProfileBinding: admission.bindingDigest,
-              runtimeProfileDigest: admission.profileDigest,
-            }
-          : {}),
-        ...(credential ? { credentialStamp: credential.stamp } : {}),
-      });
-      const pending = { preview, monotonicStartedMs, bootStartedSeconds, credential };
-      this.claimPrepared(role, pending);
-      this.previewExpiry.schedule(role, pending, EVIDENCE_PREVIEW_TTL_MS);
-      changed = true;
-      return structuredClone(preview);
-    } catch (error) {
-      if (
-        role === 'reranking' &&
-        !this.disposed &&
-        !this.activeEvidence.current('reranking') &&
-        error instanceof ProviderFailure &&
-        error.code === 'NOT_READY' &&
-        this.rerankPort?.config().state === 'configured'
-      ) {
-        this.state = { ...this.state, rerank: { phase: 'error', error: error.code, hits: [] } };
-        changed = true;
-      }
-      throw error;
-    } finally {
-      if (transition && this.generationTransitions.release(transition)) {
-        if (this.prepared[role]?.credential?.owner !== transition.owner)
-          this.generationCredential.revoke(transition.owner);
-      }
-      if (changed && publish) this.emitEvidence();
-    }
+          throw new ProviderFailure('NOT_READY');
+      },
+      query: () => this.lastQuery,
+      rerankAdmission: (config, scope) => this.currentRerankAdmission(config, scope),
+      revision: () => this.revision,
+      sharedTransition: () => this.sharedAuthorityTransition(),
+      viewCurrent: (owner) => this.generationViewCurrent(owner),
+      nextSequence: () => ++this.sequence,
+      claim: (role, pending) => this.claimPrepared(role, pending),
+      schedule: (role, pending, delay) => this.previewExpiry.schedule(role, pending, delay),
+      prepared: (role) => this.prepared[role],
+      disposed: () => this.disposed,
+      active: (role) => this.activeEvidence.current(role),
+      publishNotReady: (code) => {
+        this.state = { ...this.state, rerank: { phase: 'error', error: code, hits: [] } };
+      },
+      emit: () => this.emitEvidence(),
+    });
+  }
+  private lexicalEvidenceSourceCurrent(response: SearchResponse): boolean {
+    return (
+      this.engine?.status().attachmentCoverage === undefined &&
+      !response.hits.some((hit) =>
+        hit.sourceLocators.some((loc) => loc.locatorKind !== 'markdown'),
+      ) &&
+      this.engine?.status().generationId === response.indexGenerationId
+    );
   }
   private revokeEvidence(): void {
     this.revokeGenerationTransition();
@@ -2172,194 +2115,119 @@ export class SearchController {
     try { return this.confirmEvidence('generation',preview,classification); }
     finally { this.generationAdmissionDepth--; }
   }
-  private async confirmEvidence(
+  private confirmEvidence(
     role: EvidenceRole,
     preview: RerankPreview,
     classification: 'synthetic' | 'public',
     token?: string,
   ): Promise<void> {
-    if (this.generationCredential.exclusiveBusy) throw new ProviderFailure('BUSY');
-    if (this.sharedAuthorityTransition() || this.roleRetirement(role))
-      throw new ProviderFailure('DISCLOSURE_DENIED');
-    const prior = this.prepared[role];
-    const pending = this.currentPreview(role, false);
-    if (!pending)
-      throw new ProviderFailure(
-        prior?.preview.policy &&
-          prior.preview.sequence === preview?.sequence &&
-          prior.preview.revision === preview?.revision
-          ? 'CANCELLED'
-          : 'DISCLOSURE_DENIED',
-      );
-    const { preview: approved, credential } = pending;
-    const transition = credential
-      ? this.generationTransitions.claim(credential.owner, role, credential.viewOwner)
-      : undefined;
-    this.clearPreview(role, true);
-    const retireCredential = (): void => {
-      if (credential) {
-        if (transition) this.generationTransitions.release(transition);
-        this.generationCredential.revoke(credential.owner);
-      }
-    };
-    try {
-      const port = this.port(role);
-      if (
-        !port ||
-        this.activeEvidence.current(role) ||
-        !['synthetic', 'public'].includes(classification) ||
-        (role === 'reranking' && classification !== 'synthetic') ||
-        JSON.stringify(approved) !== JSON.stringify(preview)
-      ) {
-        retireCredential();
-        this.emitEvidence();
-        throw new ProviderFailure('DISCLOSURE_DENIED');
-      }
-      const generationPolicy = role === 'generation' ? this.selectedGenerationPolicy() : undefined;
-      const rerankPolicy = role === 'reranking' ? this.selectedRerankPolicy() : undefined;
-      const policyPort = generationPolicy ?? rerankPolicy;
-      if (
-        !!approved.policy !== !!policyPort ||
-        (approved.policy && (!credential || policyPort !== pending.policyPort))
-      )
-        throw new ProviderFailure('DISCLOSURE_DENIED');
-      let operation: ActiveEvidenceOperation | undefined;
-      const current = (): boolean => {
-        const config = port.config();
-        return (
-          !this.disposed &&
-          this.enabled &&
-          !this.paused &&
-          this.revision === approved.revision &&
-          this.profileCurrent(approved) &&
-          port.scopeId() === approved.scopeId &&
-          config.state === 'configured' &&
-          configDigest(role, config) === configDigest(role, approved.config) &&
-          this.engine?.status().generationId === this.state.response?.indexGenerationId &&
-          this.state.response?.indexGenerationId === approved.hits[0]?.indexGenerationId &&
-          (!credential ||
-            (this.evidencePreviewConfigurationCurrent(approved) &&
-              this.boundCredentialCurrent(credential) &&
-              (operation
-                ? this.activeEvidence.current(role) === operation
-                : this.generationTransition === transition))) &&
-          (role === 'generation'
-            ? this.selectedGenerationPolicy()
-            : this.selectedRerankPolicy()) === policyPort &&
-          this.policyPreviewCurrent(role, pending) &&
-          (!credential ||
-            (this.boundCredentialCurrent(credential) &&
-              (operation
-                ? this.activeEvidence.current(role) === operation
-                : this.generationTransition === transition))) &&
-          this.revision === approved.revision &&
-          !this.disposed &&
-          !this.sharedAuthorityTransition()
-        );
-      };
-      if (!current()) {
-        retireCredential();
-        this.emitEvidence();
-        throw new ProviderFailure('CANCELLED');
-      }
-      const admission =
-        role === 'reranking'
-          ? this.currentRerankAdmission(approved.config, approved.scopeId)
-          : undefined;
-      const abort = pending.policyAbort ?? new AbortController();
-      const key = role === 'reranking' ? 'rerank' : 'generation';
-      const context =
-        pending.policyContext ??
-        bindActiveDeadline(
-          { signal: abort.signal, deadlineUnixMs: Date.now() + approved.config.limits.timeoutMs },
-          approved.config.limits.timeoutMs,
-        );
-      const { deadlineUnixMs } = context;
-      if (credential && (this.generationTransition !== transition || !current()))
-        throw new ProviderFailure('CANCELLED');
-      // Recheck local admission after effectful configuration/profile/credential
-      // callbacks and before claiming the role slot. A prepared policy owner may
-      // be transferred, never counted twice or substituted for a competing owner.
-      if (
-        this.sharedAuthorityTransition() ||
-        this.revision !== approved.revision ||
-        this.activeEvidence.current(role) ||
-        this.roleRetirement(role)
-      )
-        throw new ProviderFailure('CANCELLED');
-      if (!this.concreteAdmissionAvailable(abort)) throw new ProviderFailure('BUSY');
-      operation = { abort, context, revision: approved.revision, credential };
-      if (!this.activeEvidence.claim(role, operation)) throw new ProviderFailure('CANCELLED');
-      if (transition) this.generationTransitions.release(transition);
-      this.state = { ...this.state, [key]: { phase: 'running', error: null, hits: [] } };
-      try {
-        this.emitEvidence();
-        if (!current()) throw new ProviderFailure('CANCELLED');
-        const policyCheck = policyPort
-          ? () => this.evaluatePolicy(approved, context, credential!, current)
-          : undefined;
-        const capturedToken = credential
-          ? this.generationCredential.secret(
-              credential.owner,
-              credential.configuration,
-              credential.stamp,
-            )
-          : token!;
-        const hits = await dispatchConfirmedEvidence({
+    return confirmOptionalEvidence(role, preview, classification, token, {
+      admit: () => {
+        if (this.generationCredential.exclusiveBusy) throw new ProviderFailure('BUSY');
+        if (this.sharedAuthorityTransition() || this.roleRetirement(role))
+          throw new ProviderFailure('DISCLOSURE_DENIED');
+      },
+      prepared: () => this.prepared[role],
+      currentPreview: () => this.currentPreview(role, false),
+      transitions: this.generationTransitions,
+      consume: () => {
+        this.clearPreview(role, true);
+      },
+      credential: this.generationCredential,
+      port: () => this.port(role),
+      policy: () =>
+        role === 'generation' ? this.selectedGenerationPolicy() : this.selectedRerankPolicy(),
+      active: this.activeEvidence,
+      current: (approved, pending, credential, port, policy, transition, operation) =>
+        this.confirmationCurrent(
           role,
-          preview: approved,
-          classification,
-          token: capturedToken,
-          context,
-          deadlineUnixMs,
-          verify: (hit) => port.verify(hit),
-          current,
-          policyCheck,
-          admission,
-          runners: { reranking: this.reranker, generation: this.generator },
-        });
-        if (this.revision === approved.revision && !this.disposed) {
-          const valid = current();
-          remainingOperationMs(context);
-          if (!valid) throw new ProviderFailure('CANCELLED');
-          if (
-            this.activeEvidence.current(role) !== operation ||
-            this.revision !== approved.revision ||
-            this.disposed
-          )
-            return;
-          // Retire the operation before notifying listeners: a reentrant cancel
-          // now concerns a completed result, not a still-running deadline.
-          this.activeEvidence.settles(role, operation);
-          if (credential) this.generationCredential.revoke(credential.owner);
-          this.state = { ...this.state, [key]: { phase: 'results', error: null, hits } };
-          this.emitEvidence();
-        }
-      } catch (error) {
-        error = deadlineFailure(context) ?? error;
+          approved,
+          pending,
+          credential,
+          port,
+          policy,
+          transition,
+          operation,
+        ),
+      rerankAdmission: (config, scope) => this.currentRerankAdmission(config, scope),
+      admitOperation: (approved, abort) => {
         if (
-          this.activeEvidence.current(role) === operation &&
-          this.revision === approved.revision &&
-          !this.disposed
-        ) {
-          this.activeEvidence.settles(role, operation);
-          if (credential) this.generationCredential.revoke(credential.owner);
-          this.state = {
-            ...this.state,
-            [key]: {
-              phase: 'error',
-              error: error instanceof ProviderFailure ? error.code : 'NOT_READY',
-              hits: [],
-            },
-          };
-          this.emitEvidence();
-        }
-      } finally {
-        this.activeEvidence.settles(role, operation);
-      }
-    } finally {
-      retireCredential();
-    }
+          this.sharedAuthorityTransition() ||
+          this.revision !== approved.revision ||
+          this.activeEvidence.current(role) ||
+          this.roleRetirement(role)
+        )
+          throw new ProviderFailure('CANCELLED');
+        if (!this.concreteAdmissionAvailable(abort)) throw new ProviderFailure('BUSY');
+      },
+      publish: (state) => {
+        const key = role === 'reranking' ? 'rerank' : 'generation';
+        this.state = { ...this.state, [key]: state };
+      },
+      emit: () => this.emitEvidence(),
+      evaluate: (preview, context, credential, current) =>
+        this.evaluatePolicy(preview, context, credential, current),
+      runners: { reranking: this.reranker, generation: this.generator },
+      revisionCurrent: (revision) => this.revision === revision && !this.disposed,
+    });
+  }
+  private confirmationCurrent(
+    role: EvidenceRole,
+    approved: RerankPreview,
+    pending: PendingEvidencePreview,
+    credential: BoundGenerationCredential | undefined,
+    port: RerankPort,
+    policyPort: GenerationPolicyPort | RerankPolicyPort | undefined,
+    transition: GenerationTransition | undefined,
+    operation: ActiveEvidenceOperation | undefined,
+  ): boolean {
+    const config = port.config();
+    return (
+      this.confirmationSourceCurrent(role, approved, port, config) &&
+      (!credential ||
+        (this.evidencePreviewConfigurationCurrent(approved) &&
+          this.confirmationCredentialCurrent(role, credential, transition, operation))) &&
+      (role === 'generation' ? this.selectedGenerationPolicy() : this.selectedRerankPolicy()) ===
+        policyPort &&
+      this.policyPreviewCurrent(role, pending) &&
+      (!credential ||
+        this.confirmationCredentialCurrent(role, credential, transition, operation)) &&
+      this.revision === approved.revision &&
+      !this.disposed &&
+      !this.sharedAuthorityTransition()
+    );
+  }
+  private confirmationSourceCurrent(
+    role: EvidenceRole,
+    approved: RerankPreview,
+    port: RerankPort,
+    config: ProviderPreference,
+  ): boolean {
+    return (
+      !this.disposed &&
+      this.enabled &&
+      !this.paused &&
+      this.revision === approved.revision &&
+      this.profileCurrent(approved) &&
+      port.scopeId() === approved.scopeId &&
+      config.state === 'configured' &&
+      configDigest(role, config) === configDigest(role, approved.config) &&
+      this.engine?.status().generationId === this.state.response?.indexGenerationId &&
+      this.state.response?.indexGenerationId === approved.hits[0]?.indexGenerationId
+    );
+  }
+  private confirmationCredentialCurrent(
+    role: EvidenceRole,
+    credential: BoundGenerationCredential,
+    transition: GenerationTransition | undefined,
+    operation: ActiveEvidenceOperation | undefined,
+  ): boolean {
+    return (
+      this.boundCredentialCurrent(credential) &&
+      (operation
+        ? this.activeEvidence.current(role) === operation
+        : this.generationTransition === transition)
+    );
   }
   async open(index: number, expected?: EvidenceHit): Promise<ApiResult<null>> {
     const hit = this.state.response?.hits[index];

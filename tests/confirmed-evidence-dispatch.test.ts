@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { ProviderConfig } from '../plugin/src/ai/contracts';
 import type { EvidenceApproval } from '../plugin/src/ai/verified-evidence';
 import { configDigest } from '../plugin/src/ai/disclosure';
 import { RerankRuntimeProfiles } from '../plugin/src/ai/rerank-profile';
@@ -9,22 +8,13 @@ import {
   type ConfirmedEvidenceRunners,
 } from '../plugin/src/search/confirmed-evidence-dispatch';
 import { hash } from '../plugin/src/standalone/contracts';
-import { loopbackEvidence } from './helpers/loopback-evidence-fixture';
+import {
+  loopbackEvidence,
+  syntheticOptionalEvidenceConfig,
+} from './helpers/loopback-evidence-fixture';
 
 const scopeId = hash('confirmed-evidence-dispatch-scope');
-const config: ProviderConfig = {
-  state: 'configured',
-  transport: 'local',
-  origin: 'http://127.0.0.1:43123',
-  identity: { model: 'synthetic-dispatch', revision: '1' },
-  limits: {
-    timeoutMs: 1000,
-    maxInputBytes: 4096,
-    maxCandidates: 4,
-    maxOutputTokens: 128,
-    maxConcurrent: 1,
-  },
-};
+const config = syntheticOptionalEvidenceConfig('synthetic-dispatch', 1000);
 const { hits } = loopbackEvidence(scopeId, [{ text: 'dispatch evidence' }], 'dispatch-');
 const preview = { config, scopeId, query: 'confirmed dispatch', hits };
 const context = {

@@ -1,3 +1,4 @@
+import type { ProviderConfig } from '../../plugin/src/ai/contracts';
 import { hash, type EvidenceHit } from '../../plugin/src/standalone/contracts';
 import { parseMarkdown } from '../../plugin/src/standalone/markdown';
 
@@ -26,4 +27,20 @@ export function loopbackEvidence(
     };
   });
   return { bytes, hits };
+}
+
+export function syntheticOptionalEvidenceConfig(model: string, timeoutMs: number): ProviderConfig {
+  return {
+    state: 'configured',
+    transport: 'local',
+    origin: 'http://127.0.0.1:43123',
+    identity: { model, revision: '1' },
+    limits: {
+      timeoutMs,
+      maxInputBytes: 4096,
+      maxCandidates: 4,
+      maxOutputTokens: 128,
+      maxConcurrent: 1,
+    },
+  };
 }
