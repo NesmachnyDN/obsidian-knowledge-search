@@ -1,9 +1,5 @@
 import {
-  BOUNDS,
   StandaloneError,
-  hash,
-  validPath,
-  validDocumentPath,
   markdownGeneration,
   validateRequest,
   type IndexGeneration,
@@ -12,24 +8,18 @@ import {
   type EvidenceHit,
 } from './contracts';
 import type { AttachmentPort } from './attachment-port';
-import type { AttachmentAuthority } from './attachment-extraction';
+import type { AttachmentCardRef, AttachmentLinkResolver } from './attachment-cards';
 import {
-  collectAttachmentCards,
-  verifyAttachmentCard,
-  type AttachmentCardRef,
-  type AttachmentLinkResolver,
-} from './attachment-cards';
+  verifyAttachmentHit,
+  verifyRelatedCard,
+  type NavigationPorts,
+} from './attachment-navigation';
 import type { MarkdownParser } from './worker';
 import type { PolicyHost, PolicyEnvelope } from '../ai/processing-policy';
 import type { CallContext } from '../ai/contracts';
 import { type PolicyMetadataProof } from './shared';
 import type { SourceProvider } from './source';
 import type { GenerationStore } from './storage';
-import {
-  SegmentedGenerationStore,
-  segmentedAttachment,
-  type SegmentedGeneration,
-} from './segmented-generation';
 import {
   liveRevocationSignal,
   type HardSearchScope,
@@ -39,14 +29,7 @@ import { GraphOperationOwner } from './graph-operation-owner';
 import type { GraphScopeLease } from './graph-lifecycle';
 import { captureLocalGraphQuery } from './graph-query-execution';
 import type { LocalGraphLease, LocalGraphResult } from './graph-retrieval';
-import { loadedStatus, projectEngineState } from './engine-state';
-import {
-  ReconciliationInventory,
-  auditExistingSources,
-  currentProjection,
-} from './reconciliation-inventory';
-import { extractReconciliationTargets } from './reconciliation-extraction';
-import { planReconciliationPublication } from './reconciliation-publication';
+import { EngineLifecycle } from './engine-lifecycle';
 import {
   GenerationReconciliationState,
   type ActiveGeneration,
@@ -73,32 +56,17 @@ const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(res
 
 export class StandaloneEngine {
   private readonly reconciliation = new GenerationReconciliationState();
-  private segmentedStore: SegmentedGenerationStore | null = null;
-  private state: EngineState = {
-    status: 'unavailable',
-    generationId: null,
-    sources: 0,
-    records: 0,
-    error: null,
-    maintenanceWarning: null,
-    busy: false,
-  };
-  private work: Promise<void> | null = null;
+  private readonly lifecycle: EngineLifecycle;
   // One shared physical slot for parser-backed local policy/graph operations.
   private readonly localReads = new LocalReadSettlementOwner();
   private readonly graph: GraphOperationOwner;
-  private stopped = false;
-  private paused = false;
-  private maintenanceWarning: string | null = null;
-  private initialized = false;
-  private attachmentRun?: AbortController;
   private readonly hardSearchScope: HardSearchScope | undefined;
   private scopeRetired = false;
   private readonly revocableScope: boolean;
   private readonly sourceRetirementSignal: AbortSignal | undefined;
   constructor(
     private readonly provider: SourceProvider,
-    private readonly store: GenerationStore,
+    store: GenerationStore,
     private readonly parser: MarkdownParser,
     private readonly yieldJob: () => Promise<void> = yieldToHost,
     private readonly now: () => number = Date.now,
@@ -113,15 +81,15 @@ export class StandaloneEngine {
       scopeSealCurrent: () => this.scopeSealCurrent(),
       generation: () => this.generation,
       attachmentMode: () => !!this.attachments,
-      stopped: () => this.stopped,
-      paused: () => this.paused,
+      stopped: () => this.lifecycle.stopped,
+      paused: () => this.lifecycle.paused,
       ready: () =>
-        !this.stopped &&
-        !this.paused &&
-        this.state.status === 'ready' &&
-        !this.work &&
+        !this.lifecycle.stopped &&
+        !this.lifecycle.paused &&
+        this.lifecycle.state.status === 'ready' &&
+        !this.lifecycle.work &&
         !this.reconciliation.hasPendingWork,
-      publicationUncertain: () => this.publicationUncertain(),
+      publicationUncertain: () => this.lifecycle.publicationUncertain(),
       localReadBusy: () => this.localReads.busy(),
       reserveLocalRead: (physical) => this.reserveLocalRead(physical),
       hintsCurrent: (hints) => {
@@ -143,6 +111,24 @@ export class StandaloneEngine {
     this.sourceRetirementSignal = this.revocableScope
       ? (this.hardSearchScope as RevocableHardSearchScope).retirementSignal
       : undefined;
+    this.lifecycle = new EngineLifecycle(
+      {
+        provider,
+        store,
+        parser,
+        attachments,
+        hardScope: this.hardSearchScope,
+        scopeCurrent: () => this.scopeCurrent(),
+        requireScope: () => this.requireScope(),
+        scopeRetired: () => this.scopeRetired,
+        retireGraph: () => this.graph.retire(),
+        requestReconcile: () => this.reconcile(),
+        yieldJob: () => this.yieldJob(),
+        now: () => this.now(),
+      },
+      this.reconciliation,
+      this.localReads,
+    );
   }
   private get generation(): ActiveGeneration | null {
     return this.reconciliation.generation;
@@ -152,7 +138,7 @@ export class StandaloneEngine {
   }
   status(): EngineState {
     this.scopeCurrent();
-    return structuredClone(this.state);
+    return structuredClone(this.lifecycle.state);
   }
   /** Observe the existing scope at controller publication/presentation cuts. */
   sourceScopeCurrent(): boolean {
@@ -169,9 +155,9 @@ export class StandaloneEngine {
   private retireScope(): false {
     if (!this.scopeRetired) {
       this.scopeRetired = true;
-      this.attachmentRun?.abort();
+      this.reconciliation.abortAttachmentRun();
       this.reconciliation.clearForScopeRetirement();
-      this.recordState('unavailable', 'SEARCH_SCOPE_INVALID');
+      this.lifecycle.recordState('unavailable', 'SEARCH_SCOPE_INVALID');
     }
     return false;
   }
@@ -199,171 +185,26 @@ export class StandaloneEngine {
   private requireScope(): void {
     if (!this.scopeCurrent()) throw new StandaloneError('SEARCH_SCOPE_INVALID');
   }
-  private publicationUncertain(): boolean {
-    return this.segmentedStore?.isPublicationUncertain() ?? this.store.isPublicationUncertain();
+  start(): Promise<void> {
+    return this.lifecycle.start();
   }
-  private recordState(status: EngineState['status'], error: string | null): void {
-    if (this.scopeRetired) {
-      status = 'unavailable';
-      error = 'SEARCH_SCOPE_INVALID';
-    }
-    if (status !== 'ready') this.graph.retire();
-    this.state = projectEngineState({
-      status,
-      error,
-      maintenanceWarning: this.maintenanceWarning,
-      generation: this.generation,
-      busy: this.work !== null,
-      scopeRetired: this.scopeRetired,
-      unavailableAttachments: this.attachments
-        ? this.reconciliation.unavailableAttachments
-        : undefined,
-    });
-  }
-  /** Reuse the source owner's immutable predicate, including for recovered data. */
-  private generationAllowed(generation: IndexGeneration | SegmentedGeneration): boolean {
-    const scope = this.hardSearchScope;
-    this.requireScope();
-    if (!this.attachments && !markdownGeneration(generation)) return false;
-    const allowed =
-      !scope ||
-      (!scope.hasExclusions && !('current' in scope)) ||
-      generation.documents.every((doc) => scope.allows(doc.sourceId));
-    this.requireScope();
-    return allowed;
-  }
-  async start(): Promise<void> {
-    const live = this.scopeCurrent();
-    if (this.stopped || this.initialized) throw new StandaloneError('LIFECYCLE_INVALID');
-    if (!live) throw new StandaloneError('SEARCH_SCOPE_INVALID');
-    this.initialized = true;
-    this.recordState('initializing', null);
-    try {
-      if (this.attachments)
-        this.segmentedStore = await SegmentedGenerationStore.open(
-          this.store.dir,
-          this.provider.rootId,
-        );
-      const result = this.segmentedStore
-        ? await this.segmentedStore.load()
-        : await this.store.load();
-      this.requireScope();
-      if (this.stopped) return;
-      // An authenticated rollback may still be inadmissible in the current
-      // scope. Never expose it or reuse its parsed documents while rebuilding.
-      const excluded = result.generation !== null && !this.generationAllowed(result.generation);
-      this.reconciliation.load(excluded ? null : result.generation, result.recovered || excluded);
-      const migration = this.generation?.documents.some((doc) => !currentProjection(doc));
-      const loadError = result.error ?? (migration ? 'RECONCILING' : null);
-      this.recordState(
-        loadedStatus(excluded, !!result.generation, result.error, loadError, result.recovered),
-        excluded ? 'SEARCH_SCOPE_RESTRICTED' : loadError,
-      );
-      // Unknown, foreign or corrupt cache must not be silently overwritten at startup.
-      if (!result.generation && result.error) return;
-      this.reconcile();
-    } catch (error) {
-      this.requireScope();
-      this.recordState('failed', code(error));
-      throw error;
-    }
-  }
-  // Event mutation immediately invalidates a pending publication. Search rehashes
-  // the current source whether or not an Obsidian event has arrived.
   changed(path?: string): void {
-    if (!this.scopeCurrent() || this.stopped) return;
-    this.reconciliation.invalidateForSourceChange();
-    this.attachmentRun?.abort();
-    this.graph.retire();
-    this.enqueueChange(path);
-    this.schedule();
-  }
-  // Full reconciliation dominates the bounded exact-path set.
-  private enqueueChange(path?: string): void {
-    this.reconciliation.enqueue(
-      path,
-      (value) => (this.attachments ? validDocumentPath(value) : validPath(value)),
-      BOUNDS.practicalSources,
-    );
+    this.lifecycle.changed(path);
   }
   reconcile(): void {
-    this.changed(); // authoritative full scan (startup and explicit reconciliation)
+    this.changed();
   }
   rebuild(): void {
-    this.scopeCurrent();
-    if (this.stopped) throw new StandaloneError('LIFECYCLE_INVALID');
-    this.paused = false;
-    this.reconcile();
+    this.lifecycle.resume();
   }
-  // Returns false if publication has crossed the irreversible CURRENT-rename
-  // boundary: pause later jobs, but never claim that committed work was canceled.
   cancel(): boolean {
-    this.scopeCurrent();
-    this.paused = true;
-    this.attachmentRun?.abort();
-    this.graph.retire();
-    if (!this.reconciliation.cancelOrDefer()) {
-      this.recordState(this.generation ? 'degraded' : 'unavailable', 'CANCEL_DEFERRED');
-      return false;
-    }
-    this.recordState(this.generation ? 'degraded' : 'unavailable', 'CANCELLED');
-    return true;
+    return this.lifecycle.cancel();
   }
   resume(): void {
-    this.scopeCurrent();
-    if (this.stopped) throw new StandaloneError('LIFECYCLE_INVALID');
-    this.paused = false;
-    this.reconcile();
+    this.lifecycle.resume();
   }
-  private schedule(): void {
-    if (
-      !this.scopeCurrent() ||
-      !this.initialized ||
-      this.stopped ||
-      this.paused ||
-      this.work ||
-      this.localReads.busy()
-    )
-      return;
-    // Publish the reservation before run() can enter any source callback.
-    this.work = Promise.resolve()
-      .then(() => {
-        if (!this.scopeCurrent() || this.stopped || this.paused) return;
-        return this.run();
-      })
-      .catch((error) => {
-        if (this.scopeCurrent())
-          this.recordState(this.generation ? 'degraded' : 'failed', code(error));
-      })
-      .finally(() => {
-        const live = this.scopeCurrent();
-        this.work = null;
-        this.state.busy = false;
-        if (live && !this.stopped && !this.paused && this.reconciliation.hasPendingWork)
-          this.schedule();
-      });
-    this.state.busy = true;
-  }
-  async whenIdle(): Promise<void> {
-    for (;;) {
-      // Observe effectful authority and admit eligible queued work before
-      // the idle decision. Neither a finally callback nor a scheduler may
-      // run between the last inspection of reservations and returning idle.
-      this.scopeCurrent();
-      this.schedulePendingLocalWork();
-      const { physical, logical } = this.localReads.state();
-      const pending = this.work ?? physical ?? logical;
-      if (!pending) return;
-      await pending.catch(() => {});
-    }
-  }
-  /** Callback-free admission predicate shared by parser-backed routes.
-   * Observe all effectful inputs before the final test and reserve without
-   * invoking a port between that test and the promise assignments. */
-  private localAdmissionBusy(): boolean {
-    return (
-      this.stopped || !this.initialized || this.paused || !!this.work || this.localReads.busy()
-    );
+  whenIdle(): Promise<void> {
+    return this.lifecycle.whenIdle();
   }
   /** Separate physical drain from callback-bearing logical publication.
    * A callback may reenter synchronously or queue a revocation microtask.
@@ -386,23 +227,16 @@ export class StandaloneEngine {
       confirm,
       normalize,
       () => this.scopeCurrent(),
-      () => this.scheduleAfterPhysicalRelease(),
-      () => this.schedulePendingLocalWork(),
+      () => this.lifecycle.scheduleAfterPhysicalRelease(),
+      () => this.lifecycle.schedulePendingLocalWork(),
     );
   }
   private reserveLocalRead(physical: Promise<unknown>): void {
     this.localReads.reserve(
       physical,
       () => this.scopeCurrent(),
-      () => this.scheduleAfterPhysicalRelease(),
+      () => this.lifecycle.scheduleAfterPhysicalRelease(),
     );
-  }
-  private scheduleAfterPhysicalRelease(): void {
-    if (!this.stopped && !this.paused && this.reconciliation.hasPendingWork) this.schedule();
-  }
-  private schedulePendingLocalWork(): void {
-    if (this.scopeCurrent() && !this.stopped && !this.paused && this.reconciliation.hasPendingWork)
-      this.schedule();
   }
   private policyPorts(): PolicyOperationPorts {
     return {
@@ -410,10 +244,13 @@ export class StandaloneEngine {
       parser: this.parser,
       scopeCurrent: () => this.scopeCurrent(),
       scopeSealCurrent: () => this.scopeSealCurrent(),
-      admissionBusy: () => this.localAdmissionBusy(),
+      admissionBusy: () => this.lifecycle.localAdmissionBusy(),
       revision: () => this.revision,
       liveAt: (revision) =>
-        this.scopeSealCurrent() && !this.stopped && !this.paused && this.revision === revision,
+        this.scopeSealCurrent() &&
+        !this.lifecycle.stopped &&
+        !this.lifecycle.paused &&
+        this.revision === revision,
       revocableScope: this.revocableScope,
       sourceRetirementSignal: this.sourceRetirementSignal,
       settle: (physical, outcome, prepare, observePublication, confirm, normalize) =>
@@ -480,211 +317,6 @@ export class StandaloneEngine {
       signal,
     );
   }
-  private reconciliationRetired(revision: number): boolean {
-    return this.stopped || this.paused || revision !== this.revision;
-  }
-  private publicationFence(revision: number): () => void {
-    return () => {
-      if (!this.scopeCurrent() || this.stopped || this.paused || revision !== this.revision)
-        throw new StandaloneError('CANCELLED');
-      this.reconciliation.beginPublication();
-    };
-  }
-  private publishGeneration(
-    unavailable: Set<string>,
-  ): (published: IndexGeneration | SegmentedGeneration) => void {
-    return (published) => {
-      if (!this.scopeCurrent()) return;
-      this.reconciliation.publish(published, unavailable);
-      this.recordState('degraded', 'COMMIT_FINALIZING');
-    };
-  }
-  private async run(): Promise<void> {
-    const work = this.reconciliation.takeWork();
-    const { revision, full, changes } = work;
-    const run = this.attachments ? new AbortController() : undefined;
-    this.attachmentRun = run;
-    const active = () =>
-      this.scopeCurrent() &&
-      !this.stopped &&
-      !this.paused &&
-      revision === this.revision &&
-      !run?.signal.aborted;
-    const authority: AttachmentAuthority = {
-      current: active,
-      allows: (path) => active() && (!this.hardSearchScope || this.hardSearchScope.allows(path)),
-    };
-    const unavailable = new Set(this.reconciliation.unavailableAttachments);
-    try {
-      this.requireScope();
-      const paths = await this.provider.list();
-      this.requireScope();
-      if (this.reconciliationRetired(revision)) return;
-      const beforeHints = await this.provider.versionHints(paths);
-      this.requireScope();
-      if (this.reconciliationRetired(revision)) return;
-      const draft = new ReconciliationInventory(
-        paths,
-        this.generation?.documents ?? [],
-        unavailable,
-      );
-      // A periodic full-content audit must still authenticate every source at
-      // the accepted 30-second query-driven boundary.  Reading a multi-GiB real
-      // corpus serially made that safety check occupy a large fraction of active
-      // time, so unchanged generations use a small bounded read/hash window.
-      // Only changed/new sources enter the parse/extraction path below.  This is
-      // not sampling: every admitted path is byte-read and compared with its
-      // authenticated generation before verifiedAt advances.
-      const audit =
-        full && this.generation
-          ? await auditExistingSources(paths, draft, {
-              provider: this.provider,
-              requireScope: () => this.requireScope(),
-              retired: () => this.reconciliationRetired(revision),
-              attachmentsEnabled: !!this.attachments,
-            })
-          : undefined;
-      if (audit === null || this.reconciliationRetired(revision)) return;
-      const targets = draft.targets(paths, full, changes, audit?.changed);
-      // Sources parsed in this run need a second byte check before publication.
-      // Reused authenticated versions were already byte-verified above; the
-      // before/after version-hint fence detects ordinary concurrent drift, while
-      // query-time verification and the periodic full audit preserve stale-hit
-      // suppression without rereading the entire corpus for one-source updates.
-      if (
-        !(await extractReconciliationTargets(targets, draft, unavailable, run, authority, active, {
-          provider: this.provider,
-          parser: this.parser,
-          attachments: this.attachments,
-          segmentedStore: () => this.segmentedStore,
-          requireScope: () => this.requireScope(),
-          retired: () => this.reconciliationRetired(revision),
-          yieldJob: () => this.yieldJob(),
-        }))
-      )
-        return;
-      this.requireScope();
-      if (this.reconciliationRetired(revision)) return;
-      // Preserve the established physical cancellation/revocation checkpoints
-      // for every unchanged source. Reads are concurrent, but lifecycle yields
-      // remain source-count equivalent to the serial audit they replace.
-      if (audit)
-        for (let i = 0; i < audit.unchanged; i++) {
-          await this.yieldJob();
-          this.requireScope();
-          if (this.reconciliationRetired(revision)) return;
-        }
-      if (this.reconciliationRetired(revision)) return;
-      // Newly parsed/extracted bytes may have changed while their parser ran, so
-      // authenticate those exact sources once more before publication. Reused
-      // documents were authenticated by the target read (full audit) or by the
-      // previous generation (incremental update); the global hint fence below
-      // covers detectable drift in every participating source.
-      for (const path of draft.reverify) {
-        const doc = draft.previous(path);
-        if (!doc) throw new StandaloneError('SOURCE_CHANGED');
-        this.requireScope();
-        const bytes = await this.provider.read(path);
-        this.requireScope();
-        if (hash(bytes) !== doc.sha256) throw new StandaloneError('SOURCE_CHANGED');
-        if (this.reconciliationRetired(revision)) return;
-        await this.yieldJob();
-        this.requireScope();
-        if (this.reconciliationRetired(revision)) return;
-      }
-      this.requireScope();
-      const currentPaths = await this.provider.list();
-      this.requireScope();
-      if (paths.length !== currentPaths.length || paths.some((p, i) => p !== currentPaths[i]))
-        throw new StandaloneError('SOURCE_CHANGED');
-      const afterHints = await this.provider.versionHints(currentPaths);
-      this.requireScope();
-      if (beforeHints.some((hint, i) => hint !== afterHints[i]))
-        throw new StandaloneError('SOURCE_CHANGED');
-      // Preserve an explicit cooperative publication cut after the final catalog
-      // fence. Cancellation/revocation can therefore retire authority before any
-      // new generation becomes current, even when no source required reparsing.
-      await this.yieldJob();
-      this.requireScope();
-      if (this.reconciliationRetired(revision)) return;
-      const { next, allowedDocuments, candidateId } = planReconciliationPublication(
-        this.provider.rootId,
-        draft,
-        !!this.segmentedStore,
-        this.hardSearchScope,
-        (generation) => this.generationAllowed(generation),
-      );
-      const publish =
-        this.reconciliation.recoveryNeedsPublication ||
-        candidateId === null ||
-        candidateId !== this.generation?.generationId;
-      if (publish) {
-        try {
-          const outcome = this.segmentedStore
-            ? await this.segmentedStore.commit(
-                allowedDocuments,
-                this.publicationFence(revision),
-                this.publishGeneration(unavailable),
-              )
-            : await this.store.commit(
-                next!,
-                this.publicationFence(revision),
-                this.publishGeneration(unavailable),
-              );
-          this.requireScope();
-          this.reconciliation.retainOutcome(outcome.generation, unavailable);
-          this.maintenanceWarning = outcome.maintenanceWarning;
-        } finally {
-          this.reconciliation.finishPublication();
-        }
-      }
-      if (this.stopped) return;
-      this.reconciliation.unavailableAttachments = unavailable;
-      this.reconciliation.versionHints = afterHints;
-      this.reconciliation.verifiedAt = this.now();
-      if (this.paused) {
-        this.recordState('degraded', 'CANCEL_DEFERRED');
-      } else if (revision !== this.revision) {
-        this.recordState('degraded', 'RECONCILING');
-      } else if (unavailable.size) {
-        this.recordState('degraded', 'ATTACHMENT_UNAVAILABLE');
-      } else if (
-        allowedDocuments.some(
-          (doc) =>
-            doc.sourceType !== 'markdown' &&
-            ['failed', 'unsupported'].includes(doc.extractionStatus),
-        )
-      ) {
-        this.recordState('degraded', 'EVIDENCE_INCOMPLETE');
-      } else if (this.maintenanceWarning) {
-        this.recordState('degraded', this.maintenanceWarning);
-      } else {
-        this.recordState('ready', null);
-      }
-    } catch (error) {
-      // An unknowable CURRENT must never expose an old in-memory generation as
-      // searchable. Stop writes until a fresh authenticated store is opened.
-      if (!this.scopeCurrent()) return;
-      if (code(error) === 'INDEX_PUBLICATION_UNCERTAIN') {
-        this.reconciliation.publicationUncertain();
-        this.paused = true;
-      }
-      this.recordState(this.generation ? 'degraded' : 'failed', code(error));
-    } finally {
-      if (this.attachmentRun === run) this.attachmentRun = undefined;
-      // A newer event retires this candidate, not its consumed dirty obligations.
-      // Merge them into the same bounded queue before the physical slot drains.
-      // Do not reschedule an unchanged failed revision, paused/cancelled work,
-      // or uncertain publication; explicit resume already requests a full scan.
-      if (this.scopeCurrent() && !this.stopped && !this.paused && revision !== this.revision) {
-        this.reconciliation.requeueRetired(
-          work,
-          (path) => (this.attachments ? validDocumentPath(path) : validPath(path)),
-          BOUNDS.practicalSources,
-        );
-      }
-    }
-  }
   /** Both consumers capture the same generation authority after their own
    * selector validation. Neither has a publication or independent read slot. */
   private captureConsumerGeneration(signal: AbortSignal): {
@@ -699,14 +331,14 @@ export class StandaloneEngine {
       generation: gen,
       currentAfterScope: () =>
         !signal.aborted &&
-        !this.stopped &&
-        !this.paused &&
+        !this.lifecycle.stopped &&
+        !this.lifecycle.paused &&
         this.revision === revision &&
         this.generation === gen &&
         gen !== null &&
-        this.state.status === 'ready' &&
-        !this.work &&
-        !this.publicationUncertain(),
+        this.lifecycle.state.status === 'ready' &&
+        !this.lifecycle.work &&
+        !this.lifecycle.publicationUncertain(),
     };
   }
   /** Complete explicit selection, independent of search query and Top-K. */
@@ -755,23 +387,23 @@ export class StandaloneEngine {
       const visibilityFailure = (): string | null =>
         !this.scopeCurrent()
           ? 'SEARCH_SCOPE_INVALID'
-          : this.stopped
+          : this.lifecycle.stopped
             ? 'LIFECYCLE_INVALID'
-            : this.publicationUncertain()
+            : this.lifecycle.publicationUncertain()
               ? 'INDEX_PUBLICATION_UNCERTAIN'
               : this.generation === null
-                ? (this.state.error ?? 'INDEX_UNAVAILABLE')
+                ? (this.lifecycle.state.error ?? 'INDEX_UNAVAILABLE')
                 : null;
       return executeLexicalQuery(req, captured, {
         provider: this.provider,
         attachments: this.attachments,
         resolveAttachmentLink: this.resolveAttachmentLink,
-        segmentedStore: () => this.segmentedStore,
+        segmentedStore: () => this.lifecycle.segmentedStore,
         hardAllows: (path) => !this.hardSearchScope || this.hardSearchScope.allows(path),
         requireScope: () => this.requireScope(),
         sourceScopeCurrent: () => this.scopeCurrent(),
-        stopped: () => this.stopped,
-        current: () => this.scopeCurrent() && !this.stopped,
+        stopped: () => this.lifecycle.stopped,
+        current: () => this.scopeCurrent() && !this.lifecycle.stopped,
         visibleFailure: visibilityFailure,
         snapshotCurrent: () =>
           this.reconciliation.isCurrent(captured.generation, captured.revision),
@@ -780,148 +412,45 @@ export class StandaloneEngine {
         previousHints: () => this.reconciliation.versionHints,
         verifiedAt: () => this.reconciliation.verifiedAt,
         now: () => this.now(),
-        state: () => this.state,
-        busy: () => this.work !== null,
+        state: () => this.lifecycle.state,
+        busy: () => this.lifecycle.work !== null,
         requestReconcile: () => this.reconcile(),
-        canReconcile: () => !this.stopped && !this.paused && !this.work,
+        canReconcile: () =>
+          !this.lifecycle.stopped && !this.lifecycle.paused && !this.lifecycle.work,
       });
     } catch (error) {
       return Promise.reject(error);
     }
   }
-  /** Local Basic navigation only. Reauthenticate the pinned extracted block,
-   * original bytes and compatible private cache before the host opens a file. */
-  async verifyAttachmentHit(input: EvidenceHit): Promise<void> {
-    const captured = this.reconciliation.capture();
-    const hit = structuredClone(input),
-      gen = captured.generation,
-      revision = captured.revision;
-    const current = () =>
-      this.scopeCurrent() &&
-      !this.stopped &&
-      this.reconciliation.isCurrent(gen, revision) &&
-      !this.publicationUncertain();
-    const authority: AttachmentAuthority = {
-      current,
-      allows: (path) => current() && (!this.hardSearchScope || this.hardSearchScope.allows(path)),
-    };
-    const reject = (): never => {
-      throw new StandaloneError('NAVIGATION_REJECTED');
-    };
-    if (
-      !current() ||
-      !gen ||
-      !this.attachments ||
-      hit.indexGenerationId !== gen.generationId ||
-      hit.sourceLocators.length !== 1 ||
-      !authority.allows(hit.sourceId)
-    )
-      return reject();
-    const doc = gen.documents.find((value) => value.sourceId === hit.sourceId);
-    if (
-      !doc ||
-      doc.sourceType === 'markdown' ||
-      doc.sha256 !== hit.sourceSha256 ||
-      doc.sourceType !== hit.sourceFormat ||
-      doc.extractionStatus !== hit.attachmentStatus ||
-      !['ok', 'partial'].includes(doc.extractionStatus)
-    )
-      return reject();
-    const loc = hit.sourceLocators[0]!,
-      block = segmentedAttachment(doc)
-        ? await this.segmentedStore?.readBlock(doc, loc.blockOrder)
-        : doc.blocks[loc.blockOrder];
-    if (
-      !block ||
-      loc.locatorKind === 'markdown' ||
-      JSON.stringify(block.locator) !== JSON.stringify(loc) ||
-      block.originalText !== hit.originalExcerpt
-    )
-      return reject();
-    const bytes = await this.provider.read(doc.sourceId);
-    if (!current() || hash(bytes) !== doc.sha256) return reject();
-    await this.attachments.verify(doc, bytes, authority);
-    if (!current() || !authority.allows(doc.sourceId) || !current()) return reject();
-  }
-  async verifyRelatedCard(hit: EvidenceHit, ref: AttachmentCardRef): Promise<EvidenceHit> {
-    const captured = this.reconciliation.capture();
-    const gen = captured.generation,
-      revision = captured.revision;
-    const current = () =>
-      this.scopeCurrent() &&
-      !this.stopped &&
-      this.reconciliation.isCurrent(gen, revision) &&
-      !this.publicationUncertain();
-    const allowed = (path: string) =>
-      current() && (!this.hardSearchScope || this.hardSearchScope.allows(path));
-    if (
-      !current() ||
-      !gen ||
-      !this.resolveAttachmentLink ||
-      !hit.linkedCards?.some((card) => JSON.stringify(card) === JSON.stringify(ref))
-    )
-      throw new StandaloneError('NAVIGATION_REJECTED');
-    await this.verifyAttachmentHit(hit);
-    const candidates =
-      collectAttachmentCards(gen.documents, this.resolveAttachmentLink, allowed, null).get(
-        hit.sourceId,
-      ) ?? [];
-    if (
-      !current() ||
-      !candidates.some((candidate) => JSON.stringify(candidate.ref) === JSON.stringify(ref))
-    )
-      throw new StandaloneError('NAVIGATION_REJECTED');
-    await verifyAttachmentCard(
-      this.provider,
-      ref,
-      hit.sourceId,
-      this.resolveAttachmentLink,
-      current,
-      allowed,
-    );
-    if (!current()) throw new StandaloneError('NAVIGATION_REJECTED');
+  private navigationPorts(): NavigationPorts {
     return {
-      sourceId: ref.sourceId,
-      sourceSha256: ref.sourceSha256,
-      originalExcerpt: ref.originalExcerpt,
-      sourceLocators: [structuredClone(ref.locator)],
-      rank: 1,
-      lexicalRank: 1,
-      retrievalMode: 'lexical',
-      indexGenerationId: gen.generationId,
-      score: 0,
-      headings: [],
-      wikiLinks: [],
-      properties: structuredClone(ref.properties),
+      provider: this.provider,
+      attachments: this.attachments,
+      resolveAttachmentLink: this.resolveAttachmentLink,
+      segmentedStore: () => this.lifecycle.segmentedStore,
+      hardScope: this.hardSearchScope,
+      capture: () => this.reconciliation.capture(),
+      current: (captured) =>
+        this.scopeCurrent() &&
+        !this.lifecycle.stopped &&
+        this.reconciliation.isCurrent(captured.generation, captured.revision) &&
+        !this.lifecycle.publicationUncertain(),
     };
   }
-  async close(): Promise<void> {
-    this.scopeCurrent();
-    this.stopped = true;
-    this.attachmentRun?.abort();
-    this.graph.retire();
-    this.reconciliation.cancel();
-    try {
-      if (this.attachments) {
-        const results = await Promise.allSettled([this.parser.close(), this.attachments.close()]);
-        if (this.work) await this.work;
-        const failure = results.find((result) => result.status === 'rejected');
-        if (failure?.status === 'rejected') throw failure.reason;
-      } else await this.parser.close(); // Interrupt CPU-bound parse immediately on unload.
-      this.scopeCurrent();
-      if (this.work) await this.work;
-      this.scopeCurrent();
-      const physical = this.localReads.state().physical;
-      if (physical) await physical.catch(() => {});
-      const logical = this.localReads.state().logical;
-      if (logical) await logical.catch(() => {});
-      this.scopeCurrent();
-      this.recordState('unavailable', 'LIFECYCLE_INVALID');
-    } finally {
-      this.scopeCurrent();
-    }
+  verifyAttachmentHit(input: EvidenceHit): Promise<void> {
+    return verifyAttachmentHit(this.navigationPorts(), input);
   }
-}
-function code(error: unknown): string {
-  return error instanceof StandaloneError ? error.code : 'IO_FAILURE';
+  verifyRelatedCard(hit: EvidenceHit, ref: AttachmentCardRef): Promise<EvidenceHit> {
+    return verifyRelatedCard(
+      {
+        ...this.navigationPorts(),
+        verifyAttachmentHit: (evidence) => this.verifyAttachmentHit(evidence),
+      },
+      hit,
+      ref,
+    );
+  }
+  close(): Promise<void> {
+    return this.lifecycle.close();
+  }
 }

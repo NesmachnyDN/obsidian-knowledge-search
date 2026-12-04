@@ -632,7 +632,7 @@ const ownerState = (engine: StandaloneEngine) =>
     generation: unknown;
     graph: { cache: unknown };
     localReads: { physical: Promise<unknown> | null; logical: Promise<unknown> | null };
-    work: Promise<void> | null;
+    lifecycle: { work: Promise<void> | null };
     reconciliation: { all: boolean; pending: Set<string> };
     yieldJob: () => Promise<void>;
     scopeCurrent(): boolean;
@@ -1160,7 +1160,7 @@ for (const stage of ['unchanged', 'parsed', 'final-versions'] as const)
         };
         engine.reconcile();
         await entered;
-        const physical = owner.work;
+        const physical = owner.lifecycle.work;
         assert.ok(physical);
         assert.equal(parses() - beforeParses, stage === 'parsed' ? 1 : 0);
         let closing: Promise<void> | undefined;
@@ -1181,7 +1181,7 @@ for (const stage of ['unchanged', 'parsed', 'final-versions'] as const)
           f.change(['one.md']);
         const dispatchBefore = dispatches,
           parseBefore = parses();
-        assert.equal(owner.work, physical);
+        assert.equal(owner.lifecycle.work, physical);
         release();
         await physical;
         const revoked = mode !== 'cancel-only' && mode !== 'dirty-only';
@@ -1196,7 +1196,7 @@ for (const stage of ['unchanged', 'parsed', 'final-versions'] as const)
         }
         assert.equal(owner.generation, revoked ? null : before);
         assert.equal(owner.graph.cache, null);
-        assert.equal(owner.work, null);
+        assert.equal(owner.lifecycle.work, null);
         assert.equal(owner.reconciliation.pending.size, 0);
         assert.equal(owner.reconciliation.all, false);
         assert.equal(dispatches, dispatchBefore);
@@ -1206,7 +1206,7 @@ for (const stage of ['unchanged', 'parsed', 'final-versions'] as const)
           assert.throws(() => engine.resume(), /LIFECYCLE_INVALID/);
         } else if (revoked) {
           engine.resume();
-          assert.equal(owner.work, null);
+          assert.equal(owner.lifecycle.work, null);
           assert.equal(owner.generation, null);
         } else {
           engine.resume();
@@ -1993,7 +1993,7 @@ test('idle cut observes native callback admitted work before returning', async (
     assert.equal(fired, true);
     assert.equal(entered, true);
     assert.equal(finished, false);
-    assert.ok(owner.work);
+    assert.ok(owner.lifecycle.work);
     assert.equal(idle, false, 'idle must include already-admitted reconciliation');
     release();
     await waiting;
