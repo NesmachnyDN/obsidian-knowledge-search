@@ -1,3 +1,4 @@
+import type { ChatTurnView } from './chat-view-session';
 import type { RetainedChatClassificationDraft, RetainedChatGenerationPreview } from './controller';
 import { classificationDescription, type Translate } from './chat-presentation';
 import type { ChatDom } from './chat-layout';
@@ -120,4 +121,45 @@ export function renderPreview(
     ui.add(work, 'p', item.sourceId + ' — ' + classificationDescription(item.classification, t));
     ui.add(work, 'pre', item.excerpt);
   }
+}
+
+export function renderRetrievedSources(
+  work: HTMLElement,
+  hits: ChatTurnView['response']['hits'],
+  question: string,
+  ui: ChatDom,
+  t: Translate,
+): void {
+  ui.add(work, 'h3', t('Found excerpts', 'Найденные фрагменты'));
+  ui.add(work, 'p', t('Query: ', 'Запрос: ') + question, 'oks-chat-hint');
+  for (const hit of hits) {
+    const card = ui.add(work, 'article', '', 'oks-chat-source');
+    ui.add(card, 'p', hit.sourceId, 'oks-chat-source-title');
+    ui.add(card, 'p', hit.originalExcerpt);
+  }
+}
+
+export function renderCredentialPrompt(
+  work: HTMLElement,
+  ui: ChatDom,
+  t: Translate,
+): HTMLInputElement {
+  ui.add(work, 'h3', t('Prepare an AI answer', 'Подготовить ответ ИИ'));
+  ui.add(
+    work,
+    'p',
+    t(
+      'Only public or synthetic data may be sent to the local model. Review the data before sending.',
+      'Локальной модели разрешено передавать только публичные или синтетические данные. Перед отправкой проверьте содержимое.',
+    ),
+    'oks-chat-hint',
+  );
+  const password = ui.input(
+    ui.field(work, t('Access token for this request', 'Токен доступа для этого запроса')),
+    t('Access token', 'Токен доступа'),
+    'password',
+  );
+  password.autocomplete = 'off';
+  password.focus();
+  return password;
 }

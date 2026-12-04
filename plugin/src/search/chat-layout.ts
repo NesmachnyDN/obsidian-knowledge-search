@@ -1,4 +1,10 @@
-import { propertyTypeDescription, type Translate } from './chat-presentation';
+import type { ScopeSelector } from '../standalone/chat-scope';
+import {
+  CHAT_STYLE,
+  scopeDetails,
+  propertyTypeDescription,
+  type Translate,
+} from './chat-presentation';
 import { textElement } from './render';
 
 export interface ChatControls {
@@ -285,4 +291,66 @@ export function buildComposer(
     }
   };
   return { question, topK, match, message, send, cancel };
+}
+
+export function renderScopeDetails(
+  info: HTMLElement,
+  selector: ScopeSelector,
+  ui: ChatControls,
+  t: Translate,
+): void {
+  info.replaceChildren();
+  const identities = scopeDetails(selector);
+  if (!identities.length) return;
+  const details = ui.add(info, 'details');
+  ui.add(details, 'summary', t('Selected source paths', 'Пути выбранных источников'));
+  const list = ui.add(details, 'ul', '', 'oks-chat-scope-details');
+  for (const identity of identities) ui.add(list, 'li', identity);
+}
+
+export function buildChatHeader(
+  root: HTMLElement,
+  ui: ChatControls,
+  t: Translate,
+  title: string,
+  newChat: () => void,
+  settings: () => void,
+): HTMLElement {
+  root.replaceChildren();
+  root.addClass('oks-search');
+  root.addClass('oks-chat');
+  ui.add(root, 'style', CHAT_STYLE);
+  const layout = ui.add(root, 'div', '', 'oks-chat-layout');
+  const header = ui.add(layout, 'header', '', 'oks-chat-header');
+  ui.add(header, 'h2', title);
+  const headerActions = ui.add(header, 'div', '', 'oks-chat-actions');
+  ui.button(headerActions, t('New chat', 'Новый чат'), newChat);
+  ui.button(headerActions, t('Settings', 'Настройки'), settings);
+  return layout;
+}
+
+export function buildChatScopePanel(layout: HTMLElement, ui: ChatControls, t: Translate) {
+  const panel = ui.add(layout, 'details', '', 'oks-chat-panel');
+  panel.open = true;
+  const label = ui.add(panel, 'summary', t('No scope selected', 'Область поиска не выбрана'));
+  const info = ui.add(layout, 'section', '', 'oks-chat-scope-info');
+  return { panel, label, info };
+}
+
+export function buildChatStream(layout: HTMLElement, ui: ChatControls, t: Translate) {
+  const stream = ui.add(layout, 'section', '', 'oks-chat-stream');
+  const empty = ui.add(stream, 'div', '', 'oks-chat-empty');
+  ui.add(empty, 'h3', t('Ask your knowledge base', 'Задайте вопрос базе знаний'));
+  ui.add(
+    empty,
+    'p',
+    t(
+      'Choose sources and find relevant excerpts.',
+      'Выберите область поиска и найдите нужные фрагменты документов.',
+    ),
+  );
+  const transcript = ui.add(stream, 'section', '', 'oks-chat-history');
+  const work = ui.add(stream, 'section', '', 'oks-chat-work');
+  const coverage = ui.add(layout, 'p', '', 'oks-chat-coverage');
+  return { empty, transcript, work, coverage };
 }
