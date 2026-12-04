@@ -1,6 +1,5 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {createServer,type IncomingMessage,type ServerResponse} from 'node:http';
 import {SearchController,uiRequest} from '../plugin/src/search/controller';
 import {hash,type EvidenceHit,type SearchResponse,type SearchRequest} from '../plugin/src/standalone/contracts';
 import {type ChatScopeLease} from '../plugin/src/standalone/engine';
@@ -28,18 +27,7 @@ const lease=(patch:Partial<ChatScopeLease>={}):ChatScopeLease=>({
   current:()=>true,verify:async()=>{},search:async req=>response(req.requestId),...patch});
 const engine=(captureChatScope?:(value:unknown,signal:AbortSignal)=>Promise<ChatScopeLease>)=>({
   search:async(req:SearchRequest)=>response(req.requestId),status,cancel:()=>true,resume:()=>{},rebuild:()=>{},captureChatScope});
-const reply=(res:ServerResponse,value:unknown)=>{res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(value));};
-async function generationFixture(run:(config:ProviderConfig)=>Promise<void>,handler:(req:IncomingMessage,res:ServerResponse)=>void):Promise<void>{
-  const server=createServer(handler);
-  await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
-  try {
-    const address=server.address();if(!address||typeof address==='string')throw Error('FIXTURE_ADDRESS');
-    await run({state:'configured',transport:'local',origin:`http://127.0.0.1:${address.port}`,
-      identity:{model:'synthetic-generator',revision:'fixture-v1'},limits:{timeoutMs:1000,maxInputBytes:4096,maxCandidates:3,maxOutputTokens:32,maxConcurrent:1}});
-  } finally {server.closeAllConnections();await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));}
-}
-const generated=(claims:unknown)=>({model:'synthetic-generator@fixture-v1',usage:{completion_tokens:4},choices:[{index:0,finish_reason:'stop',
-  message:{role:'assistant',content:JSON.stringify({claims})}}]});
+import { reply, generationFixture, generated } from './helpers/scoped-chat-fixture';
 
 test('06H.2-A2b1: admission validates before capture, preserves one physical slot and exact cancel capability',async()=>{
   const c=new SearchController(async()=>{});
@@ -686,6 +674,18 @@ test('06H.2-A2b2d: completed history is host-owned, selected explicitly, and pri
   } finally { c.dispose(); }
 });
 
+async function startHistoryDraft(
+  c: SearchController,
+  session: object,
+  query: string,
+  prior: string[],
+) {
+  const turn = c.startRetainedChatTurn(session, selector, { ...request, query }, prior);
+  assert.equal((await turn.result).ok, true);
+  const stamp = await c.bindRetainedGenerationCredential(session, turn.owner, 'fixture');
+  return { turn, draft: c.createRetainedChatClassificationDraft(session, turn.owner, stamp) };
+}
+
 test('06H.2-A2b2d: loopback exact explicit history, fresh attestation, no hidden history, complete-turn eviction',async()=>{
   const wire:unknown[]=[], lexical:string[]=[];
   let scope=lease().snapshot;
@@ -695,15 +695,24 @@ test('06H.2-A2b2d: loopback exact explicit history, fresh attestation, no hidden
       cfg.limits.maxInputBytes=1024;
       c.attach(engine(async()=>lease({snapshot:scope,search:async req=>{lexical.push(req.query);return response(req.requestId);}})));
       const session=c.openRetainedChatSession();
-      const start=async(query:string,prior:string[]=[])=>{
-        const turn=c.startRetainedChatTurn(session,selector,{...request,query},prior);
-        assert.equal((await turn.result).ok,true);
-        const stamp=await c.bindRetainedGenerationCredential(session,turn.owner,'fixture');
-        let draft=c.createRetainedChatClassificationDraft(session,turn.owner,stamp);
-        draft=c.attestRetainedChatClassification(session,turn.owner,draft,draft.question.id,'synthetic');
-        draft=c.attestRetainedChatClassification(session,turn.owner,draft,draft.evidence[0]!.id,'synthetic');
-        return {turn,draft};
-      };
+        const start = async (query: string, prior: string[] = []) => {
+          let { turn, draft } = await startHistoryDraft(c, session, query, prior);
+          draft = c.attestRetainedChatClassification(
+            session,
+            turn.owner,
+            draft,
+            draft.question.id,
+            'synthetic',
+          );
+          draft = c.attestRetainedChatClassification(
+            session,
+            turn.owner,
+            draft,
+            draft.evidence[0]!.id,
+            'synthetic',
+          );
+          return { turn, draft };
+        };
       const finish=async(query:string,prior:string[]=[])=>{
         let {turn,draft}=await start(query,prior);
         if(prior.length){
@@ -813,46 +822,120 @@ test('06H.2-A2b2d: serialized history limits reject atomically and evict only an
   } finally { c.dispose(); }
 });
 
-test('06H.2-A2b2d: history revocation clears prior context and stale consent performs zero requests',async()=>{
-  for(const reason of ['source','runtime','provider','classification'] as const){
-    let calls=0;
-    await generationFixture(async cfg=>{
-      let current=cfg;
-      const c=new SearchController(async()=>{},undefined,undefined,undefined,{config:()=>current,scopeId:()=>root,verify:async()=>{}});
-      try {
-        c.attach(engine(async()=>lease()));const session=c.openRetainedChatSession();
-        const start=async(query:string,prior:string[]=[])=>{
-          const turn=c.startRetainedChatTurn(session,selector,{...request,query},prior);
-          assert.equal((await turn.result).ok,true);
-          const stamp=await c.bindRetainedGenerationCredential(session,turn.owner,'fixture');
-          let draft=c.createRetainedChatClassificationDraft(session,turn.owner,stamp);
-          for(const item of [draft.question,...draft.priorQuestions,...draft.evidence]){
-            draft=c.attestRetainedChatClassification(session,turn.owner,draft,item.id,'synthetic');
+test('06H.2-A2b2d: history revocation denies stale consent and fences reentrant completion publication', async () => {
+  for (const reason of [
+    'source',
+    'runtime',
+    'provider',
+    'classification',
+    'publication',
+  ] as const) {
+    let calls = 0;
+    await generationFixture(
+      async (cfg) => {
+        let current = cfg,
+          signal: AbortSignal | undefined,
+          retired = 0;
+        const c = new SearchController(async () => {}, undefined, undefined, undefined, {
+          config: () => current,
+          scopeId: () => root,
+          verify: async () => {},
+        });
+        try {
+          c.attach(
+            engine(async (_selector, captured) => {
+              signal = captured;
+              return lease();
+            }),
+          );
+          const session = c.openRetainedChatSession();
+          const start = async (query: string, prior: string[] = []) => {
+            let { turn, draft } = await startHistoryDraft(c, session, query, prior);
+            for (const item of [draft.question, ...draft.priorQuestions, ...draft.evidence]) {
+              draft = c.attestRetainedChatClassification(
+                session,
+                turn.owner,
+                draft,
+                item.id,
+                'synthetic',
+              );
+            }
+            return {
+              turn,
+              draft,
+              preview: await c.prepareRetainedChatGeneration(session, turn.owner, draft),
+            };
+          };
+          const first = await start('first');
+          assert.equal(
+            (await c.confirmRetainedChatGeneration(session, first.turn.owner, first.preview)).ok,
+            true,
+          );
+          const id = c.readRetainedChatHistory(session)[0]!.id;
+          const next = await start('next', [id]);
+          assert.equal(calls, 1);
+          if (reason === 'source') {
+            let observed: number | undefined;
+            c.invalidateSource([
+              () => {
+                observed = c.readRetainedChatHistory(session).length;
+              },
+            ]);
+            assert.equal(observed, 0);
+          } else if (reason === 'runtime') {
+            c.beginRuntimeSettingsChange(undefined, false);
+            c.endRuntimeSettingsChange();
+          } else if (reason === 'provider') {
+            current = { ...cfg, identity: { ...cfg.identity, revision: 'changed' } };
+          } else if (reason === 'publication') {
+            assert.ok(signal);
+            signal.addEventListener(
+              'abort',
+              () => {
+                retired++;
+                c.invalidateSource([]);
+              },
+              { once: true },
+            );
+          } else {
+            assert.throws(
+              () =>
+                c.attestRetainedChatClassification(
+                  session,
+                  next.turn.owner,
+                  next.draft,
+                  next.draft.priorQuestions[0]!.id,
+                  'confidential',
+                ),
+              { message: 'DISCLOSURE_DENIED' },
+            );
           }
-          return {turn,draft,preview:await c.prepareRetainedChatGeneration(session,turn.owner,draft)};
-        };
-        const first=await start('first');
-        assert.equal((await c.confirmRetainedChatGeneration(session,first.turn.owner,first.preview)).ok,true);
-        const id=c.readRetainedChatHistory(session)[0]!.id;
-        const next=await start('next',[id]);
-        assert.equal(calls,1);
-        if(reason==='source'){
-          let observed:number|undefined;
-          c.invalidateSource([()=>{observed=c.readRetainedChatHistory(session).length;}]);
-          assert.equal(observed,0);
-        } else if(reason==='runtime'){
-          c.beginRuntimeSettingsChange(undefined,false);c.endRuntimeSettingsChange();
-        } else if(reason==='provider'){
-          current={...cfg,identity:{...cfg.identity,revision:'changed'}};
-        } else {
-          assert.throws(()=>c.attestRetainedChatClassification(session,next.turn.owner,next.draft,next.draft.priorQuestions[0]!.id,'confidential'),{message:'DISCLOSURE_DENIED'});
+          assert.equal(
+            (await c.confirmRetainedChatGeneration(session, next.turn.owner, next.preview)).ok,
+            false,
+          );
+          assert.deepEqual(c.readRetainedChatHistory(session), []);
+          assert.deepEqual(
+            await c.startRetainedChatTurn(session, selector, request, [id]).result,
+            error('DISCLOSURE_DENIED'),
+          );
+          assert.equal(calls, reason === 'publication' ? 2 : 1, reason);
+          assert.equal(retired, reason === 'publication' ? 1 : 0);
+          assert.deepEqual(
+            await c.confirmRetainedChatGeneration(session, next.turn.owner, next.preview),
+            error('DISCLOSURE_DENIED'),
+          );
+          assert.equal(calls, reason === 'publication' ? 2 : 1, reason);
+        } finally {
+          c.dispose();
         }
-        assert.equal((await c.confirmRetainedChatGeneration(session,next.turn.owner,next.preview)).ok,false);
-        assert.deepEqual(c.readRetainedChatHistory(session),[]);
-        assert.deepEqual(await c.startRetainedChatTurn(session,selector,request,[id]).result,error('DISCLOSURE_DENIED'));
-        assert.equal(calls,1,reason);
-      }finally{c.dispose();}
-    },(req,res)=>{calls++;req.resume();reply(res,generated([{kind:'quotation',text:hit.originalExcerpt,citationIds:[0]}]));});
+      },
+      (req, res) => {
+        calls++;
+        req.resume();
+        reply(res, generated([{ kind: 'quotation', text: hit.originalExcerpt, citationIds: [0] }]));
+      },
+    );
   }
 });
 
