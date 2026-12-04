@@ -1,6 +1,6 @@
 import { reloadBarrierMap, publishDrain, trackReloadDrain } from './reload-barrier';
 import { randomUUID } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import {
   GenerationPolicyHost,
   ProcessingPolicyHost,
@@ -62,11 +62,8 @@ import { FIXTURE_PATH } from './protocol';
 import { Supervisor } from './supervisor';
 import { StandaloneEngine } from './standalone/engine';
 import { StandaloneHostLifecycleOwner } from './standalone/host-lifecycle-owner';
-import { createVerifiedAttachmentPort, type AttachmentPort } from './standalone/attachment-port';
 import { BoundedVaultReader, privateIndexPath } from './standalone/source';
-import { GenerationStore } from './standalone/storage';
-import { WorkerMarkdownParser } from './standalone/worker';
-import { hash, StandaloneError, validDocumentPath, type EvidenceHit } from './standalone/contracts';
+import { hash, StandaloneError, type EvidenceHit } from './standalone/contracts';
 import { SearchController, StandaloneApi } from './search/controller';
 import { purgeDerivedIndex } from './search/purge';
 import { defaultSettings, parseSettings, type SearchSettings } from './search/settings';
@@ -80,11 +77,12 @@ import * as hostPresentation from './search/host-presentation';
 import { settingsLocale } from './search/settings-i18n';
 import { registerCoreCommands, registerAdvancedCommands } from './search/host-commands';
 import { nativeSourceObligations, registerNativeSourceEvents } from './search/host-source-events';
-import { obsidianNavigator, obsidianAttachmentLinks } from './search/obsidian-navigation';
 import { verifySpan, type SourceNavigator } from './search/navigation';
 import { SettingsLifecycleQueue } from './search/settings-lifecycle-queue';
 import { enqueueSettingsTransaction } from './search/settings-transaction';
 import { persistQueuedSettings } from './search/settings-persistence';
+import { startNativeStandalone } from './search/standalone-host-startup';
+import { stopNativeStandalone } from './search/standalone-host-retirement';
 import {
   captureNativeHostLease,
   type NativeExclusionLease,
@@ -1252,126 +1250,27 @@ export default class SyntheticEvidencePlugin extends Plugin {
     const lease = this.nativeExclusions;
     return !!lease && lease.scope.allows(path) && this.nativeExclusions === lease;
   }
-  private async startStandalone(revision: number): Promise<void> {
-    const valid = (): boolean =>
-      !this.unloaded && this.settings.enabled && revision === this.lifecycleRevision;
-    const adapter = this.app.vault.adapter;
-    let exclusions: (NativeExclusionLease & { readonly rootPath: string }) | undefined;
-    try {
-      if (!(adapter instanceof FileSystemAdapter))
-        throw new StandaloneError('UNSUPPORTED_FILESYSTEM');
-      const root = adapter.getBasePath();
-      await pathBarriers.get(resolve(root));
-      if (!valid()) return;
-      // Install the exact lease before asynchronous reader creation. A
-      // callback during capture itself fails capture before any source I/O.
-      exclusions = this.captureNativeExclusions(adapter, root);
-      if (!valid()) {
-        exclusions.dispose();
-        return;
-      }
-      this.standaloneHost.installExclusions(exclusions);
-      const live = () =>
-        valid() && this.nativeExclusions === exclusions && exclusions!.scope.current();
-      const documentConfig = this.settings.attachments?.enabled
-        ? structuredClone(this.settings.attachments)
-        : undefined;
-      const provider = await BoundedVaultReader.openWithScope(
-        root,
-        () =>
-          documentConfig
-            ? this.app.vault
-                .getFiles()
-                .filter((file) => validDocumentPath(file.path))
-                .map((file) => file.path)
-            : this.app.vault.getMarkdownFiles().map((file) => file.path),
-        exclusions.scope,
-        !!documentConfig,
-      );
-      if (!live()) return;
-      this.rootId = provider.rootId;
-      await barriers.get(provider.rootId);
-      if (!live()) return;
-      await pathBarriers.get(resolve(root));
-      if (!live()) return;
-      const store = await GenerationStore.open(
-        privateIndexPath(root, provider.rootId, this.manifest.id),
-        provider.rootId,
-      );
-      if (!live()) return;
-      let attachments: AttachmentPort | undefined;
-      if (documentConfig) {
-        try {
-          const trusted = await trustedVaultRoot(root);
-          if (trusted.id !== provider.rootId) throw new StandaloneError('VAULT_IDENTITY_CHANGED');
-          if (!live()) return;
-          attachments = createVerifiedAttachmentPort(trusted, this.manifest.id, documentConfig);
-        } catch {
-          if (!live()) return;
-          const unavailable = async () => {
-            throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
-          };
-          attachments = { parse: unavailable, verify: unavailable, close: async () => {} };
-        }
-      }
-      const parser = new WorkerMarkdownParser(
-        join(root, this.app.vault.configDir, 'plugins', this.manifest.id, 'standalone-worker.js'),
-      );
-      let engine: StandaloneEngine;
-      try {
-        engine = new StandaloneEngine(
-          provider,
-          store,
-          parser,
-          undefined,
-          undefined,
-          attachments,
-          documentConfig
-            ? obsidianAttachmentLinks(this.app, (path) => live() && exclusions!.scope.allows(path))
-            : undefined,
-        );
-      } catch (error) {
-        await Promise.allSettled([parser.close(), attachments?.close()]);
-        throw error;
-      }
-      // Worker construction is an effectful boundary.
-      if (!live()) {
-        await engine.close();
-        return;
-      }
-      const current = () => live() && this.standalone === engine && this.sourceReader === provider;
-      const startup = this.standaloneHost.startAdopted(
-        engine,
-        provider,
-        () =>
-          obsidianNavigator(
-            this.app,
-            provider,
-            () => !live() || this.searchController.sharedAuthorityTransition(),
-            () => !live() || this.searchController.basicNavigationTransition(),
-            (hit) => engine.verifyAttachmentHit(hit),
-          ),
-        current,
-        [() => this.attachDenseHost(), () => this.searchController.attach(engine)],
-        () => engine.start(),
-      );
-      if (!startup) return;
-      await startup;
-      if (!current()) return;
-      this.finishStandaloneStart(engine);
-    } catch (error) {
-      if (!valid()) return; // exact retirement already owns shutdown/recovery
-      const code = error instanceof StandaloneError ? error.code : 'INITIALIZATION_FAILED';
-      try {
-        await this.stopStandalone(false, true);
-      } catch {
-        /* retained failed physical barrier remains authoritative */
-      }
-      if (valid()) {
+  private startStandalone(revision: number): Promise<void> {
+    return startNativeStandalone(revision, {
+      owner: this.standaloneHost,
+      app: () => this.app,
+      unloaded: () => this.unloaded,
+      settings: () => this.settings,
+      pluginId: () => this.manifest.id,
+      rootBarriers: barriers,
+      pathBarriers,
+      captureExclusions: (adapter, root) => this.captureNativeExclusions(adapter, root),
+      rememberRoot: (rootId) => {
+        this.rootId = rootId;
+      },
+      controller: this.searchController,
+      attachDense: () => this.attachDenseHost(),
+      finishStart: (engine) => this.finishStandaloneStart(engine),
+      stop: (nativeRetirement, fromStartup) => this.stopStandalone(nativeRetirement, fromStartup),
+      publishFailure: (code) => {
         this.standaloneError = code;
-        this.searchController.configure(this.settings.enabled, this.settings.paused, code);
-      }
-    }
+      },
+    });
   }
   private finishStandaloneStart(engine: StandaloneEngine): void {
     this.standaloneError = null;
@@ -1471,88 +1370,16 @@ export default class SyntheticEvidencePlugin extends Plugin {
     close.start();
     await close.drain;
   }
-  private async stopStandalone(nativeRetirement = false, fromStartup = false): Promise<void> {
-    const startup = fromStartup ? undefined : this.initializing;
-    const { navigator, engine, reader, exclusions } = this.standaloneHost.reserveRetirement();
-    // Reserve the existing source-owner barrier before disposal, abort
-    // callbacks, observer notification or any physical drain.
-    const hasSourceOwner = !!exclusions || !!engine || !!navigator || !!reader;
-    let complete!: (value: PromiseLike<void>) => void;
-    const closing = hasSourceOwner
-      ? new Promise<void>((resolve) => {
-          complete = resolve;
-        })
-      : Promise.resolve();
-    if (hasSourceOwner && reader) trackReloadDrain(barriers, reader.rootId, closing);
-    // Startup can retire before its rootId is available, or while the
-    // worker/store is being constructed. Fence replacement by path as well.
-    if (exclusions) trackReloadDrain(pathBarriers, exclusions.rootPath, closing);
-    let failure = false,
-      leaseFailure = false;
-    try {
-      exclusions?.dispose();
-    } catch {
-      failure = true;
-      leaseFailure = true;
-    }
-    if (nativeRetirement) {
-      try {
-        this.searchController.invalidateSource([]);
-      } catch {
-        failure = true;
-      }
-    }
-    const lifecycle = this.reserveLifecycleClose();
-    const dense = this.reserveDenseClose(exclusions?.rootPath);
-    const drain = dense.drain.catch(() => {
-      /* optional AI storage barrier remains closed */
+  private stopStandalone(nativeRetirement = false, fromStartup = false): Promise<void> {
+    return stopNativeStandalone(nativeRetirement, fromStartup, {
+      owner: this.standaloneHost,
+      rootBarriers: barriers,
+      pathBarriers,
+      controller: this.searchController,
+      reserveLifecycle: () => this.reserveLifecycleClose(),
+      reserveDense: (rootPath) => this.reserveDenseClose(rootPath),
+      invalidatePreview: () => this.settingsTab?.invalidateEffectivePreview(),
     });
-    try {
-      this.searchController.detach();
-    } catch {
-      failure = true;
-    }
-    this.settingsTab?.invalidateEffectivePreview();
-    try {
-      navigator?.dispose();
-    } catch {
-      failure = true;
-    }
-    dense.start();
-    if (hasSourceOwner) {
-      const settle = async (action: () => void | Promise<void>): Promise<void> => {
-        await action();
-      };
-      complete(
-        Promise.allSettled([
-          settle(() => engine?.close()),
-          settle(() => navigator?.drainDisposed()),
-          settle(() =>
-            reader?.hardSearchScope && 'current' in reader.hardSearchScope
-              ? reader.drainRetired()
-              : undefined,
-          ),
-          settle(() => startup),
-        ]).then(async (results) => {
-          // A reentrant native retirement can join the synchronous source
-          // wave that invoked it. Its running flag is not a failed obligation.
-          // Observe the existing ledger only after that wave and the exact
-          // physical owner have settled; retain all genuine failures.
-          if (nativeRetirement) await this.searchController.drainSourceRetirement();
-          if (
-            leaseFailure ||
-            (nativeRetirement && failure) ||
-            results.some((result) => result.status === 'rejected')
-          )
-            throw new StandaloneError('INTERNAL_FAILURE');
-        }),
-      );
-    }
-    lifecycle.start();
-    void lifecycle.drain.catch(() => {});
-    const results = await Promise.allSettled(nativeRetirement ? [closing] : [closing, drain]);
-    if (failure || results.some((result) => result.status === 'rejected'))
-      throw new StandaloneError('INTERNAL_FAILURE');
   }
   private startLifecycleOwner(reader: BoundedVaultReader, root: string, revision: number): void {
     const vault = this.app.vault,
