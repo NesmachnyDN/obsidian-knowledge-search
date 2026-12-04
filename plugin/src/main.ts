@@ -14,9 +14,10 @@ import { NativeLifecycleHost } from './search/native-lifecycle-host';
 import { InitialBaselineModal, baselineNotice } from './ai/native-baseline-modal';
 import { type EffectivePolicyConfig, type EffectivePolicyDecision } from './ai/effective-policy';
 import { type NewMaterialRuleConfig, type NewMaterialDecision } from './ai/new-material-policy';
-import { DenseMachine } from './ai/dense-machine';
-import { DenseUiController } from './ai/dense-ui-controller';
-import { ApiDenseHost } from './ai/dense-host';
+import type { DenseMachine } from './ai/dense-machine';
+import type { DenseUiController } from './ai/dense-ui-controller';
+import type { ApiDenseHost } from './ai/dense-host';
+import { DenseHostComposition } from './search/dense-host-composition';
 import { AdvancedHealthBridge } from './advanced/health';
 import { AdvancedHostLifecycle, stopAdvancedIngestion } from './search/advanced-host-lifecycle';
 import { AdvancedIngestionManager } from './advanced/manager';
@@ -118,7 +119,6 @@ export default class SyntheticEvidencePlugin extends Plugin {
     this,
     () => this.app.workspace,
   );
-  private retiringNavigator?: SourceNavigator<TFile>;
   private get sourceReader(): BoundedVaultReader | undefined {
     return this.standaloneHost.sourceReader;
   }
@@ -148,38 +148,46 @@ export default class SyntheticEvidencePlugin extends Plugin {
     createModal: (owner, preview, ru, notify, finished) =>
       new InitialBaselineModal(this.app, owner, preview, ru, notify, finished),
   });
-  private denseHost?: ApiDenseHost;
+  private get denseHost(): ApiDenseHost | undefined {
+    return this.denseComposition.current;
+  }
+  private set denseHost(host: ApiDenseHost | undefined) {
+    this.denseComposition.current = host;
+  }
   private denseSettingsChanging = false;
-  private readonly denseUi = new DenseUiController({
-    host: () => (this.unloaded || this.denseSettingsChanging ? undefined : this.denseHost),
-    sharedFence: () =>
-      this.unloaded ||
-      this.denseSettingsChanging ||
-      (this.searchController?.sharedAuthorityTransition() ?? false),
-    revokeNavigation: () => this.navigator?.invalidate(),
-    captureNavigationRetirement: () => {
-      const navigator = this.navigator;
-      return () => navigator?.invalidate();
-    },
-    navigate: async (hit) => {
-      if (this.unloaded || this.denseSettingsChanging || !this.navigator)
-        throw new StandaloneError('NAVIGATION_REJECTED');
-      await this.navigator.open(hit);
-    },
+  private readonly denseComposition = new DenseHostComposition({
+    engine: () => this.standalone,
+    reader: () => this.sourceReader,
+    adapter: () => this.app.vault.adapter,
+    isAdapter: (value): value is FileSystemAdapter => value instanceof FileSystemAdapter,
+    fileAt: (path) => this.app.vault.getAbstractFileByPath(path),
+    isFile: (value): value is TFile => value instanceof TFile,
+    navigator: () => this.navigator,
+    unloaded: () => this.unloaded,
+    settingsChanging: () => this.denseSettingsChanging,
+    settings: () => this.settings,
+    sharedFence: () => this.searchController?.sharedAuthorityTransition() ?? false,
+    pathAllowed: (path) => this.nativePathAllowed(path),
+    scopeCurrent: () => this.nativeExclusions?.scope.current() === true,
+    rootPath: () => this.nativeExclusions?.rootPath,
+    pluginId: () => this.manifest.id,
+    storageBarriers: ingestionBarriers,
+    trackStorageDrain: (work, root) => this.trackStorageDrain(work, root),
+    policySelected: () => this.embeddingPolicyHost.selected(),
+    policyPort: () => ({
+      selected: () => this.embeddingPolicyHost.selected(),
+      policy: this.embeddingPolicyHost,
+      credentials: this.aiCredential,
+      gate: this.aiPolicyGate,
+      admit: () => this.searchController.embeddingAdmissionAvailable(),
+    }),
   });
-  private readonly denseMachine = new DenseMachine(this.denseUi, {
-    host: () =>
-      this.unloaded ||
-      this.denseSettingsChanging ||
-      !this.settings.enabled ||
-      this.settings.paused ||
-      this.settings.ingestion.enabled ||
-      this.settings.attachments?.enabled ||
-      this.embeddingPolicyHost.selected()
-        ? undefined
-        : this.denseHost,
-    preference: () => this.settings.ai.embedding,
-  });
+  private get denseUi(): DenseUiController {
+    return this.denseComposition.ui;
+  }
+  private get denseMachine(): DenseMachine {
+    return this.denseComposition.machine;
+  }
   // All prospective AI roles share one transient credential authority.  The
   // configured cloud target remains unadmitted; never fall back to pilot.
   private readonly aiCredential = new GenerationCredentialAuthority();
@@ -277,30 +285,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
     this.aiPolicyGate,
   );
   private revokeDenseAuthority(): void {
-    this.denseUi.authority.revoke(() => {
-      // Lexical navigation has its own revision even when both dense owners
-      // are idle. Revoke it before any dense retirement can publish.
-      // Retain an interrupted navigation owner; a newer instance cannot
-      // substitute for it. D8 and UI retirement are independent obligations.
-      const current = this.navigator;
-      try {
-        const retiring = this.retiringNavigator ?? current;
-        this.retiringNavigator = retiring;
-        retiring?.invalidate();
-        this.retiringNavigator = undefined;
-        if (current && current !== retiring) {
-          this.retiringNavigator = current;
-          current.invalidate();
-          this.retiringNavigator = undefined;
-        }
-      } finally {
-        try {
-          this.denseMachine.invalidate(false);
-        } finally {
-          this.denseUi.invalidate();
-        }
-      }
-    });
+    this.denseComposition.revoke();
   }
   private verifyAiEvidence(hit: EvidenceHit): Promise<void> {
     return verifyHostAiEvidence(hit, this.policyReadPort());
@@ -907,97 +892,13 @@ export default class SyntheticEvidencePlugin extends Plugin {
     if (!this.denseSettingsChanging) engine.configureGraph(configuredGraph(this.settings.graph));
   }
   private attachDenseHost(): void {
-    const engine = this.standalone,
-      reader = this.sourceReader,
-      adapter = this.app.vault.adapter;
-    if (
-      !engine ||
-      !reader ||
-      this.denseHost ||
-      this.unloaded ||
-      !this.settings.enabled ||
-      this.settings.ingestion.enabled ||
-      this.settings.attachments?.enabled ||
-      !(adapter instanceof FileSystemAdapter)
-    )
-      return;
-    this.denseHost = new ApiDenseHost(
-      engine,
-      resolve(adapter.getBasePath()),
-      reader.rootId,
-      this.manifest.id,
-      {
-        config: () => this.settings.ai.embedding,
-        admitStorage: async () => {
-          await ingestionBarriers.get(resolve(adapter.getBasePath()));
-        },
-        enabled: () =>
-          this.denseUi.authority.ownershipVisible() &&
-          !this.unloaded &&
-          !this.denseSettingsChanging &&
-          this.settings.enabled &&
-          !this.settings.paused &&
-          !this.settings.ingestion.enabled &&
-          !this.settings.attachments?.enabled &&
-          this.standalone === engine &&
-          this.sourceReader === reader &&
-          this.app.vault.adapter === adapter &&
-          this.nativeExclusions?.scope.current() === true,
-        allowedPath: (path) => {
-          if (!this.nativePathAllowed(path)) return false;
-          const file = this.app.vault.getAbstractFileByPath(path);
-          return (
-            file instanceof TFile &&
-            file.path === path &&
-            this.sourceReader === reader &&
-            this.standalone === engine &&
-            this.nativePathAllowed(path)
-          );
-        },
-      },
-      Date.now,
-      {
-        selected: () => this.embeddingPolicyHost.selected(),
-        policy: this.embeddingPolicyHost,
-        credentials: this.aiCredential,
-        gate: this.aiPolicyGate,
-        admit: () => this.searchController.embeddingAdmissionAvailable(),
-      },
-    );
+    this.denseComposition.attach();
   }
-  private reserveDenseClose(rootPath = this.nativeExclusions?.rootPath): {
-    start: () => void;
-    drain: Promise<void>;
-  } {
-    const host = this.denseHost;
-    if (!host) return { start: () => {}, drain: Promise.resolve() };
-    // Reserve the barrier and detach the exact owner before any callback:
-    // abort callbacks can synchronously unload or instantiate a replacement.
-    let complete!: (value: PromiseLike<void>) => void, fail!: (error: unknown) => void;
-    const reserved = new Promise<void>((resolve, reject) => {
-      complete = resolve;
-      fail = reject;
-    });
-    const drain = this.trackStorageDrain(reserved, rootPath);
-    this.denseHost = undefined;
-    let started = false;
-    return {
-      drain,
-      start: () => {
-        if (started) return;
-        started = true;
-        try {
-          complete(host.close());
-        } catch (error) {
-          fail(error);
-        }
-      },
-    };
+  private reserveDenseClose(rootPath?: string): { start: () => void; drain: Promise<void> } {
+    return this.denseComposition.reserveClose(rootPath);
   }
-  private async stopDenseHost(): Promise<void> {
-    const close = this.reserveDenseClose();
-    close.start();
-    await close.drain;
+  private stopDenseHost(): Promise<void> {
+    return this.denseComposition.stop();
   }
   private stopStandalone(nativeRetirement = false, fromStartup = false): Promise<void> {
     return stopNativeStandalone(nativeRetirement, fromStartup, {
