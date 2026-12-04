@@ -80,6 +80,10 @@ import {
 } from './reconciliation-inventory';
 import { extractReconciliationTargets } from './reconciliation-extraction';
 import { planReconciliationPublication } from './reconciliation-publication';
+import {
+  GenerationReconciliationState,
+  type ActiveGeneration,
+} from './generation-reconciliation-state';
 import { collectVerifiedEvidence, finalizeEvidenceHits } from './search-evidence';
 import { captureDenseCorpus as captureDenseCorpusLease } from './dense-corpus';
 
@@ -101,7 +105,7 @@ const SOURCE_FULL_AUDIT_INTERVAL_MS = 30_000;
 const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 export class StandaloneEngine {
-  private generation: IndexGeneration | SegmentedGeneration | null = null;
+  private readonly reconciliation = new GenerationReconciliationState();
   private segmentedStore: SegmentedGenerationStore | null = null;
   private state: EngineState = {
     status: 'unavailable',
@@ -121,19 +125,11 @@ export class StandaloneEngine {
   private graphMapping: GraphMapping | null = null;
   private graphRevision = 0;
   private graphCache: GraphProjection | null = null;
-  private pending = new Set<string>();
-  private all = false;
-  private revision = 0;
   private stopped = false;
   private paused = false;
-  private publishing = false;
-  private recoveryNeedsPublication = false;
   private maintenanceWarning: string | null = null;
   private initialized = false;
-  private versionHints: string[] | null = null;
-  private verifiedAt = 0;
   private attachmentRun?: AbortController;
-  private unavailableAttachments = new Set<string>();
   private readonly hardSearchScope: HardSearchScope | undefined;
   private scopeRetired = false;
   private readonly revocableScope: boolean;
@@ -153,6 +149,12 @@ export class StandaloneEngine {
     this.sourceRetirementSignal = this.revocableScope
       ? (this.hardSearchScope as RevocableHardSearchScope).retirementSignal
       : undefined;
+  }
+  private get generation(): ActiveGeneration | null {
+    return this.reconciliation.generation;
+  }
+  private get revision(): number {
+    return this.reconciliation.currentRevision;
   }
   status(): EngineState {
     this.scopeCurrent();
@@ -174,10 +176,7 @@ export class StandaloneEngine {
     if (!this.scopeRetired) {
       this.scopeRetired = true;
       this.attachmentRun?.abort();
-      this.generation = null;
-      this.versionHints = null;
-      this.pending.clear();
-      this.all = false;
+      this.reconciliation.clearForScopeRetirement();
       this.recordState('unavailable', 'SEARCH_SCOPE_INVALID');
     }
     return false;
@@ -226,7 +225,9 @@ export class StandaloneEngine {
       generation: this.generation,
       busy: this.work !== null,
       scopeRetired: this.scopeRetired,
-      unavailableAttachments: this.attachments ? this.unavailableAttachments : undefined,
+      unavailableAttachments: this.attachments
+        ? this.reconciliation.unavailableAttachments
+        : undefined,
     });
   }
   /** Reuse the source owner's immutable predicate, including for recovered data. */
@@ -261,8 +262,7 @@ export class StandaloneEngine {
       // An authenticated rollback may still be inadmissible in the current
       // scope. Never expose it or reuse its parsed documents while rebuilding.
       const excluded = result.generation !== null && !this.generationAllowed(result.generation);
-      this.generation = excluded ? null : result.generation;
-      this.recoveryNeedsPublication = result.recovered || excluded;
+      this.reconciliation.load(excluded ? null : result.generation, result.recovered || excluded);
       const migration = this.generation?.documents.some((doc) => !currentProjection(doc));
       const loadError = result.error ?? (migration ? 'RECONCILING' : null);
       this.recordState(
@@ -282,7 +282,7 @@ export class StandaloneEngine {
   // the current source whether or not an Obsidian event has arrived.
   changed(path?: string): void {
     if (!this.scopeCurrent() || this.stopped) return;
-    this.revision++;
+    this.reconciliation.invalidateForSourceChange();
     this.attachmentRun?.abort();
     this.retireGraph();
     this.enqueueChange(path);
@@ -290,13 +290,11 @@ export class StandaloneEngine {
   }
   // Full reconciliation dominates the bounded exact-path set.
   private enqueueChange(path?: string): void {
-    if (this.all) return;
-    if (path && (this.attachments ? validDocumentPath(path) : validPath(path))) {
-      this.pending.add(path);
-      if (this.pending.size <= BOUNDS.practicalSources) return;
-    }
-    this.pending.clear();
-    this.all = true; // overflow, folder rename, unknown or missed event
+    this.reconciliation.enqueue(
+      path,
+      (value) => (this.attachments ? validDocumentPath(value) : validPath(value)),
+      BOUNDS.practicalSources,
+    );
   }
   reconcile(): void {
     this.changed(); // authoritative full scan (startup and explicit reconciliation)
@@ -314,13 +312,10 @@ export class StandaloneEngine {
     this.paused = true;
     this.attachmentRun?.abort();
     this.retireGraph();
-    this.pending.clear();
-    this.all = false;
-    if (this.publishing) {
+    if (!this.reconciliation.cancelOrDefer()) {
       this.recordState(this.generation ? 'degraded' : 'unavailable', 'CANCEL_DEFERRED');
       return false;
     }
-    this.revision++;
     this.recordState(this.generation ? 'degraded' : 'unavailable', 'CANCELLED');
     return true;
   }
@@ -355,7 +350,7 @@ export class StandaloneEngine {
         const live = this.scopeCurrent();
         this.work = null;
         this.state.busy = false;
-        if (live && !this.stopped && !this.paused && (this.all || this.pending.size))
+        if (live && !this.stopped && !this.paused && this.reconciliation.hasPendingWork)
           this.schedule();
       });
     this.state.busy = true;
@@ -388,7 +383,8 @@ export class StandaloneEngine {
     const live = this.scopeCurrent();
     if (this.localRead !== physical) return;
     this.localRead = null;
-    if (live && !this.stopped && !this.paused && (this.all || this.pending.size)) this.schedule();
+    if (live && !this.stopped && !this.paused && this.reconciliation.hasPendingWork)
+      this.schedule();
   }
   /** Separate physical drain from callback-bearing logical publication.
    * A callback may reenter synchronously or queue a revocation microtask.
@@ -458,7 +454,7 @@ export class StandaloneEngine {
     return terminal() ?? error;
   }
   private schedulePendingLocalWork(): void {
-    if (this.scopeCurrent() && !this.stopped && !this.paused && (this.all || this.pending.size))
+    if (this.scopeCurrent() && !this.stopped && !this.paused && this.reconciliation.hasPendingWork)
       this.schedule();
   }
   /** Local preview only. Share the existing worker and hold the physical slot
@@ -554,7 +550,10 @@ export class StandaloneEngine {
       if (!this.provider.readVerifiedOriginal) throw new StandaloneError('SOURCE_CHANGED');
       const observed = await this.provider.readVerifiedOriginal(path);
       check();
-      return { bytes: observed.bytes, digest: verifiedOriginalDigest(observed, root, path) };
+      return {
+        bytes: observed.bytes,
+        digest: verifiedOriginalDigest(observed, root, path),
+      };
     };
     const physical = Promise.resolve().then(async () => {
       check();
@@ -790,8 +789,7 @@ export class StandaloneEngine {
       this.paused ||
       this.state.status !== 'ready' ||
       this.work ||
-      this.all ||
-      this.pending.size ||
+      this.reconciliation.hasPendingWork ||
       this.publicationUncertain()
     )
       throw new StandaloneError('GRAPH_UNAVAILABLE');
@@ -808,8 +806,7 @@ export class StandaloneEngine {
           this.graphMapping !== mapping ||
           this.state.status !== 'ready' ||
           this.work ||
-          this.all ||
-          this.pending.size ||
+          this.reconciliation.hasPendingWork ||
           this.publicationUncertain())
       )
         retired = true;
@@ -839,8 +836,7 @@ export class StandaloneEngine {
         this.graphMapping !== mapping ||
         this.state.status !== 'ready' ||
         this.work ||
-        this.all ||
-        this.pending.size
+        this.reconciliation.hasPendingWork
       )
         throw new StandaloneError(
           liveRevocationSignal(signal) ? 'GRAPH_SOURCE_STALE' : 'GRAPH_CANCELLED',
@@ -886,13 +882,13 @@ export class StandaloneEngine {
           // source-hint check, but never reuse it across different filesystem hints,
           // generations or a pending lifecycle transition.
           if (
-            this.versionHints === null ||
-            hints.length !== this.versionHints.length ||
-            hints.some((hint, i) => hint !== this.versionHints![i])
+            this.reconciliation.versionHints === null ||
+            hints.length !== this.reconciliation.versionHints.length ||
+            hints.some((hint, i) => hint !== this.reconciliation.versionHints![i])
           )
             throw new StandaloneError('GRAPH_SOURCE_STALE');
           check();
-          this.verifiedAt = this.now();
+          this.reconciliation.verifiedAt = this.now();
           const snapshot = scopeGraph(gen, mapping, graph, selector);
           check();
           const result = await consume(snapshot, gen, mapping, check);
@@ -969,7 +965,10 @@ export class StandaloneEngine {
           matchMode: query.matchMode,
           scope: snapshot.scope.sources.map((s) => s.sourceId),
           ...(properties
-            ? { predicates: properties.predicates, metadata: properties.metadata }
+            ? {
+                predicates: properties.predicates,
+                metadata: properties.metadata,
+              }
             : {}),
         });
         check();
@@ -1056,7 +1055,7 @@ export class StandaloneEngine {
     return () => {
       if (!this.scopeCurrent() || this.stopped || this.paused || revision !== this.revision)
         throw new StandaloneError('CANCELLED');
-      this.publishing = true;
+      this.reconciliation.beginPublication();
     };
   }
   private publishGeneration(
@@ -1064,18 +1063,13 @@ export class StandaloneEngine {
   ): (published: IndexGeneration | SegmentedGeneration) => void {
     return (published) => {
       if (!this.scopeCurrent()) return;
-      this.generation = published;
-      this.unavailableAttachments = unavailable;
-      this.recoveryNeedsPublication = false;
+      this.reconciliation.publish(published, unavailable);
       this.recordState('degraded', 'COMMIT_FINALIZING');
     };
   }
   private async run(): Promise<void> {
-    const revision = this.revision;
-    const full = this.all || !this.generation;
-    this.all = false;
-    const changes = new Set(this.pending);
-    this.pending.clear();
+    const work = this.reconciliation.takeWork();
+    const { revision, full, changes } = work;
     const run = this.attachments ? new AbortController() : undefined;
     this.attachmentRun = run;
     const active = () =>
@@ -1088,7 +1082,7 @@ export class StandaloneEngine {
       current: active,
       allows: (path) => active() && (!this.hardSearchScope || this.hardSearchScope.allows(path)),
     };
-    const unavailable = new Set(this.unavailableAttachments);
+    const unavailable = new Set(this.reconciliation.unavailableAttachments);
     try {
       this.requireScope();
       const paths = await this.provider.list();
@@ -1189,7 +1183,7 @@ export class StandaloneEngine {
         (generation) => this.generationAllowed(generation),
       );
       const publish =
-        this.recoveryNeedsPublication ||
+        this.reconciliation.recoveryNeedsPublication ||
         candidateId === null ||
         candidateId !== this.generation?.generationId;
       if (publish) {
@@ -1206,17 +1200,16 @@ export class StandaloneEngine {
                 this.publishGeneration(unavailable),
               );
           this.requireScope();
-          this.generation = outcome.generation;
-          this.unavailableAttachments = unavailable;
+          this.reconciliation.retainOutcome(outcome.generation, unavailable);
           this.maintenanceWarning = outcome.maintenanceWarning;
         } finally {
-          this.publishing = false;
+          this.reconciliation.finishPublication();
         }
       }
       if (this.stopped) return;
-      this.unavailableAttachments = unavailable;
-      this.versionHints = afterHints;
-      this.verifiedAt = this.now();
+      this.reconciliation.unavailableAttachments = unavailable;
+      this.reconciliation.versionHints = afterHints;
+      this.reconciliation.verifiedAt = this.now();
       if (this.paused) {
         this.recordState('degraded', 'CANCEL_DEFERRED');
       } else if (revision !== this.revision) {
@@ -1241,8 +1234,7 @@ export class StandaloneEngine {
       // searchable. Stop writes until a fresh authenticated store is opened.
       if (!this.scopeCurrent()) return;
       if (code(error) === 'INDEX_PUBLICATION_UNCERTAIN') {
-        this.generation = null;
-        this.versionHints = null;
+        this.reconciliation.publicationUncertain();
         this.paused = true;
       }
       this.recordState(this.generation ? 'degraded' : 'failed', code(error));
@@ -1253,12 +1245,11 @@ export class StandaloneEngine {
       // Do not reschedule an unchanged failed revision, paused/cancelled work,
       // or uncertain publication; explicit resume already requests a full scan.
       if (this.scopeCurrent() && !this.stopped && !this.paused && revision !== this.revision) {
-        if (full) this.enqueueChange();
-        else
-          for (const path of changes) {
-            this.enqueueChange(path);
-            if (this.all) break;
-          }
+        this.reconciliation.requeueRetired(
+          work,
+          (path) => (this.attachments ? validDocumentPath(path) : validPath(path)),
+          BOUNDS.practicalSources,
+        );
       }
     }
   }
@@ -1300,6 +1291,14 @@ export class StandaloneEngine {
     );
   }
   /** Capture explicit membership on the same authenticated lexical generation. */
+  // Chat is a consumer of the captured lexical generation, never a publication
+  // authority. Its admission remains deliberately adjacent to the dense-corpus
+  // adapter above because both receive the same immutable engine identity.
+  // The reconciliation state owns revision and generation mutations; this
+  // facade only combines their currentness with host scope, cancellation and
+  // lifecycle state before a consumer can read or publish derived evidence.
+  // Keep this boundary local: it prevents an alternate chat generation cache.
+  // It also preserves the existing single reconciliation scheduler.
   async captureChatScope(input: unknown, signal: AbortSignal): Promise<ChatScopeLease> {
     this.scopeCurrent();
     const selector = parseScopeSelector(input);
@@ -1476,8 +1475,9 @@ export class StandaloneEngine {
     validateRequest(input);
     const req: SearchRequest = input.range ? structuredClone(input) : input;
     const range = req.range;
-    const rangeRevision = this.revision;
-    const gen = this.generation; // Pin ALL response fields to this immutable snapshot.
+    const captured = this.reconciliation.capture();
+    const rangeRevision = captured.revision;
+    const gen = captured.generation; // Pin ALL response fields to this immutable snapshot.
     const response = (
       status: SearchResponse['status'],
       error: string | null,
@@ -1521,12 +1521,12 @@ export class StandaloneEngine {
       this.requireScope();
       const drift = searchInventoryDrift(
         gen.documents,
-        this.unavailableAttachments,
+        this.reconciliation.unavailableAttachments,
         paths,
         hints,
-        this.versionHints,
+        this.reconciliation.versionHints,
       );
-      const age = this.now() - this.verifiedAt;
+      const age = this.now() - this.reconciliation.verifiedAt;
       const due = age < 0 || age >= SOURCE_FULL_AUDIT_INTERVAL_MS;
       if ((drift || due) && !this.stopped && !this.paused && !this.work) this.reconcile();
       if (range) {
@@ -1546,10 +1546,7 @@ export class StandaloneEngine {
       const selection = prepareLexicalSelection(req);
       const { scope, folderAllows, predicates } = selection;
       const nativeCurrent = () =>
-        this.scopeCurrent() &&
-        !this.stopped &&
-        this.generation === gen &&
-        this.revision === rangeRevision;
+        this.scopeCurrent() && !this.stopped && this.reconciliation.isCurrent(gen, rangeRevision);
       const nativeAuthority: AttachmentAuthority = {
         current: nativeCurrent,
         allows: (path) =>
@@ -1648,14 +1645,14 @@ export class StandaloneEngine {
   /** Local Basic navigation only. Reauthenticate the pinned extracted block,
    * original bytes and compatible private cache before the host opens a file. */
   async verifyAttachmentHit(input: EvidenceHit): Promise<void> {
+    const captured = this.reconciliation.capture();
     const hit = structuredClone(input),
-      gen = this.generation,
-      revision = this.revision;
+      gen = captured.generation,
+      revision = captured.revision;
     const current = () =>
       this.scopeCurrent() &&
       !this.stopped &&
-      this.generation === gen &&
-      this.revision === revision &&
+      this.reconciliation.isCurrent(gen, revision) &&
       !this.publicationUncertain();
     const authority: AttachmentAuthority = {
       current,
@@ -1700,13 +1697,13 @@ export class StandaloneEngine {
     if (!current() || !authority.allows(doc.sourceId) || !current()) return reject();
   }
   async verifyRelatedCard(hit: EvidenceHit, ref: AttachmentCardRef): Promise<EvidenceHit> {
-    const gen = this.generation,
-      revision = this.revision;
+    const captured = this.reconciliation.capture();
+    const gen = captured.generation,
+      revision = captured.revision;
     const current = () =>
       this.scopeCurrent() &&
       !this.stopped &&
-      this.generation === gen &&
-      this.revision === revision &&
+      this.reconciliation.isCurrent(gen, revision) &&
       !this.publicationUncertain();
     const allowed = (path: string) =>
       current() && (!this.hardSearchScope || this.hardSearchScope.allows(path));
@@ -1756,9 +1753,7 @@ export class StandaloneEngine {
     this.stopped = true;
     this.attachmentRun?.abort();
     this.retireGraph();
-    this.revision++;
-    this.pending.clear();
-    this.all = false;
+    this.reconciliation.cancel();
     try {
       if (this.attachments) {
         const results = await Promise.allSettled([this.parser.close(), this.attachments.close()]);

@@ -634,8 +634,7 @@ const ownerState = (engine: StandaloneEngine) =>
     localRead: Promise<unknown> | null;
     localSettlement: Promise<unknown> | null;
     work: Promise<void> | null;
-    all: boolean;
-    pending: Set<string>;
+    reconciliation: { all: boolean; pending: Set<string> };
     yieldJob: () => Promise<void>;
     scopeCurrent(): boolean;
   };
@@ -1168,7 +1167,7 @@ for (const stage of ['unchanged', 'parsed', 'final-versions'] as const)
         let closing: Promise<void> | undefined;
         if (mode === 'dirty-revoke' || mode === 'dirty-only') {
           engine.changed('two.md');
-          assert.ok(owner.pending.size);
+          assert.ok(owner.reconciliation.pending.size);
         } else if (mode === 'revoke-cancel') {
           f.change(['one.md']);
           assert.equal(engine.cancel(), true);
@@ -1192,15 +1191,15 @@ for (const stage of ['unchanged', 'parsed', 'final-versions'] as const)
           await engine.whenIdle();
           assert.equal(engine.status().status, 'ready');
           assert.ok(dispatches > dispatchBefore, 'dirty obligations must be reconciled');
-          assert.equal(owner.pending.size, 0);
-          assert.equal(owner.all, false);
+          assert.equal(owner.reconciliation.pending.size, 0);
+          assert.equal(owner.reconciliation.all, false);
           return;
         }
         assert.equal(owner.generation, revoked ? null : before);
         assert.equal(owner.graphCache, null);
         assert.equal(owner.work, null);
-        assert.equal(owner.pending.size, 0);
-        assert.equal(owner.all, false);
+        assert.equal(owner.reconciliation.pending.size, 0);
+        assert.equal(owner.reconciliation.all, false);
         assert.equal(dispatches, dispatchBefore);
         assert.equal(parses(), parseBefore);
         if (closing) {
