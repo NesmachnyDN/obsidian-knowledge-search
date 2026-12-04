@@ -2112,9 +2112,8 @@ test('systemic source ledger overflow is terminal-only and Basic reload reconcil
   }finally{replacement?.onunload();await f.cleanup();}
 });
 
-type LifecycleTestOwner={opening?:Promise<void>;exactAuthorityActive():boolean;close():Promise<void>};
-const nativeLifecycleOwner=(plugin:InstanceType<typeof PluginClass>)=>
-  (plugin as unknown as {lifecycleOwner?:{owner:LifecycleTestOwner;key:string}}).lifecycleOwner;
+const nativeLifecycleOwner = (plugin: InstanceType<typeof PluginClass>) =>
+  (plugin as unknown as { nativeLifecycle: { binding?: unknown } }).nativeLifecycle.binding;
 
 /** Seed actual private durable state; only the Node host boundary is synthetic. */
 async function lifecycleFixture(f:Awaited<ReturnType<typeof fixture>>) {

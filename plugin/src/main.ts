@@ -1,11 +1,9 @@
-import { reloadBarrierMap, publishDrain, trackReloadDrain } from './reload-barrier';
-import { randomUUID } from 'node:crypto';
+import { reloadBarrierMap, trackReloadDrain } from './reload-barrier';
 import { resolve } from 'node:path';
 import {
   GenerationPolicyHost,
   ProcessingPolicyHost,
   RerankPolicyHost,
-  type FreshLifecycleObserver,
   type GenerationPolicyHostState,
 } from './ai/generation-policy-host';
 import { GenerationCredentialAuthority } from './ai/generation-credential';
@@ -17,7 +15,7 @@ import {
   type PolicyHostRuntime,
 } from './ai/host-policy-input';
 import { NewMaterialTracker } from './ai/new-material-tracker';
-import { NativeLifecycleOwner } from './ai/native-lifecycle-owner';
+import { NativeLifecycleHost } from './search/native-lifecycle-host';
 import { InitialBaselineModal, baselineNotice } from './ai/native-baseline-modal';
 import {
   decideEffectivePolicy,
@@ -63,7 +61,7 @@ import { Supervisor } from './supervisor';
 import { StandaloneEngine } from './standalone/engine';
 import { StandaloneHostLifecycleOwner } from './standalone/host-lifecycle-owner';
 import { BoundedVaultReader, privateIndexPath } from './standalone/source';
-import { hash, StandaloneError, type EvidenceHit } from './standalone/contracts';
+import { StandaloneError, type EvidenceHit } from './standalone/contracts';
 import { SearchController, StandaloneApi } from './search/controller';
 import { purgeDerivedIndex } from './search/purge';
 import { defaultSettings, parseSettings, type SearchSettings } from './search/settings';
@@ -136,9 +134,26 @@ export default class SyntheticEvidencePlugin extends Plugin {
     return this.standaloneHost.nativeExclusions;
   }
   private readonly markingTracker = new NewMaterialTracker<TFile>();
-  private lifecycleOwner?: { owner: NativeLifecycleOwner<TFile>; key: string; revision: string };
-  private baselineModal?: InitialBaselineModal;
-  private baselineOpening = false;
+  private readonly nativeLifecycle = new NativeLifecycleHost(this.markingTracker, {
+    identity: this,
+    vault: () => this.app.vault,
+    isAdapter: (value): value is FileSystemAdapter => value instanceof FileSystemAdapter,
+    isFile: (value): value is TFile => value instanceof TFile,
+    reader: () => this.sourceReader,
+    unloaded: () => this.unloaded,
+    layoutReady: () => this.layoutReady,
+    settingsChanging: () => this.denseSettingsChanging,
+    revision: () => this.lifecycleRevision,
+    settings: () => this.settings,
+    pluginId: () => this.manifest.id,
+    barriers: lifecycleBarriers,
+    russian: () => settingsLocale(getLanguage()) === 'ru',
+    notify: (ru, code) => {
+      new Notice(baselineNotice(ru, code));
+    },
+    createModal: (owner, preview, ru, notify, finished) =>
+      new InitialBaselineModal(this.app, owner, preview, ru, notify, finished),
+  });
   private denseHost?: ApiDenseHost;
   private denseSettingsChanging = false;
   private readonly denseUi = new DenseUiController({
@@ -187,40 +202,6 @@ export default class SyntheticEvidencePlugin extends Plugin {
   private get lifecycleRevision(): number {
     return this.standaloneHost.lifecycleRevision;
   }
-  /** Structural owner identity is safe to query even during its own physical read. */
-  private currentLifecycleEvidenceRevision(scopeId: string): string | null {
-    const binding = this.lifecycleOwner,
-      reader = this.sourceReader;
-    if (!binding || !reader || reader.rootId !== scopeId || this.unloaded) return null;
-    const readiness = binding.owner.readiness();
-    return (readiness === 'restored' || readiness === 'admitted') &&
-      this.lifecycleOwner === binding &&
-      this.sourceReader === reader
-      ? binding.revision
-      : null;
-  }
-  private readonly lifecycleObserver: FreshLifecycleObserver = {
-    revision: (scopeId) => this.currentLifecycleEvidenceRevision(scopeId),
-    observe: async (scopeId, revision, requests, signal) => {
-      const binding = this.lifecycleOwner,
-        reader = this.sourceReader;
-      if (
-        signal.aborted ||
-        !binding ||
-        !reader ||
-        this.currentLifecycleEvidenceRevision(scopeId) !== revision
-      )
-        return null;
-      const result = await binding.owner.observeCommittedLifecycle(requests);
-      return !signal.aborted &&
-        this.lifecycleOwner === binding &&
-        this.sourceReader === reader &&
-        this.currentLifecycleEvidenceRevision(scopeId) === revision &&
-        result.ok
-        ? result.observations
-        : null;
-    },
-  };
   private readonly settingsLifecycleQueue = new SettingsLifecycleQueue();
   private get settingsQueue(): Promise<void> {
     return this.settingsLifecycleQueue.settled;
@@ -256,13 +237,13 @@ export default class SyntheticEvidencePlugin extends Plugin {
     () => policyHostSelected(this.settings.ai.generation),
     () => this.standalone,
     (input) => this.policyHostState(input),
-    this.lifecycleObserver,
+    this.nativeLifecycle.observer,
   );
   private readonly rerankPolicyHost = new RerankPolicyHost(
     () => policyHostSelected(this.settings.ai.reranking),
     () => this.standalone,
     (input) => this.policyHostState(input),
-    this.lifecycleObserver,
+    this.nativeLifecycle.observer,
   );
   private readonly embeddingPolicyHost = new ProcessingPolicyHost<'embedding'>(
     () => policyHostSelected(this.settings.ai.embedding),
@@ -270,7 +251,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
     (input) => this.policyHostState(input),
     'embedding',
     (input) => this.denseHost?.resolvedPolicyScope(input) ?? null,
-    this.lifecycleObserver,
+    this.nativeLifecycle.observer,
   );
   private policyHostState(
     input: Pick<
@@ -1190,166 +1171,14 @@ export default class SyntheticEvidencePlugin extends Plugin {
       invalidatePreview: () => this.settingsTab?.invalidateEffectivePreview(),
     });
   }
-  private startLifecycleOwner(reader: BoundedVaultReader, root: string, revision: number): void {
-    const vault = this.app.vault,
-      adapter = vault.adapter;
-    if (
-      !(adapter instanceof FileSystemAdapter) ||
-      this.unloaded ||
-      this.sourceReader !== reader ||
-      adapter.getBasePath() !== root ||
-      this.lifecycleOwner ||
-      this.settings.effectivePolicy
-    )
-      return;
-    const owner = new NativeLifecycleOwner(this.markingTracker);
-    const rootPath = resolve(root),
-      pluginId = this.manifest.id;
-    const key = JSON.stringify([rootPath, pluginId]);
-    const binding = { owner, key, revision: hash(randomUUID()) };
-    this.lifecycleOwner = binding;
-    const rulesRevision = hash(JSON.stringify(this.settings.markingRules ?? null));
-    // Optional restoration may wait for a prior lifecycle drain, never for
-    // Basic Search. Capture the owner before any asynchronous work begins.
-    void owner
-      .start({
-        context: {
-          rootId: reader.rootId,
-          scopeId: reader.rootId,
-          rulesRevision,
-          host: this,
-          session: {},
-        },
-        reader,
-        rootPath,
-        pluginId,
-        priorDrain: lifecycleBarriers.get(key),
-        current: () =>
-          !this.unloaded &&
-          this.layoutReady &&
-          this.settings.enabled &&
-          !this.denseSettingsChanging &&
-          this.lifecycleRevision === revision &&
-          this.sourceReader === reader &&
-          this.app.vault === vault &&
-          vault.adapter === adapter &&
-          adapter.getBasePath() === root &&
-          this.manifest.id === pluginId &&
-          hash(JSON.stringify(this.settings.markingRules ?? null)) === rulesRevision &&
-          this.lifecycleOwner === binding,
-        resolveNativeOwner: (path) => {
-          const file = vault.getAbstractFileByPath(path);
-          return file instanceof TFile && file.path === path ? file : null;
-        },
-      })
-      .catch(() => {
-        /* any failed release remains in the owner's drain */
-      });
-  }
-  /** Host command only: preview and confirmation stay bound to one native owner. */
-  private async openInitialBaselinePreview(): Promise<void> {
-    if (this.unloaded || this.baselineModal || this.baselineOpening) return;
-    const owner = this.lifecycleOwner?.owner,
-      ru = settingsLocale(getLanguage()) === 'ru';
-    const notify = (code: string) => {
-      if (!this.unloaded)
-        try {
-          new Notice(baselineNotice(ru, code));
-        } catch {
-          /* optional UI */
-        }
-    };
-    if (!owner) {
-      notify('unavailable');
-      return;
-    }
-    this.baselineOpening = true;
-    try {
-      const readiness = owner.readiness();
-      if (readiness !== 'fresh' && readiness !== 'uninitialized') {
-        notify(readiness === 'admitted' ? 'already-admitted' : readiness);
-        return;
-      }
-      const result = await owner.prepareBaselinePreview();
-      if (!result.ok) {
-        notify(result.reason);
-        return;
-      }
-      if (
-        this.unloaded ||
-        this.lifecycleOwner?.owner !== owner ||
-        owner.baselinePreviewRemainingMs(result.preview) <= 0
-      ) {
-        owner.cancelBaselinePreviewOutcome(result.preview);
-        notify('retired');
-        return;
-      }
-      const modal = new InitialBaselineModal(this.app, owner, result.preview, ru, notify, () => {
-        if (this.baselineModal === modal) this.baselineModal = undefined;
-      });
-      this.baselineModal = modal;
-      try {
-        modal.open();
-      } catch {
-        owner.cancelBaselinePreviewOutcome(result.preview);
-        this.baselineModal = undefined;
-        notify('verification-failed');
-      }
-    } catch {
-      owner.retire();
-      void owner.close().catch(() => {});
-      notify('verification-failed');
-    } finally {
-      this.baselineOpening = false;
-    }
+  private openInitialBaselinePreview(): Promise<void> {
+    return this.nativeLifecycle.openInitialBaselinePreview();
   }
   private retireLifecycleOwner(): void {
-    const owner = this.lifecycleOwner?.owner;
-    owner?.retire();
-    try {
-      this.baselineModal?.close();
-    } catch {
-      /* optional UI cannot block retirement */
-    }
-    void owner?.close().catch(() => {});
+    this.nativeLifecycle.retire();
   }
   private reserveLifecycleClose(): { start: () => void; drain: Promise<void> } {
-    const binding = this.lifecycleOwner;
-    this.lifecycleOwner = undefined;
-    if (!binding) return { start: () => {}, drain: Promise.resolve() };
-    const { owner, key } = binding;
-    let begin!: (value: PromiseLike<void>) => void, fail!: (reason: unknown) => void;
-    const drain = new Promise<void>((resolve, reject) => {
-      begin = resolve;
-      fail = reject;
-    });
-    const prior = lifecycleBarriers.get(key);
-    // Retain a previous drain, including failure, rather than overwriting it
-    // with an owner that never obtained the underlying lock.
-    publishDrain(
-      lifecycleBarriers,
-      key,
-      Promise.all([prior, drain]).then(() => undefined),
-    );
-    owner.retire();
-    try {
-      this.baselineModal?.close();
-    } catch {
-      /* optional UI cannot block drain */
-    }
-    let started = false;
-    return {
-      drain,
-      start: () => {
-        if (started) return;
-        started = true;
-        try {
-          begin(owner.close());
-        } catch (error) {
-          fail(error);
-        }
-      },
-    };
+    return this.nativeLifecycle.reserveClose();
   }
   private async runProbe(): Promise<void> {
     if (this.unloaded) return;
@@ -1388,7 +1217,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
     void this.stopStandalone().catch(() => {
       console.warn('PLUGIN_UNLOAD_CLEANUP_FAILED');
     });
-    this.baselineModal = undefined;
+    this.nativeLifecycle.clearPresentation();
     this.markingTracker.clear();
     const cleanup = (action: () => void): void => {
       try {
