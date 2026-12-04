@@ -2,11 +2,10 @@ import { getLanguage, ItemView, type WorkspaceLeaf } from 'obsidian';
 import { ProviderFailure } from '../ai/contracts';
 import { StandaloneError } from '../standalone/contracts';
 import type { ScopeSelector } from '../standalone/chat-scope';
-import { NativeChatStateMachine } from './chat-native-state';
+import { ChatViewSession, type ChatPhase, type ChatTurnView } from './chat-view-session';
 import { appliedChatScope, manualChatScope } from './chat-native-scope';
 import {
   uiRequest,
-  type CompletedChatTurn,
   type RetainedChatSessionOwner,
   type RetainedChatTurnOwner,
   type RetainedChatClassificationDraft,
@@ -14,17 +13,31 @@ import {
 } from './controller';
 import { settingsLocale } from './settings-i18n';
 import type { SearchSettings } from './settings';
-import { buildScopeForm, buildComposer, ChatDom, type ScopeFormValues } from './chat-layout';
 import {
-  CHAT_STYLE,
+  buildScopeForm,
+  buildComposer,
+  buildChatHeader,
+  buildChatScopePanel,
+  buildChatStream,
+  renderScopeDetails,
+  ChatDom,
+  type ScopeFormValues,
+} from './chat-layout';
+import {
   chatError,
   scopeDescription,
   coverageDescription,
-  scopeDetails,
   type Translate,
 } from './chat-presentation';
 
-import { renderDraft, renderPreview } from './chat-turn-render';
+import {
+  renderDraft,
+  renderPreview,
+  renderRetrievedSources,
+  renderCredentialPrompt,
+} from './chat-turn-render';
+
+import { renderChatHistory } from './chat-history-render';
 
 export const CHAT_VIEW = 'oks-native-chat';
 
@@ -32,26 +45,15 @@ const code = (error: unknown): string =>
   error instanceof ProviderFailure || error instanceof StandaloneError ? error.code : 'NOT_READY';
 
 export class ChatView extends ItemView {
-  private readonly state = new NativeChatStateMachine();
-  private session?: RetainedChatSessionOwner;
-  private owner?: RetainedChatTurnOwner;
-  private history: readonly CompletedChatTurn[] = [];
+  private readonly chat: ChatViewSession;
   private unsubscribe?: () => void;
-  private timer?: ReturnType<typeof setTimeout>;
   private disposed = true;
-  private sessionRead = false;
-  private revision = 0;
-  private generationId: string | null = null;
-  private configKey = '';
-  private settingsKey = '';
-  private phase: 'idle' | 'working' | 'retrieved' | 'classifying' | 'preview' = 'idle';
   private t: Translate = (en, ru) => (settingsLocale(getLanguage()) === 'ru' ? ru : en);
   private readonly ui = new ChatDom((node) => !this.disposed && this.contentEl.contains(node));
   private scopeLabel?: HTMLElement;
   private scopePanel?: HTMLDetailsElement;
   private scopeInfo?: HTMLElement;
   private coverage?: HTMLElement;
-  private readonly historyCoverage = new Map<string, string>();
   private message?: HTMLElement;
   private work?: HTMLElement;
   private transcript?: HTMLElement;
@@ -68,6 +70,16 @@ export class ChatView extends ItemView {
     private readonly openSettings: () => void,
   ) {
     super(leaf);
+    this.chat = new ChatViewSession(
+      controller,
+      () => this.fingerprint(),
+      () => String(this.settings().propertiesEnabled),
+      () => this.settings().enabled,
+      () => this.settings().paused,
+    );
+  }
+  private get session(): RetainedChatSessionOwner | undefined {
+    return this.chat.currentSession;
   }
   getViewType(): string {
     return CHAT_VIEW;
@@ -84,8 +96,7 @@ export class ChatView extends ItemView {
       this.message.setAttribute('title', '');
     }
   }
-  private setPhase(phase: typeof this.phase): void {
-    this.phase = phase;
+  private setPhase(phase: ChatPhase): void {
     if (this.cancel) this.cancel.hidden = phase === 'idle';
     if (this.empty) this.empty.hidden = phase !== 'idle';
   }
@@ -94,79 +105,55 @@ export class ChatView extends ItemView {
     this.message?.setAttribute('title', error);
   }
   private clearWork(): void {
-    if (this.timer !== undefined) clearTimeout(this.timer);
-    this.timer = undefined;
     for (const input of this.work?.querySelectorAll<HTMLInputElement>('input[type=password]') ?? [])
       input.value = '';
     this.work?.replaceChildren();
     if (this.coverage) this.coverage.textContent = '';
-    this.setPhase('idle');
   }
-  private retireTurn(): void {
-    this.state.retireTurn();
+  private presentation() {
+    return {
+      clearPrior: () => this.clearPrior(),
+      resetScope: () => this.clearScopePresentation(),
+      clearWork: () => this.clearWork(),
+      clearTranscript: () => this.transcript?.replaceChildren(),
+      setPhase: (phase: ChatPhase) => this.setPhase(phase),
+      setSendEnabled: (enabled: boolean) => {
+        if (this.send) this.send.disabled = !enabled;
+      },
+    };
+  }
+  private clearPrior(): void {
     for (const checkbox of this.transcript?.querySelectorAll<HTMLInputElement>(
       'input[type=checkbox]',
     ) ?? [])
       checkbox.checked = false;
-    const owner = this.owner;
-    this.owner = undefined;
-    this.clearWork();
-    if (owner && this.session) this.controller.cancelRetainedChatTurn(this.session, owner);
-    if (this.sessionRead) {
-      this.sessionRead = false;
-      const session = this.session;
-      this.session = undefined;
-      this.history = [];
-      this.historyCoverage.clear();
-      this.transcript?.replaceChildren();
-      if (session) this.controller.closeRetainedChatSession(session);
-    }
-    if (this.send) this.send.disabled = false;
+  }
+  private retireTurn(): void {
+    this.chat.retireTurn(this.presentation());
   }
   private resetSession(clearScope: boolean): void {
-    this.retireTurn();
-    const session = this.session;
-    this.session = undefined;
-    this.history = [];
-    this.historyCoverage.clear();
-    this.transcript?.replaceChildren();
-    if (session) this.controller.closeRetainedChatSession(session);
-    if (clearScope) {
-      this.state.retire();
-      if (this.scopeLabel)
-        this.scopeLabel.textContent = this.t('No scope selected', 'Область поиска не выбрана');
-      if (this.scopeInfo) this.scopeInfo.replaceChildren();
-      if (this.scopePanel) this.scopePanel.open = true;
-    }
+    this.chat.reset(clearScope, this.presentation());
+  }
+  private clearScopePresentation(): void {
+    if (this.scopeLabel)
+      this.scopeLabel.textContent = this.t('No scope selected', 'Область поиска не выбрана');
+    if (this.scopeInfo) this.scopeInfo.replaceChildren();
+    if (this.scopePanel) this.scopePanel.open = true;
   }
   private fingerprint(): string {
     return JSON.stringify(this.settings().ai.generation);
   }
   private pin(): void {
-    this.revision = this.controller.sourceAuthorityRevision();
-    this.generationId = this.controller.status().generationId;
-    this.configKey = this.fingerprint();
-    this.settingsKey = String(this.settings().propertiesEnabled);
+    this.chat.pin();
   }
   private contextCurrent(): boolean {
-    return (
-      this.generationId === this.controller.status().generationId &&
-      this.configKey === this.fingerprint() &&
-      this.settingsKey === String(this.settings().propertiesEnabled) &&
-      this.settings().enabled &&
-      !this.settings().paused
-    );
+    return this.chat.contextCurrent();
   }
   private authorityCurrent(): boolean {
-    return this.controller.sourceAuthorityCurrent(this.revision) && this.contextCurrent();
+    return this.chat.authorityCurrent();
   }
   private live(generation: number, session: RetainedChatSessionOwner): boolean {
-    return (
-      !this.disposed &&
-      this.state.current(generation) &&
-      this.session === session &&
-      this.authorityCurrent()
-    );
+    return this.chat.live(generation, session, this.disposed);
   }
   private failure(error: unknown): void {
     this.retireTurn();
@@ -179,24 +166,11 @@ export class ChatView extends ItemView {
   private apply(make: () => ScopeSelector): void {
     this.resetSession(true);
     try {
-      const { selector } = this.state.select(make());
+      const { selector } = this.chat.state.select(make());
       this.pin();
       if (this.scopeLabel && selector)
         this.scopeLabel.textContent = scopeDescription(selector, this.t);
-      if (this.scopeInfo && selector) {
-        this.scopeInfo.replaceChildren();
-        const identities = scopeDetails(selector);
-        if (identities.length) {
-          const details = this.ui.add(this.scopeInfo, 'details');
-          this.ui.add(
-            details,
-            'summary',
-            this.t('Selected source paths', 'Пути выбранных источников'),
-          );
-          const list = this.ui.add(details, 'ul', '', 'oks-chat-scope-details');
-          for (const identity of identities) this.ui.add(list, 'li', identity);
-        }
-      }
+      if (this.scopeInfo && selector) renderScopeDetails(this.scopeInfo, selector, this.ui, this.t);
       if (this.scopePanel) this.scopePanel.open = false;
       this.tell(this.t('Search scope applied.', 'Область поиска задана.'));
       this.question?.focus();
@@ -219,38 +193,32 @@ export class ChatView extends ItemView {
     this.disposed = false;
     this.pin();
     const root = this.contentEl;
-    root.replaceChildren();
-    root.addClass('oks-search');
-    root.addClass('oks-chat');
     const t = this.t;
-    this.ui.add(root, 'style', CHAT_STYLE);
-    const layout = this.ui.add(root, 'div', '', 'oks-chat-layout');
-    const header = this.ui.add(layout, 'header', '', 'oks-chat-header');
-    this.ui.add(header, 'h2', this.getDisplayText());
-    const headerActions = this.ui.add(header, 'div', '', 'oks-chat-actions');
-    this.ui.button(headerActions, t('New chat', 'Новый чат'), () => {
-      this.resetSession(true);
-      this.question!.value = '';
-      scopeForm.reset();
-      this.tell('');
-      scopeForm.focus();
-    });
-    this.ui.button(headerActions, t('Settings', 'Настройки'), () => {
-      this.retireTurn();
-      this.openSettings();
-    });
-    this.scopePanel = this.ui.add(layout, 'details', '', 'oks-chat-panel');
-    this.scopePanel.open = true;
-    this.scopeLabel = this.ui.add(
-      this.scopePanel,
-      'summary',
-      t('No scope selected', 'Область поиска не выбрана'),
+    const layout = buildChatHeader(
+      root,
+      this.ui,
+      t,
+      this.getDisplayText(),
+      () => {
+        this.resetSession(true);
+        this.question!.value = '';
+        scopeForm.reset();
+        this.tell('');
+        scopeForm.focus();
+      },
+      () => {
+        this.retireTurn();
+        this.openSettings();
+      },
     );
-    this.scopeInfo = this.ui.add(layout, 'section', '', 'oks-chat-scope-info');
+    const scope = buildChatScopePanel(layout, this.ui, t);
+    this.scopePanel = scope.panel;
+    this.scopeLabel = scope.label;
+    this.scopeInfo = scope.info;
     const ui = this.ui;
     const current = (node: Node) => !this.disposed && root.contains(node);
     const scopeForm = buildScopeForm(
-      this.scopePanel,
+      scope.panel,
       ui,
       t,
       current,
@@ -260,21 +228,11 @@ export class ChatView extends ItemView {
       },
       (values) => this.apply(() => this.scopeFromForm(values)),
     );
-    const stream = this.ui.add(layout, 'section', '', 'oks-chat-stream');
-    const empty = this.ui.add(stream, 'div', '', 'oks-chat-empty');
-    this.empty = empty;
-    this.ui.add(empty, 'h3', t('Ask your knowledge base', 'Задайте вопрос базе знаний'));
-    this.ui.add(
-      empty,
-      'p',
-      t(
-        'Choose sources and find relevant excerpts.',
-        'Выберите область поиска и найдите нужные фрагменты документов.',
-      ),
-    );
-    this.transcript = this.ui.add(stream, 'section', '', 'oks-chat-history');
-    this.work = this.ui.add(stream, 'section', '', 'oks-chat-work');
-    this.coverage = this.ui.add(layout, 'p', '', 'oks-chat-coverage');
+    const stream = buildChatStream(layout, ui, t);
+    this.empty = stream.empty;
+    this.transcript = stream.transcript;
+    this.work = stream.work;
+    this.coverage = stream.coverage;
     const composer = buildComposer(
       layout,
       ui,
@@ -303,7 +261,7 @@ export class ChatView extends ItemView {
     if (this.disposed) return;
     // A lifecycle observer cannot admit source work, but its temporary
     // admission fence must not erase a still-current chat selection.
-    if (!this.controller.sourceIdentityCurrent(this.revision) || !this.contextCurrent()) {
+    if (!this.chat.sourceIdentityCurrent() || !this.contextCurrent()) {
       this.resetSession(true);
       this.pin();
       this.tell(
@@ -316,95 +274,42 @@ export class ChatView extends ItemView {
     }
     this.reconcileHistory();
     if (
-      this.owner &&
+      this.chat.currentOwner &&
       this.session &&
-      this.phase !== 'working' &&
-      !this.controller.retainedChatTurnCurrent(this.session, this.owner)
+      this.chat.currentPhase !== 'working' &&
+      !this.controller.retainedChatTurnCurrent(this.session, this.chat.currentOwner)
     ) {
       this.retireTurn();
       this.tellError('CANCELLED');
     }
   }
   private reconcileHistory(): void {
-    if (this.session && this.history.length)
-      try {
-        const ids = this.controller.readRetainedChatHistory(this.session).map((turn) => turn.id);
-        if (ids.length !== this.history.length || ids.some((id, i) => id !== this.history[i]?.id)) {
-          this.history = [];
-          for (const id of this.historyCoverage.keys())
-            if (!ids.includes(id)) this.historyCoverage.delete(id);
-          this.transcript?.replaceChildren();
-          if (this.phase !== 'working') this.retireTurn();
-        }
-      } catch {
-        this.resetSession(true);
-      }
+    this.chat.reconcileHistory(this.presentation());
   }
-  private async retrieve(): Promise<void> {
-    if (this.disposed || this.phase !== 'idle') return;
-    if (!this.authorityCurrent()) {
-      this.tellError('NOT_READY');
-      return;
-    }
-    const question = this.question!.value;
-    let generation = this.state.snapshot().generation;
-    try {
-      if (!question.trim()) throw new StandaloneError('QUERY_INVALID');
-      const { requestId, query, limit, matchMode } = uiRequest(
-        question,
-        Number(this.topK!.value),
-        [],
-        this.match!.value === 'literal' ? 'literal' : 'terms',
-      );
-      this.session ??= this.controller.openRetainedChatSession();
-      const session = this.session;
-      const begun = this.state.begin();
-      generation = begun.generation;
-      const { selector, priorQuestionIds } = begun;
-      if (this.coverage) this.coverage.textContent = '';
-      this.setPhase('working');
-      this.send!.disabled = true;
-      this.tell(this.t('Searching sources…', 'Поиск по источникам…'));
-      const turn = this.controller.startRetainedChatTurn(
-        session,
-        selector,
-        { requestId, query, limit, matchMode },
-        priorQuestionIds,
-      );
-      this.owner = turn.owner;
-      this.timer = setTimeout(() => {
-        if (this.state.current(generation) && this.session === session && !this.disposed) {
-          if (!this.authorityCurrent()) {
-            this.resetSession(true);
-            this.pin();
-          } else this.retireTurn();
-          this.tellError('TIMEOUT');
-        }
-      }, 30_000);
-      const result = await turn.result;
-      if (!this.live(generation, session)) return;
-      if (!result.ok) {
-        this.retireTurn();
-        this.tellError(result.error);
-        return;
-      }
-      const view = await this.controller.readRetainedChatTurn(session, turn.owner);
-      if (!this.live(generation, session)) return;
-      if (!view.ok) {
-        this.retireTurn();
-        this.tellError(view.error);
-        return;
-      }
-      this.showRetrieved(view.value, question, limit, generation, session, turn.owner);
-    } catch (error) {
-      if (!this.disposed && this.state.current(generation)) this.failure(error);
-    }
+  private retrieve(): Promise<void> {
+    return this.chat.retrieve({
+      ...this.presentation(),
+      disposed: () => this.disposed,
+      question: () => this.question!.value,
+      request: (question) =>
+        uiRequest(
+          question,
+          Number(this.topK!.value),
+          [],
+          this.match!.value === 'literal' ? 'literal' : 'terms',
+        ),
+      clearCoverage: () => {
+        if (this.coverage) this.coverage.textContent = '';
+      },
+      searching: () => this.tell(this.t('Searching sources…', 'Поиск по источникам…')),
+      retrieved: (view, question, limit, generation, session, owner) =>
+        this.showRetrieved(view, question, limit, generation, session, owner),
+      error: (code) => this.tellError(code),
+      failure: (error) => this.failure(error),
+    });
   }
   private showRetrieved(
-    view: Extract<
-      Awaited<ReturnType<SearchController['readRetainedChatTurn']>>,
-      { ok: true }
-    >['value'],
+    view: ChatTurnView,
     question: string,
     limit: number,
     generation: number,
@@ -429,14 +334,8 @@ export class ChatView extends ItemView {
     this.tell('');
     const work = this.work!;
     work.replaceChildren();
-    this.ui.add(work, 'h3', this.t('Found excerpts', 'Найденные фрагменты'));
-    this.ui.add(work, 'p', this.t('Query: ', 'Запрос: ') + question, 'oks-chat-hint');
-    for (const hit of view.response.hits) {
-      const card = this.ui.add(work, 'article', '', 'oks-chat-source');
-      this.ui.add(card, 'p', hit.sourceId, 'oks-chat-source-title');
-      this.ui.add(card, 'p', hit.originalExcerpt);
-    }
-    this.setPhase('retrieved');
+    renderRetrievedSources(work, view.response.hits, question, this.ui, this.t);
+    this.chat.setPhase('retrieved', this.presentation());
     const pref = this.settings().ai.generation;
     if (pref.state !== 'configured' || pref.transport !== 'local') {
       this.ui.add(
@@ -449,35 +348,16 @@ export class ChatView extends ItemView {
       );
       return;
     }
-    this.ui.add(work, 'h3', this.t('Prepare an AI answer', 'Подготовить ответ ИИ'));
-    this.ui.add(
-      work,
-      'p',
-      this.t(
-        'Only public or synthetic data may be sent to the local model. Review the data before sending.',
-        'Локальной модели разрешено передавать только публичные или синтетические данные. Перед отправкой проверьте содержимое.',
-      ),
-      'oks-chat-hint',
-    );
-    const password = this.ui.input(
-      this.ui.field(
-        work,
-        this.t('Access token for this request', 'Токен доступа для этого запроса'),
-      ),
-      this.t('Access token', 'Токен доступа'),
-      'password',
-    );
-    password.autocomplete = 'off';
-    password.focus();
+    const password = renderCredentialPrompt(work, this.ui, this.t);
     this.ui
       .button(
         work,
         this.t('Review data for AI answer', 'Проверить данные для ответа ИИ'),
         () => {
-          if (this.phase !== 'retrieved' || !this.live(generation, session)) return;
+          if (this.chat.currentPhase !== 'retrieved' || !this.live(generation, session)) return;
           const token = password.value;
           password.value = '';
-          this.setPhase('working');
+          this.chat.setPhase('working', this.presentation());
           work.replaceChildren();
           this.tell(this.t('Preparing data for review…', 'Подготовка данных к проверке…'));
           void this.classify(generation, session, owner, token);
@@ -511,7 +391,7 @@ export class ChatView extends ItemView {
     const work = this.work!,
       t = this.t;
     work.replaceChildren();
-    this.setPhase('classifying');
+    this.chat.setPhase('classifying', this.presentation());
     this.tell('');
     const controls = renderDraft(work, draft, this.ui, t);
     this.ui
@@ -519,12 +399,12 @@ export class ChatView extends ItemView {
         work,
         t('Review request', 'Просмотреть запрос'),
         () => {
-          if (this.phase !== 'classifying' || !this.live(generation, session)) return;
+          if (this.chat.currentPhase !== 'classifying' || !this.live(generation, session)) return;
           if (controls.some((c) => !c.select.value)) {
             this.tell(t('Choose a category for each item.', 'Укажите категорию каждого элемента.'));
             return;
           }
-          this.setPhase('working');
+          this.chat.setPhase('working', this.presentation());
           let next = draft;
           try {
             for (const c of controls)
@@ -559,7 +439,7 @@ export class ChatView extends ItemView {
       const work = this.work!,
         t = this.t;
       work.replaceChildren();
-      this.setPhase('preview');
+      this.chat.setPhase('preview', this.presentation());
       this.tell('');
       renderPreview(work, preview, this.ui, t);
       this.ui
@@ -567,9 +447,9 @@ export class ChatView extends ItemView {
           work,
           t('Send once', 'Отправить один раз'),
           () => {
-            if (this.phase !== 'preview' || !this.live(generation, session)) return;
-            const priorIds = new Set(this.history.map((turn) => turn.id));
-            this.setPhase('working');
+            if (this.chat.currentPhase !== 'preview' || !this.live(generation, session)) return;
+            const priorIds = new Set(this.chat.projectedHistory.map((turn) => turn.id));
+            this.chat.setPhase('working', this.presentation());
             work.replaceChildren();
             this.tell(t('Generating…', 'Генерация…'));
             void (async () => {
@@ -585,7 +465,7 @@ export class ChatView extends ItemView {
                   this.tellError(result.error);
                   return;
                 }
-                this.owner = undefined;
+                this.chat.setOwner(undefined);
                 await this.refreshHistory(
                   generation,
                   session,
@@ -615,107 +495,75 @@ export class ChatView extends ItemView {
     coverage: string,
     priorIds: ReadonlySet<string>,
   ): Promise<void> {
-    this.sessionRead = true;
-    const verified = await this.controller.readVerifiedRetainedChatHistory(session);
-    if (!this.live(generation, session)) return;
-    this.sessionRead = false;
-    this.history = [];
-    this.transcript?.replaceChildren();
-    if (!verified.ok) {
-      this.historyCoverage.clear();
-      this.retireTurn();
-      this.tellError(verified.error);
-      return;
-    }
-    this.history = verified.value;
-    const ids = new Set(this.history.map((turn) => turn.id));
-    for (const id of this.historyCoverage.keys()) if (!ids.has(id)) this.historyCoverage.delete(id);
-    const latest = this.history.filter((turn) => !priorIds.has(turn.id));
-    if (latest.length === 1 && coverage) this.historyCoverage.set(latest[0]!.id, coverage);
-    this.renderHistory(session);
+    await this.chat.refreshHistory(generation, session, coverage, priorIds, {
+      ...this.presentation(),
+      disposed: () => this.disposed,
+      error: (code) => this.tellError(code),
+      render: () => this.renderHistory(session),
+    });
   }
   private renderHistory(session: RetainedChatSessionOwner): void {
-    const root = this.transcript!,
-      t = this.t;
-    root.replaceChildren();
-    const prior: HTMLInputElement[] = [];
-    for (const turn of this.history) {
-      const card = this.ui.add(root, 'article', '', 'oks-chat-turn');
-      this.ui.add(card, 'h3', turn.question);
-      const coverage = this.historyCoverage.get(turn.id);
-      if (coverage) this.ui.add(card, 'p', coverage, 'oks-chat-coverage');
-      const label = this.ui.add(
-        card,
-        'label',
-        t(
-          'Use this question in the next request (max 2)',
-          'Учесть вопрос в следующем запросе (не более 2)',
-        ),
+    const root = this.transcript!;
+    renderChatHistory(
+      root,
+      this.chat.projectedHistory,
+      this.chat.historyCoverage,
+      this.ui,
+      this.t,
+      {
+        selectionCurrent: (checkbox) =>
+          !this.disposed && root.contains(checkbox) && this.session === session,
+        selectPrior: (ids) => {
+          this.retireTurn();
+          this.chat.state.selectPrior(
+            this.chat.projectedHistory.map((turn) => turn.id),
+            ids,
+          );
+        },
+        tooManyPrior: () =>
+          this.tell(this.t('Maximum two prior questions', 'Не более двух предыдущих вопросов')),
+        citationCurrent: (id) =>
+          this.session === session && this.chat.projectedHistory.some((item) => item.id === id),
+        openCitation: (id, claimIndex, citationIndex) => {
+          if (
+            this.chat.currentPhase !== 'idle' ||
+            !this.authorityCurrent() ||
+            this.session !== session
+          )
+            return;
+          this.chat.readingHistory = true;
+          this.chat.setPhase('working', this.presentation());
+          this.send!.disabled = true;
+          const generation = this.chat.state.snapshot().generation;
+          void this.openCitation(generation, session, id, claimIndex, citationIndex, root);
+        },
+      },
+    );
+  }
+  private async openCitation(
+    generation: number,
+    session: RetainedChatSessionOwner,
+    id: string,
+    claimIndex: number,
+    citationIndex: number,
+    root: HTMLElement,
+  ): Promise<void> {
+    try {
+      const result = await this.controller.openRetainedChatCitation(
+        session,
+        id,
+        claimIndex,
+        citationIndex,
       );
-      const checkbox = this.ui.add(label, 'input');
-      checkbox.type = 'checkbox';
-      checkbox.value = turn.id;
-      prior.push(checkbox);
-      checkbox.onchange = () => {
-        if (this.disposed || !root.contains(checkbox) || this.session !== session) return;
-        const ids = prior.filter((p) => p.checked).map((p) => p.value);
-        if (ids.length > 2) {
-          checkbox.checked = false;
-          this.tell(t('Maximum two prior questions', 'Не более двух предыдущих вопросов'));
-          return;
-        }
-        this.retireTurn();
-        this.state.selectPrior(
-          this.history.map((turn) => turn.id),
-          ids,
-        );
-        for (const p of prior) p.checked = ids.includes(p.value);
-      };
-      turn.claims.forEach((claim, claimIndex) => {
-        this.ui.add(
-          card,
-          'p',
-          claim.kind === 'quotation' ? t('Quotation', 'Цитата') : t('Inference', 'Вывод'),
-        );
-        this.ui.add(card, 'p', claim.text);
-        claim.citations.forEach((citation, citationIndex) =>
-          this.ui.button(
-            card,
-            citation.sourceId,
-            () => {
-              if (this.phase !== 'idle' || !this.authorityCurrent() || this.session !== session)
-                return;
-              this.sessionRead = true;
-              this.setPhase('working');
-              this.send!.disabled = true;
-              const generation = this.state.snapshot().generation;
-              void (async () => {
-                try {
-                  const result = await this.controller.openRetainedChatCitation(
-                    session,
-                    turn.id,
-                    claimIndex,
-                    citationIndex,
-                  );
-                  if (!this.live(generation, session)) return;
-                  this.sessionRead = false;
-                  this.retireTurn();
-                  if (!result.ok) {
-                    this.history = [];
-                    this.historyCoverage.clear();
-                    root.replaceChildren();
-                    this.tellError(result.error);
-                  }
-                } catch {
-                  if (this.live(generation, session))
-                    this.failure(new StandaloneError('NAVIGATION_REJECTED'));
-                }
-              })();
-            },
-            () => this.session === session && this.history.some((item) => item.id === turn.id),
-          ),
-        );
-      });
+      if (!this.live(generation, session)) return;
+      this.chat.readingHistory = false;
+      this.retireTurn();
+      if (!result.ok) {
+        this.chat.clearHistory({ clearTranscript: () => root.replaceChildren() });
+        this.tellError(result.error);
+      }
+    } catch {
+      if (this.live(generation, session)) this.failure(new StandaloneError('NAVIGATION_REJECTED'));
     }
   }
   private cleanup(): void {
