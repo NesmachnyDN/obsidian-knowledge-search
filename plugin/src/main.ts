@@ -39,12 +39,8 @@ import {
   Notice,
   Plugin,
   TFile,
-  type TAbstractFile,
 } from 'obsidian';
-import { ProbeController } from './controller';
-import { ResultModal } from './search/probe-result-modal';
-import { FIXTURE_PATH } from './protocol';
-import { Supervisor } from './supervisor';
+import type { ResultModal } from './search/probe-result-modal';
 import { StandaloneEngine } from './standalone/engine';
 import { StandaloneHostLifecycleOwner } from './standalone/host-lifecycle-owner';
 import { BoundedVaultReader, privateIndexPath } from './standalone/source';
@@ -54,10 +50,12 @@ import { purgeDerivedIndex } from './search/purge';
 import { defaultSettings, parseSettings, type SearchSettings } from './search/settings';
 import { configuredGraph } from './search/graph-settings';
 import { SearchSettingsTab } from './search/settings-tab';
-import { SearchView, SEARCH_VIEW } from './search/view';
+import { SEARCH_VIEW } from './search/view';
 import { ChatView, CHAT_VIEW } from './search/chat-view';
 import { ChatSettingsModal } from './search/chat-settings-modal';
 import { openPinnedHostChat } from './search/host-chat-opening';
+import { registerSearchViews } from './search/host-view-registration';
+import { ProbeHost } from './search/probe-host';
 import {
   readHostPolicyState,
   verifyHostAiEvidence,
@@ -69,7 +67,10 @@ import {
 import * as hostPresentation from './search/host-presentation';
 import { settingsLocale } from './search/settings-i18n';
 import { registerCoreCommands, registerAdvancedCommands } from './search/host-commands';
-import { nativeSourceObligations, registerNativeSourceEvents } from './search/host-source-events';
+import {
+  dispatchNativeSourceChange,
+  registerNativeSourceEvents,
+} from './search/host-source-events';
 import type { SourceNavigator } from './search/navigation';
 import { SettingsLifecycleQueue } from './search/settings-lifecycle-queue';
 import { enqueueSettingsTransaction } from './search/settings-transaction';
@@ -293,8 +294,18 @@ export default class SyntheticEvidencePlugin extends Plugin {
   readonly api = new StandaloneApi(this.searchController);
   private loaded = false;
   private unloaded = false;
-  private controller?: ProbeController;
-  private resultModal?: ResultModal;
+  private readonly probe = new ProbeHost({
+    app: () => this.app,
+    unloaded: () => this.unloaded,
+    legacyAdmitted: () => this.legacySourceRouteAdmitted(),
+    preference: () => this.settings.probe,
+  });
+  private get resultModal(): ResultModal | undefined {
+    return this.probe.resultModal;
+  }
+  private set resultModal(modal: ResultModal | undefined) {
+    this.probe.resultModal = modal;
+  }
   // Existing native core; public consumers use the validated api object.
   get standalone(): StandaloneEngine | undefined {
     return this.standaloneHost.standalone;
@@ -325,50 +336,47 @@ export default class SyntheticEvidencePlugin extends Plugin {
       this.standaloneError,
     );
     if (this.unloaded) return;
-    this.presentation.registerViews(
-      {
-        type: SEARCH_VIEW,
-        factory: (leaf) =>
-          new SearchView(
-            leaf,
-            this.searchController,
-            () => this.settings,
-            (action) => this.controlSearch(action),
-            this.denseUi,
-            this.denseMachine,
-          ),
-      },
-      {
-        type: CHAT_VIEW,
-        factory: (leaf) =>
-          new ChatView(
-            leaf,
-            this.searchController,
-            () => this.settings,
-            () => this.openChatSettings(),
-          ),
-      },
-      () => this.openSearch(),
-    );
+    this.registerUi();
+    this.registerNativeEvents();
+    // The renderer remains responsive during Obsidian's initial layout/mount.
+    // A full reconciliation covers all source changes before layout readiness.
+    this.app.workspace.onLayoutReady(() => {
+      this.layoutReady = true;
+      if (!this.unloaded) {
+        void this.initializeStandalone();
+        void this.initializeAdvanced();
+      }
+    });
+  }
+  private registerUi(): void {
+    registerSearchViews(this.presentation, {
+      controller: () => this.searchController,
+      settings: () => this.settings,
+      control: (action) => this.controlSearch(action),
+      denseUi: () => this.denseUi,
+      denseMachine: () => this.denseMachine,
+      openSearch: () => this.openSearch(),
+      openChatSettings: () => this.openChatSettings(),
+    });
     registerCoreCommands(this, {
       openChat: (kind) => this.openChat(kind),
       openFirstSource: () => this.searchController.open(0),
       openBaselinePreview: () => this.openInitialBaselinePreview(),
       controlSearch: (action) => this.controlSearch(action),
     });
-    this.controller = new ProbeController(new Supervisor(), {
-      status: (value) => {
-        if (this.unloaded) return;
-        this.resultModal?.close();
-        new Notice(`Synthetic probe: ${value}`);
-      },
-      result: (response) => {
-        if (this.unloaded) return;
-        this.resultModal?.close();
-        this.resultModal = new ResultModal(this.app, response);
-        this.resultModal.open();
-      },
+    this.probe.initialize();
+    this.registerSettingsUi();
+    registerAdvancedCommands(this, {
+      ingest: () => this.ingestAdvancedActiveFile(),
+      index: (rebuild) =>
+        rebuild ? this.indexAdvancedActiveFile(true) : this.indexAdvancedActiveFile(),
+      openSearch: () => this.openAdvancedSearch(),
+      cancel: () => this.cancelAdvancedWork(),
+      runProbe: () => this.runProbe(),
+      cancelProbe: () => this.probe.cancel(),
     });
+  }
+  private registerSettingsUi(): void {
     this.settingsTab = new SearchSettingsTab(
       this.app,
       this,
@@ -403,80 +411,29 @@ export default class SyntheticEvidencePlugin extends Plugin {
     };
     this.registerEvent(this.app.workspace.on('file-open', retirePreview));
     this.registerEvent(this.app.workspace.on('active-leaf-change', retirePreview));
-    registerAdvancedCommands(this, {
-      ingest: () => this.ingestAdvancedActiveFile(),
-      index: (rebuild) =>
-        rebuild ? this.indexAdvancedActiveFile(true) : this.indexAdvancedActiveFile(),
-      openSearch: () => this.openAdvancedSearch(),
-      cancel: () => this.cancelAdvancedWork(),
-      runProbe: () => this.runProbe(),
-      cancelProbe: () => this.controller?.cancel(),
-    });
-    // Changes can arrive before the asynchronous core has opened; startup does
-    // a full authoritative reconciliation after the event handlers are registered.
-    const nativeChange = (
-      file: TAbstractFile,
-      oldPath?: string,
-      fixtureChange = false,
-      event: 'create' | 'modify' | 'delete' | 'rename' | 'metadata' = 'metadata',
-    ): void => {
-      if (this.unloaded) return;
-      // Do this before consulting paths or notifying any other observer.  A
-      // native event is not yet an accepted exact-version transition.
-      this.retireLifecycleOwner();
-      const paths = oldPath === undefined ? [file.path] : [file.path, oldPath];
-      if (
-        !this.settings.effectivePolicy &&
-        this.layoutReady &&
-        file instanceof TFile &&
-        this.app.vault.getAbstractFileByPath(file.path) === file
-      ) {
-        if (event === 'create') this.markingTracker.created(file.path, file);
-        else if (event === 'rename' && oldPath !== undefined)
-          this.markingTracker.renamed(oldPath, file.path, file);
-        else if (event === 'modify' || event === 'metadata')
-          this.markingTracker.changed(file.path, file);
-        else for (const path of paths) this.markingTracker.invalidate(path);
-      } else if (!this.settings.effectivePolicy)
-        for (const path of paths) this.markingTracker.invalidate(path);
-      // Pin concrete owners and immutable path values before any callback.
-      const navigator = this.navigator,
-        engine = this.standalone,
-        dense = this.denseHost;
-      const ingestion = this.advancedIngestion,
-        retrieval = this.advancedRetrieval;
-      const obligations = nativeSourceObligations(paths, {
-        navigator,
-        engine,
-        dense,
-        ingestion,
-        retrieval,
-      });
-      if (fixtureChange) {
-        const affectsFixture = paths.some(
-          (path) => path === FIXTURE_PATH || FIXTURE_PATH.startsWith(path + '/'),
-        );
-        const probe = this.controller,
-          modal = this.resultModal;
-        if (affectsFixture)
-          obligations.push(
-            () => probe?.cancel(),
-            () => modal?.close(),
-          );
-      }
-      this.searchController.invalidateSource(obligations);
-      this.settingsTab?.invalidateEffectivePreview();
-    };
-    registerNativeSourceEvents(this, nativeChange);
-    // The renderer remains responsive during Obsidian's initial layout/mount.
-    // A full reconciliation covers all source changes before layout readiness.
-    this.app.workspace.onLayoutReady(() => {
-      this.layoutReady = true;
-      if (!this.unloaded) {
-        void this.initializeStandalone();
-        void this.initializeAdvanced();
-      }
-    });
+  }
+  private registerNativeEvents(): void {
+    registerNativeSourceEvents(this, (file, oldPath, fixtureChange, event) =>
+      dispatchNativeSourceChange(file, oldPath, fixtureChange, event, {
+        unloaded: () => this.unloaded,
+        retireLifecycle: () => this.retireLifecycleOwner(),
+        effectivePolicySelected: () => !!this.settings.effectivePolicy,
+        layoutReady: () => this.layoutReady,
+        isFile: (value): value is TFile => value instanceof TFile,
+        fileAt: (path) => this.app.vault.getAbstractFileByPath(path),
+        tracker: this.markingTracker,
+        owners: () => ({
+          navigator: this.navigator,
+          engine: this.standalone,
+          dense: this.denseHost,
+          ingestion: this.advancedIngestion,
+          retrieval: this.advancedRetrieval,
+        }),
+        probeOwners: () => this.probe.capture(),
+        invalidateSource: (obligations) => this.searchController.invalidateSource(obligations),
+        invalidatePreview: () => this.settingsTab?.invalidateEffectivePreview(),
+      }),
+    );
   }
   private policyReadPort(): PolicyReadPort<TFile> {
     return {
@@ -920,29 +877,8 @@ export default class SyntheticEvidencePlugin extends Plugin {
   private reserveLifecycleClose(): { start: () => void; drain: Promise<void> } {
     return this.nativeLifecycle.reserveClose();
   }
-  private async runProbe(): Promise<void> {
-    if (this.unloaded) return;
-    if (!this.legacySourceRouteAdmitted()) {
-      new Notice('Synthetic probe: SEARCH_SCOPE_RESTRICTED');
-      return;
-    }
-    const adapter = this.app.vault.adapter;
-    if (!(adapter instanceof FileSystemAdapter)) {
-      new Notice('Synthetic probe: UNSUPPORTED_FILESYSTEM');
-      return;
-    }
-    await this.controller?.run(
-      { ...this.settings.probe },
-      {
-        root: adapter.getBasePath(),
-        verifyNote: () => {
-          if (this.unloaded) throw new Error('FIXTURE_REJECTED');
-          const file = this.app.vault.getAbstractFileByPath(FIXTURE_PATH);
-          if (!(file instanceof TFile)) throw new Error('FIXTURE_REJECTED');
-          if (file.path !== FIXTURE_PATH) throw new Error('FIXTURE_REJECTED');
-        },
-      },
-    );
+  private runProbe(): Promise<void> {
+    return this.probe.run();
   }
   onunload(): void {
     if (this.unloaded) return;
@@ -974,7 +910,7 @@ export default class SyntheticEvidencePlugin extends Plugin {
     });
     cleanup(() => this.resultModal?.close());
     this.resultModal = undefined;
-    void this.controller?.unload().catch(() => {
+    this.probe.beginUnload(() => {
       console.warn('PLUGIN_UNLOAD_CLEANUP_FAILED');
     });
     cleanup(() => this.chatSettings?.close());
@@ -987,6 +923,6 @@ export default class SyntheticEvidencePlugin extends Plugin {
     void this.stopIngestion().catch(() => {
       /* failed shutdown denies new ingestion */
     });
-    this.controller = undefined;
+    this.probe.clearController();
   }
 }
