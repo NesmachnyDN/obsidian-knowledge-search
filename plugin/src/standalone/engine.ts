@@ -1,6 +1,5 @@
 import {
   BOUNDS,
-  PROTOCOL,
   StandaloneError,
   hash,
   validPath,
@@ -20,19 +19,11 @@ import {
   type AttachmentCardRef,
   type AttachmentLinkResolver,
 } from './attachment-cards';
-import { containsLocator, verifyOriginalRange } from './selection-range';
-import { freezeScope, parseScopeSelector, resolveScope, type ScopedSearch } from './chat-scope';
-import { verifySpan } from './evidence-verification';
-import type { MarkdownParser, PolicyMetadataParser } from './worker';
-import {
-  EligibilityEvaluator,
-  type PolicyHost,
-  type PolicyEnvelope,
-} from '../ai/processing-policy';
-import { ProviderFailure, type CallContext } from '../ai/contracts';
-import { captureCallContext, deadlineFailure } from '../ai/active-deadline';
+import type { MarkdownParser } from './worker';
+import type { PolicyHost, PolicyEnvelope } from '../ai/processing-policy';
+import type { CallContext } from '../ai/contracts';
 import { type PolicyMetadataProof } from './shared';
-import { verifiedOriginalDigest, type SourceProvider } from './source';
+import type { SourceProvider } from './source';
 import type { GenerationStore } from './storage';
 import {
   SegmentedGenerationStore,
@@ -61,6 +52,12 @@ import {
   type ActiveGeneration,
 } from './generation-reconciliation-state';
 import { captureDenseCorpus as captureDenseCorpusLease } from './dense-corpus';
+import { captureChatScope } from './chat-scope-execution';
+import {
+  previewPolicyMetadata,
+  evaluateProcessingPolicy,
+  type PolicyOperationPorts,
+} from './policy-operation-execution';
 import { LocalReadSettlementOwner } from './local-read-settlement';
 import { executeLexicalQuery } from './lexical-query-execution';
 
@@ -393,18 +390,6 @@ export class StandaloneEngine {
       () => this.schedulePendingLocalWork(),
     );
   }
-  /** Observe the source owner on every exceptional exit, then classify
-   * using the same lifecycle seals and terminal budget as success. A live
-   * budget must not mask ordinary callback errors. No callback after the cut. */
-  private localSettlementError(
-    error: unknown,
-    localLive: () => boolean,
-    terminal: () => unknown,
-    revoked: () => Error,
-  ): unknown {
-    if (!this.scopeCurrent() || !localLive()) return revoked();
-    return terminal() ?? error;
-  }
   private reserveLocalRead(physical: Promise<unknown>): void {
     this.localReads.reserve(
       physical,
@@ -419,288 +404,38 @@ export class StandaloneEngine {
     if (this.scopeCurrent() && !this.stopped && !this.paused && this.reconciliation.hasPendingWork)
       this.schedule();
   }
-  /** Local preview only. Share the existing worker and hold the physical slot
-   * through late read/parser completion; a timeout never publishes a proof. */
+  private policyPorts(): PolicyOperationPorts {
+    return {
+      provider: this.provider,
+      parser: this.parser,
+      scopeCurrent: () => this.scopeCurrent(),
+      scopeSealCurrent: () => this.scopeSealCurrent(),
+      admissionBusy: () => this.localAdmissionBusy(),
+      revision: () => this.revision,
+      liveAt: (revision) =>
+        this.scopeSealCurrent() && !this.stopped && !this.paused && this.revision === revision,
+      revocableScope: this.revocableScope,
+      sourceRetirementSignal: this.sourceRetirementSignal,
+      settle: (physical, outcome, prepare, observePublication, confirm, normalize) =>
+        this.settleLocalPolicy(physical, outcome, prepare, observePublication, confirm, normalize),
+    };
+  }
   previewPolicyMetadata(
     path: string,
     current: () => boolean,
     requireOriginalProof = false,
     authority?: AbortSignal,
   ): Promise<PolicyMetadataProof> {
-    const parser = this.parser as MarkdownParser & Partial<PolicyMetadataParser>;
-    if (!this.scopeCurrent()) return Promise.reject(new StandaloneError('SEARCH_SCOPE_INVALID'));
-    if (this.localAdmissionBusy() || !validPath(path))
-      return Promise.reject(new StandaloneError('PARSER_BUSY'));
-    const revision = this.revision;
-    const localLive = () =>
-      this.scopeSealCurrent() &&
-      !this.stopped &&
-      !this.paused &&
-      this.revision === revision &&
-      (authority === undefined || liveRevocationSignal(authority));
-    let policyMetadata: PolicyMetadataParser['policyMetadata'] | undefined, root: string;
-    try {
-      policyMetadata = parser.policyMetadata;
-      root = this.provider.rootId;
-    } catch {
-      // Preview has not acquired its deadline or slots yet. Preserve the
-      // ordinary admission error, but observe already-known lifecycle loss.
-      return Promise.reject(
-        this.localSettlementError(
-          new StandaloneError('PARSER_BUSY'),
-          localLive,
-          () => undefined,
-          () =>
-            new StandaloneError(
-              this.scopeSealCurrent() ? 'SOURCE_CHANGED' : 'SEARCH_SCOPE_INVALID',
-            ),
-        ),
-      );
-    }
-    // A parser/source accessor may already have admitted another operation.
-    // The following observation is the last effectful admission input.
-    if (!this.scopeCurrent()) return Promise.reject(new StandaloneError('SEARCH_SCOPE_INVALID'));
-    if (this.localAdmissionBusy() || !policyMetadata)
-      return Promise.reject(new StandaloneError('PARSER_BUSY'));
-    if (this.revision !== revision) return Promise.reject(new StandaloneError('SOURCE_CHANGED'));
-    // Callback-only legacy callers have no native scope. They cannot acquire
-    // a revocable engine lease without an actual host retirement signal.
-    if (
-      (this.revocableScope || authority !== undefined) &&
-      (!liveRevocationSignal(authority) || authority === this.sourceRetirementSignal)
-    )
-      return Promise.reject(new StandaloneError('SOURCE_CHANGED'));
-    let expired = false;
-    const deadline = performance.now() + 5000;
-    const terminal = () =>
-      expired || performance.now() >= deadline ? new StandaloneError('PARSER_TIMEOUT') : undefined;
-    const revoked = () => new StandaloneError('SOURCE_CHANGED');
-    const confirm = () => {
-      if (!localLive()) throw revoked();
-      const failure = terminal();
-      if (failure) throw failure;
-      if (!localLive()) throw revoked();
-    };
-    const observe = () => {
-      if (!this.scopeCurrent()) throw new StandaloneError('SOURCE_CHANGED');
-    };
-    const check = () => {
-      observe();
-      confirm();
-      try {
-        const allowed = current();
-        observe();
-        confirm();
-        if (!allowed) throw new StandaloneError('SOURCE_CHANGED');
-      } catch (error) {
-        throw this.localSettlementError(error, localLive, terminal, revoked);
-      }
-    };
-    const observePublication = () => {
-      // A token-backed operation has already finished all host policy
-      // callbacks; observe native state for missed events before the cut.
-      if (authority === undefined) check();
-      else observe();
-    };
-    const read = async () => {
-      check();
-      if (!requireOriginalProof) {
-        const bytes = await this.provider.read(path);
-        check();
-        return { bytes, digest: null };
-      }
-      if (!this.provider.readVerifiedOriginal) throw new StandaloneError('SOURCE_CHANGED');
-      const observed = await this.provider.readVerifiedOriginal(path);
-      check();
-      return {
-        bytes: observed.bytes,
-        digest: verifiedOriginalDigest(observed, root, path),
-      };
-    };
-    const physical = Promise.resolve().then(async () => {
-      check();
-      const { bytes, digest } = await read();
-      check();
-      if (bytes.byteLength > BOUNDS.fileBytes) throw new StandaloneError('SOURCE_LIMIT');
-      const sha = hash(bytes),
-        proof = await Reflect.apply(policyMetadata, parser, [path, bytes, root]);
-      check();
-      const renewed = await read();
-      check();
-      if (
-        proof.sourceId !== path ||
-        proof.sha256 !== sha ||
-        proof.scopeId !== root ||
-        hash(renewed.bytes) !== sha ||
-        renewed.digest !== digest
-      )
-        throw new StandaloneError('SOURCE_CHANGED');
-      check();
-      return proof;
-    });
-    let timer!: ReturnType<typeof setTimeout>;
-    const outcome = new Promise<PolicyMetadataProof>((resolve, reject) => {
-      timer = setTimeout(() => {
-        expired = true;
-        reject(new StandaloneError(this.scopeCurrent() ? 'PARSER_TIMEOUT' : 'SOURCE_CHANGED'));
-      }, 5000);
-      void physical.then(resolve, reject);
-    });
-    const logical = this.settleLocalPolicy(
-      physical,
-      outcome,
-      check,
-      observePublication,
-      confirm,
-      (error) => this.localSettlementError(error, localLive, terminal, revoked),
+    return previewPolicyMetadata(
+      this.policyPorts(),
+      path,
+      current,
+      requireOriginalProof,
+      authority,
     );
-    const clear = () => clearTimeout(timer);
-    void logical.then(clear, clear);
-    return logical;
   }
-  /** One existing worker/source owner, shared with lexical indexing and dry-run. */
   evaluateProcessingPolicy(host: PolicyHost, context: CallContext): Promise<PolicyEnvelope> {
-    const parser = this.parser as MarkdownParser & Partial<PolicyMetadataParser>;
-    if (!this.scopeCurrent()) return Promise.reject(new ProviderFailure('CANCELLED'));
-    if (this.localAdmissionBusy()) return Promise.reject(new ProviderFailure('BUSY'));
-    const revision = this.revision;
-    let authority: AbortSignal | undefined,
-      operation: CallContext,
-      requireOriginalProof: PolicyHost['requireOriginalProof'],
-      marking: PolicyHost['marking'],
-      policyMetadata: PolicyMetadataParser['policyMetadata'] | undefined;
-    // A throwing authority accessor has not supplied a seal. Do not retry
-    // it; preserve ordinary configuration failure unless a known authority
-    // or the incoming bound operation has already terminated.
-    let authorityCaptured = false;
-    const localLive = () =>
-      this.scopeSealCurrent() &&
-      !this.stopped &&
-      !this.paused &&
-      this.revision === revision &&
-      (!authorityCaptured ||
-        (!this.revocableScope && authority === undefined) ||
-        (authority !== this.sourceRetirementSignal && liveRevocationSignal(authority)));
-    const revoked = () => new ProviderFailure('CANCELLED');
-    try {
-      authority = host.authority;
-      authorityCaptured = true;
-      operation = captureCallContext(context);
-      requireOriginalProof = host.requireOriginalProof;
-      marking = host.marking;
-      policyMetadata = parser.policyMetadata;
-    } catch {
-      // No evaluator or reservation exists yet. The incoming context is
-      // already the canonical bound identity when a budget exists.
-      return Promise.reject(
-        this.localSettlementError(
-          new ProviderFailure('CONFIG_INVALID'),
-          localLive,
-          () => deadlineFailure(context),
-          revoked,
-        ),
-      );
-    }
-    // All accessor-bearing inputs are captured before this final claim.
-    // Reentrant admission wins the slot; never overwrite its reservations.
-    if (!this.scopeCurrent()) return Promise.reject(new ProviderFailure('CANCELLED'));
-    if (this.localAdmissionBusy() || !policyMetadata)
-      return Promise.reject(new ProviderFailure('BUSY'));
-    if (this.revision !== revision) return Promise.reject(new ProviderFailure('CANCELLED'));
-    const operationSignal = operation.signal;
-    if (
-      (this.revocableScope || authority !== undefined) &&
-      (!liveRevocationSignal(authority) || authority === this.sourceRetirementSignal)
-    )
-      return Promise.reject(new ProviderFailure('CANCELLED'));
-    const live = () => this.scopeCurrent() && localLive();
-    const callback = <T>(call: () => T, denied: T): T => {
-      if (!live()) return denied;
-      let value: T;
-      try {
-        value = call();
-      } catch (error) {
-        this.scopeCurrent();
-        throw error;
-      }
-      // Observe after the callback, then decide using the local seals; do
-      // not run another effectful native port in a return-value finally.
-      return live() ? value : denied;
-    };
-    const current = () => callback(() => host.current(), false);
-    const evaluator = new EligibilityEvaluator(
-      this.provider,
-      {
-        policyMetadata: (path, bytes, root) =>
-          Reflect.apply(policyMetadata, parser, [path, bytes, root]),
-      },
-      {
-        snapshot: () => callback(() => host.snapshot(), null),
-        current,
-        ...(requireOriginalProof ? { requireOriginalProof: true as const } : {}),
-        ...(marking
-          ? {
-              marking: (proof, original) =>
-                callback(() => Reflect.apply(marking, host, [proof, original]), false),
-            }
-          : {}),
-      },
-      () => {
-        // Host revocation is independent of source retirement. Observe the
-        // source even on host-denied paths; never process a returned proof
-        // or assemble an envelope after the explicit host seal has retired.
-        if (!this.scopeCurrent() || (authority !== undefined && !liveRevocationSignal(authority)))
-          throw new ProviderFailure('CANCELLED');
-      },
-    );
-    const result = Promise.resolve().then(() => evaluator.evaluate(operation));
-    const physical = result.then(
-      () => evaluator.drain(),
-      () => evaluator.drain(),
-    );
-    const outcome = result.then((envelope) =>
-      evaluator.physicallyPending ? envelope : physical.then(() => envelope),
-    );
-    const confirm = (envelope: PolicyEnvelope) => {
-      // Denied envelopes also contain source identity and policy evidence.
-      // Host/source retirement or a local lifecycle change fences them too.
-      if (!localLive()) throw new ProviderFailure('CANCELLED');
-      // Keep already-terminal typed cancellation/timeout denials. Every
-      // other bound outcome must still fit its original operation budget.
-      if (envelope.reason !== 'cancelled' && envelope.reason !== 'timeout') {
-        evaluator.assertPublicationDeadline();
-        if (!localLive() || !liveRevocationSignal(operationSignal))
-          throw new ProviderFailure('CANCELLED');
-      }
-    };
-    const observe = () => {
-      if (!this.scopeCurrent()) throw new ProviderFailure('CANCELLED');
-    };
-    const observePublication = (envelope: PolicyEnvelope) => {
-      // Historical unscoped callers have only a point-in-time callback.
-      // Revocable owners must supply an event seal instead.
-      if (envelope.allowed && authority === undefined && !current())
-        throw new ProviderFailure('CANCELLED');
-      observe();
-    };
-    return this.settleLocalPolicy(
-      physical,
-      outcome,
-      (envelope) => {
-        observe();
-        confirm(envelope);
-        if (envelope.allowed && !current()) throw new ProviderFailure('CANCELLED');
-      },
-      observePublication,
-      confirm,
-      (error) =>
-        this.localSettlementError(
-          error,
-          localLive,
-          () => evaluator.publicationDeadlineFailure(operation),
-          revoked,
-        ),
-    );
+    return evaluateProcessingPolicy(this.policyPorts(), host, context);
   }
   processingPolicyDrain(): Promise<void> {
     const observe = () => {
@@ -950,6 +685,30 @@ export class StandaloneEngine {
       }
     }
   }
+  /** Both consumers capture the same generation authority after their own
+   * selector validation. Neither has a publication or independent read slot. */
+  private captureConsumerGeneration(signal: AbortSignal): {
+    generation: IndexGeneration | null;
+    currentAfterScope(): boolean;
+  } {
+    const gen = this.generation,
+      revision = this.revision;
+    if (this.attachments || (gen && !markdownGeneration(gen)))
+      throw new StandaloneError('CAPABILITY_UNAVAILABLE');
+    return {
+      generation: gen,
+      currentAfterScope: () =>
+        !signal.aborted &&
+        !this.stopped &&
+        !this.paused &&
+        this.revision === revision &&
+        this.generation === gen &&
+        gen !== null &&
+        this.state.status === 'ready' &&
+        !this.work &&
+        !this.publicationUncertain(),
+    };
+  }
   /** Complete explicit selection, independent of search query and Top-K. */
   async captureDenseCorpus(
     paths: readonly string[],
@@ -962,23 +721,10 @@ export class StandaloneEngine {
         provider: this.provider,
         scopeCurrent: () => this.scopeCurrent(),
         capture: () => {
-          const gen = this.generation,
-            revision = this.revision;
-          if (this.attachments || (gen && !markdownGeneration(gen)))
-            throw new StandaloneError('CAPABILITY_UNAVAILABLE');
+          const captured = this.captureConsumerGeneration(signal);
           return {
-            generation: gen,
-            current: () =>
-              this.scopeCurrent() &&
-              !signal.aborted &&
-              !this.stopped &&
-              !this.paused &&
-              this.revision === revision &&
-              this.generation === gen &&
-              gen !== null &&
-              this.state.status === 'ready' &&
-              !this.work &&
-              !this.publicationUncertain(),
+            generation: captured.generation,
+            current: () => this.scopeCurrent() && captured.currentAfterScope(),
           };
         },
       },
@@ -988,184 +734,17 @@ export class StandaloneEngine {
     );
   }
   /** Capture explicit membership on the same authenticated lexical generation. */
-  // Chat is a consumer of the captured lexical generation, never a publication
-  // authority. Its admission remains deliberately adjacent to the dense-corpus
-  // adapter above because both receive the same immutable engine identity.
-  // The reconciliation state owns revision and generation mutations; this
-  // facade only combines their currentness with host scope, cancellation and
-  // lifecycle state before a consumer can read or publish derived evidence.
-  // Keep this boundary local: it prevents an alternate chat generation cache.
-  // It also preserves the existing single reconciliation scheduler.
-  async captureChatScope(input: unknown, signal: AbortSignal): Promise<ChatScopeLease> {
-    this.scopeCurrent();
-    const selector = parseScopeSelector(input);
-    const gen = this.generation,
-      revision = this.revision;
-    if (this.attachments || (gen && !markdownGeneration(gen)))
-      throw new StandaloneError('CAPABILITY_UNAVAILABLE');
-    let retired = false,
-      searching = false,
-      verifying = false;
-    const current = (): boolean => {
-      if (!this.scopeCurrent()) retired = true;
-      if (
-        !retired &&
-        (signal.aborted ||
-          this.stopped ||
-          this.paused ||
-          this.revision !== revision ||
-          gen === null ||
-          this.generation !== gen ||
-          this.state.status !== 'ready' ||
-          this.work ||
-          this.publicationUncertain())
-      )
-        retired = true;
-      return !retired;
-    };
-    const check = (): void => {
-      if (!current()) throw new StandaloneError(signal.aborted ? 'CANCELLED' : 'SCOPE_CHANGED');
-    };
-    const retire = (reason: string): never => {
-      retired = true;
-      throw new StandaloneError(reason);
-    };
-    check();
-    const { sources, coverage } = resolveScope(selector, gen!.documents);
-    const snapshot = freezeScope({
-      selector,
-      rootId: gen!.rootId,
-      generationId: gen!.generationId,
-      sources,
-      coverage,
-    });
-    const range =
-      selector.mode === 'selected' && selector.kind === 'editor-selection'
-        ? selector.range
-        : undefined;
-    const properties =
-      selector.mode === 'selected' && selector.kind === 'properties' ? selector : undefined;
-    // A previously excluded source can enter a bulk selector after an edit.
-    // Authenticate the complete bounded decision universe, not only returned IDs.
-    const decisionDocs =
-      selector.mode === 'vault-wide' || properties
-        ? gen!.documents
-        : selector.kind === 'folder'
-          ? gen!.documents.filter((doc) => doc.sourceId.startsWith(selector.path + '/'))
-          : sources.map((source) => ({ sourceId: source.sourceId, sha256: source.sourceSha256 }));
-    const membership = async (): Promise<void> => {
-      check();
-      const live = await this.provider.list();
-      check();
-      if (
-        live.length !== gen!.documents.length ||
-        live.some((path, i) => path !== gen!.documents[i]?.sourceId)
-      )
-        retire('SCOPE_CHANGED');
-    };
-    const versions = new Map(sources.map((source) => [source.sourceId, source.sourceSha256]));
-    const verify = async (hits: readonly EvidenceHit[] = []): Promise<void> => {
-      try {
-        await membership();
-        check();
-        for (const doc of decisionDocs) {
-          check();
-          const bytes = await this.provider.read(doc.sourceId);
-          check();
-          if (hash(bytes) !== doc.sha256) retire('SCOPE_CHANGED');
-          if (range) verifyOriginalRange(range, bytes);
-          for (const hit of hits) if (hit.sourceId === doc.sourceId) verifySpan(hit, bytes);
-        }
-        await membership();
-        check();
-      } catch (error) {
-        const scopeLive = this.scopeCurrent();
-        if (signal.aborted) retire('CANCELLED');
-        if (!scopeLive) retire('SCOPE_CHANGED');
-        if (error instanceof StandaloneError && error.code === 'INVALID_REQUEST')
-          retire('SCOPE_INVALID');
-        retire('SCOPE_CHANGED');
-      }
-    };
-    const search = async (input: ScopedSearch): Promise<SearchResponse> => {
-      check();
-      if (searching || verifying) throw new StandaloneError('BUSY');
-      // Copy only the query parameters; the lease itself supplies every scope field.
-      if (
-        !input ||
-        typeof input.query !== 'string' ||
-        !input.query.trim() ||
-        Object.keys(input).some((k) => !['requestId', 'query', 'limit', 'matchMode'].includes(k))
-      )
-        throw new StandaloneError('SCOPE_INVALID');
-      const request: SearchRequest = {
-        protocolVersion: PROTOCOL,
-        requestId: input.requestId,
-        query: input.query,
-        requestedMode: 'lexical',
-        limit: input.limit,
-        matchMode: input.matchMode,
-        scope: sources.map((s) => s.sourceId),
-        ...(range ? { range } : {}),
-        ...(properties ? { predicates: properties.predicates, metadata: properties.metadata } : {}),
-      };
-      validateRequest(request);
-      searching = true;
-      try {
-        await verify();
-        check();
-        const response = await this.search(request);
-        check();
-        if (
-          response.status !== 'ok' ||
-          response.executedMode !== 'lexical' ||
-          response.indexGenerationId !== snapshot.generationId ||
-          response.hits.some(
-            (hit) =>
-              !versions.has(hit.sourceId) ||
-              versions.get(hit.sourceId) !== hit.sourceSha256 ||
-              (range &&
-                (hit.sourceLocators.length !== 1 ||
-                  !containsLocator(range, hit.sourceLocators[0]!))),
-          )
-        )
-          retire('SCOPE_CHANGED');
-        await verify(response.hits);
-        check();
-        return structuredClone(response);
-      } catch (error) {
-        if (!this.scopeCurrent()) retire(signal.aborted ? 'CANCELLED' : 'SCOPE_CHANGED');
-        throw error;
-      } finally {
-        searching = false;
-      }
-    };
-    try {
-      await verify();
-      check();
-    } catch (error) {
-      if (!this.scopeCurrent()) retire(signal.aborted ? 'CANCELLED' : 'SCOPE_CHANGED');
-      throw error;
-    }
-    return {
-      snapshot,
-      current,
-      search,
-      verify: async () => {
-        check();
-        if (searching || verifying) throw new StandaloneError('BUSY');
-        verifying = true;
-        try {
-          await verify();
-          check();
-        } catch (error) {
-          if (!this.scopeCurrent()) retire(signal.aborted ? 'CANCELLED' : 'SCOPE_CHANGED');
-          throw error;
-        } finally {
-          verifying = false;
-        }
+  captureChatScope(input: unknown, signal: AbortSignal): Promise<ChatScopeLease> {
+    return captureChatScope(
+      {
+        provider: this.provider,
+        scopeCurrent: () => this.scopeCurrent(),
+        capture: () => this.captureConsumerGeneration(signal),
+        search: (request) => this.search(request),
       },
-    };
+      input,
+      signal,
+    );
   }
   search(input: unknown): Promise<SearchResponse> {
     try {
