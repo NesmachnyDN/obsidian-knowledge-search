@@ -1,5 +1,14 @@
-import type { SearchRequest, SearchResponse } from '../standalone/contracts';
-import type { ApiResult } from './controller';
+import { StandaloneError, type SearchRequest, type SearchResponse } from '../standalone/contracts';
+import { failure, type ApiResult } from './controller-result';
+import { safeCode, type UiState } from './status';
+
+type BasicExecutionPort = Readonly<{
+  admitted(revision: number): boolean;
+  search(request: SearchRequest): Promise<SearchResponse>;
+  current(revision: number): boolean;
+  publish(state: UiState): void;
+  pump(): void;
+}>;
 
 type PendingBasicRequest = {
   request: SearchRequest;
@@ -80,5 +89,48 @@ export class BasicRequestOwner {
     this.lastQuery =
       response.status === 'ok' && response.executedMode === 'lexical' ? request.query : '';
     return true;
+  }
+  async executePending(host: BasicExecutionPort): Promise<void> {
+    const job = this.takePending();
+    if (!job) return;
+    if (!host.admitted(job.revision)) {
+      job.resolve(failure('SUPERSEDED'));
+      return;
+    }
+    if (!this.start(job)) {
+      job.resolve(failure('SUPERSEDED'));
+      return;
+    }
+    let result: ApiResult<SearchResponse>;
+    try {
+      // Public callers must never receive references into immutable engine generations.
+      const response = structuredClone(await host.search(job.request));
+      result = { apiVersion: 1, ok: true, value: response };
+    } catch (error) {
+      result = failure(error instanceof StandaloneError ? error.code : 'INTERNAL_FAILURE');
+    }
+    if (!host.current(job.revision)) result = failure('SUPERSEDED');
+    else {
+      if (result.ok) this.admitLexicalResult(job.revision, job.request, result.value);
+      host.publish(
+        !result.ok
+          ? { phase: 'error', message: result.error, response: null }
+          : {
+              phase: result.value.status === 'failed' ? 'error' : 'results',
+              response: structuredClone(result.value),
+              message: result.value.error
+                ? safeCode(result.value.error)!
+                : result.value.hits.length
+                  ? 'Verified at search time; checked again on open.'
+                  : 'No matching evidence.',
+            },
+      );
+    }
+    // Keep the active slot until publication finishes. A callback may have
+    // superseded this result while receiving it.
+    if (!host.current(job.revision)) result = failure('SUPERSEDED');
+    this.finish(job);
+    job.resolve(result);
+    host.pump();
   }
 }
