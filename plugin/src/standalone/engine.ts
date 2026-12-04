@@ -3,7 +3,6 @@ import {
   PROTOCOL,
   StandaloneError,
   hash,
-  generationId,
   validPath,
   validDocumentPath,
   markdownGeneration,
@@ -45,24 +44,10 @@ import {
   type HardSearchScope,
   type RevocableHardSearchScope,
 } from './hard-search-scope';
-import { validateGraphMapping, type GraphMapping } from './graph-mapping';
-import type { GraphProjection } from './graph-projection';
-import {
-  authenticateGraphCatalog,
-  buildAuthenticatedGraph,
-  scopeGraph,
-  type GraphScopeLease,
-  type ScopedGraphSnapshot,
-} from './graph-lifecycle';
-import { parseGraphQuery } from './graph-expansion';
-import {
-  graphDeadline,
-  materializeGraph,
-  verifyRetainedGraph,
-  type GraphDeadline,
-  type LocalGraphLease,
-  type LocalGraphResult,
-} from './graph-retrieval';
+import { GraphOperationOwner } from './graph-operation-owner';
+import type { GraphScopeLease } from './graph-lifecycle';
+import { captureLocalGraphQuery } from './graph-query-execution';
+import type { LocalGraphLease, LocalGraphResult } from './graph-retrieval';
 import { loadedStatus, projectEngineState } from './engine-state';
 import {
   ReconciliationInventory,
@@ -104,9 +89,7 @@ export class StandaloneEngine {
   private work: Promise<void> | null = null;
   // One shared physical slot for parser-backed local policy/graph operations.
   private readonly localReads = new LocalReadSettlementOwner();
-  private graphMapping: GraphMapping | null = null;
-  private graphRevision = 0;
-  private graphCache: GraphProjection | null = null;
+  private readonly graph: GraphOperationOwner;
   private stopped = false;
   private paused = false;
   private maintenanceWarning: string | null = null;
@@ -125,6 +108,38 @@ export class StandaloneEngine {
     private readonly attachments?: AttachmentPort,
     private readonly resolveAttachmentLink?: AttachmentLinkResolver,
   ) {
+    this.graph = new GraphOperationOwner({
+      provider,
+      parser,
+      getYieldJob: () => this.yieldJob,
+      scopeCurrent: () => this.scopeCurrent(),
+      scopeSealCurrent: () => this.scopeSealCurrent(),
+      generation: () => this.generation,
+      attachmentMode: () => !!this.attachments,
+      stopped: () => this.stopped,
+      paused: () => this.paused,
+      ready: () =>
+        !this.stopped &&
+        !this.paused &&
+        this.state.status === 'ready' &&
+        !this.work &&
+        !this.reconciliation.hasPendingWork,
+      publicationUncertain: () => this.publicationUncertain(),
+      localReadBusy: () => this.localReads.busy(),
+      reserveLocalRead: (physical) => this.reserveLocalRead(physical),
+      hintsCurrent: (hints) => {
+        const expected = this.reconciliation.versionHints;
+        return (
+          expected !== null &&
+          hints.length === expected.length &&
+          hints.every((hint, i) => hint === expected[i])
+        );
+      },
+      markVerified: () => {
+        this.reconciliation.verifiedAt = this.now();
+      },
+      reconcile: () => this.reconcile(),
+    });
     if (provider.rootId !== store.rootId) throw new StandaloneError('VAULT_IDENTITY_CHANGED');
     this.hardSearchScope = provider.hardSearchScope;
     this.revocableScope = !!this.hardSearchScope && 'current' in this.hardSearchScope;
@@ -190,16 +205,12 @@ export class StandaloneEngine {
   private publicationUncertain(): boolean {
     return this.segmentedStore?.isPublicationUncertain() ?? this.store.isPublicationUncertain();
   }
-  private retireGraph(): void {
-    this.graphRevision++;
-    this.graphCache = null;
-  }
   private recordState(status: EngineState['status'], error: string | null): void {
     if (this.scopeRetired) {
       status = 'unavailable';
       error = 'SEARCH_SCOPE_INVALID';
     }
-    if (status !== 'ready') this.retireGraph();
+    if (status !== 'ready') this.graph.retire();
     this.state = projectEngineState({
       status,
       error,
@@ -266,7 +277,7 @@ export class StandaloneEngine {
     if (!this.scopeCurrent() || this.stopped) return;
     this.reconciliation.invalidateForSourceChange();
     this.attachmentRun?.abort();
-    this.retireGraph();
+    this.graph.retire();
     this.enqueueChange(path);
     this.schedule();
   }
@@ -293,7 +304,7 @@ export class StandaloneEngine {
     this.scopeCurrent();
     this.paused = true;
     this.attachmentRun?.abort();
-    this.retireGraph();
+    this.graph.retire();
     if (!this.reconciliation.cancelOrDefer()) {
       this.recordState(this.generation ? 'degraded' : 'unavailable', 'CANCEL_DEFERRED');
       return false;
@@ -700,183 +711,10 @@ export class StandaloneEngine {
   /** Explicit internal host configuration. Invalid or null input revokes the
    * prior graph; ordinary lexical search is unchanged. */
   configureGraph(input: unknown): void {
-    this.scopeCurrent();
-    if (this.stopped) throw new StandaloneError('LIFECYCLE_INVALID');
-    this.retireGraph();
-    this.graphMapping = null;
-    if (input === null) return;
-    const mapping = validateGraphMapping(input);
-    if ('code' in mapping) throw new StandaloneError(mapping.code);
-    this.graphMapping = mapping;
+    this.graph.configureGraph(input);
   }
   captureGraphScope(input: unknown, signal: AbortSignal): GraphScopeLease {
-    return this.captureGraphOperation(input, signal, async (snapshot) => snapshot);
-  }
-  private captureGraphOperation<T>(
-    input: unknown,
-    signal: AbortSignal,
-    consume: (
-      snapshot: ScopedGraphSnapshot,
-      gen: IndexGeneration,
-      mapping: GraphMapping,
-      check: () => void,
-    ) => Promise<T>,
-    deadline?: GraphDeadline,
-  ): Readonly<{ current(): boolean; read(): Promise<T> }> {
-    const scopeLive = this.scopeCurrent();
-    const selector = parseScopeSelector(input);
-    if (selector.mode === 'selected' && selector.kind === 'editor-selection')
-      throw new StandaloneError('GRAPH_SCOPE_UNSUPPORTED');
-    const gen = this.generation,
-      mapping = this.graphMapping,
-      revision = this.graphRevision;
-    if (!mapping) throw new StandaloneError('GRAPH_DISABLED');
-    if (
-      !scopeLive ||
-      this.attachments ||
-      !gen ||
-      !markdownGeneration(gen) ||
-      this.stopped ||
-      this.paused ||
-      this.state.status !== 'ready' ||
-      this.work ||
-      this.reconciliation.hasPendingWork ||
-      this.publicationUncertain()
-    )
-      throw new StandaloneError('GRAPH_UNAVAILABLE');
-    let retired = false;
-    const current = (): boolean => {
-      if (!this.scopeCurrent()) retired = true;
-      if (
-        !retired &&
-        (signal.aborted ||
-          this.stopped ||
-          this.paused ||
-          this.graphRevision !== revision ||
-          this.generation !== gen ||
-          this.graphMapping !== mapping ||
-          this.state.status !== 'ready' ||
-          this.work ||
-          this.reconciliation.hasPendingWork ||
-          this.publicationUncertain())
-      )
-        retired = true;
-      return !retired;
-    };
-    const check = (): void => {
-      // Observe owner retirement even if a deadline or a local lease has expired.
-      if (!this.scopeCurrent())
-        throw new StandaloneError(signal.aborted ? 'GRAPH_CANCELLED' : 'GRAPH_SOURCE_STALE');
-      deadline?.check();
-      if (!current())
-        throw new StandaloneError(signal.aborted ? 'GRAPH_CANCELLED' : 'GRAPH_SOURCE_STALE');
-    };
-    check();
-    const read = async (): Promise<T> => {
-      check();
-      if (this.localReads.busy()) throw new StandaloneError('GRAPH_BUSY');
-      // check() may execute a host/store callback, including on its last
-      // observation. Recheck local lifecycle after it and claim without a port.
-      if (
-        !this.scopeSealCurrent() ||
-        !liveRevocationSignal(signal) ||
-        this.stopped ||
-        this.paused ||
-        this.graphRevision !== revision ||
-        this.generation !== gen ||
-        this.graphMapping !== mapping ||
-        this.state.status !== 'ready' ||
-        this.work ||
-        this.reconciliation.hasPendingWork
-      )
-        throw new StandaloneError(
-          liveRevocationSignal(signal) ? 'GRAPH_SOURCE_STALE' : 'GRAPH_CANCELLED',
-        );
-      // Reserve synchronously before starting any asynchronous source read.
-      const physical = Promise.resolve().then(async () => {
-        try {
-          check();
-          const cached = this.graphCache;
-          let graph: GraphProjection, hints: string[];
-          if (cached) {
-            hints = await authenticateGraphCatalog(
-              gen,
-              this.provider,
-              this.parser,
-              false,
-              check,
-              this.yieldJob,
-            );
-            graph = cached;
-          } else {
-            ({ graph, hints } = await buildAuthenticatedGraph(
-              gen,
-              mapping,
-              this.provider,
-              this.parser,
-              () => {
-                check();
-                return true;
-              },
-              check,
-              this.yieldJob,
-            ));
-          }
-          check();
-          // Graph reuse must never trust a mutated in-memory parsed record.
-          if (
-            graph.lexicalGenerationId !== gen.generationId ||
-            generationId(gen.rootId, gen.documents) !== gen.generationId
-          )
-            throw new StandaloneError('GRAPH_INDEX_UNAUTHENTICATED');
-          // A full guarded graph content audit is stronger than the ordinary periodic
-          // source-hint check, but never reuse it across different filesystem hints,
-          // generations or a pending lifecycle transition.
-          if (
-            this.reconciliation.versionHints === null ||
-            hints.length !== this.reconciliation.versionHints.length ||
-            hints.some((hint, i) => hint !== this.reconciliation.versionHints![i])
-          )
-            throw new StandaloneError('GRAPH_SOURCE_STALE');
-          check();
-          this.reconciliation.verifiedAt = this.now();
-          const snapshot = scopeGraph(gen, mapping, graph, selector);
-          check();
-          const result = await consume(snapshot, gen, mapping, check);
-          check();
-          this.graphCache = graph;
-          return result;
-        } catch (error) {
-          const scopeLive = this.scopeCurrent();
-          retired = true;
-          if (!scopeLive)
-            throw new StandaloneError(signal.aborted ? 'GRAPH_CANCELLED' : 'GRAPH_SOURCE_STALE');
-          if (this.graphRevision === revision) {
-            this.retireGraph();
-            if (
-              error instanceof StandaloneError &&
-              error.code === 'GRAPH_SOURCE_STALE' &&
-              !signal.aborted &&
-              !this.stopped &&
-              !this.paused
-            )
-              this.reconcile();
-          }
-          throw error;
-        }
-      });
-      this.reserveLocalRead(physical);
-      try {
-        const result = await (deadline ? deadline.wait(physical) : physical);
-        check();
-        return result;
-      } catch (error) {
-        if (!this.scopeCurrent())
-          throw new StandaloneError(signal.aborted ? 'GRAPH_CANCELLED' : 'GRAPH_SOURCE_STALE');
-        throw error;
-      }
-    };
-    return Object.freeze({ current, read });
+    return this.graph.captureGraphScope(input, signal);
   }
   /** Internal graph-only retrieval uses the same scope/generation/physical
    * authority as projection reads. No AI evidence or implicit mode fallback. */
@@ -894,108 +732,18 @@ export class StandaloneEngine {
     }
   }
   captureLocalGraph(input: unknown, signal: AbortSignal): LocalGraphLease {
-    this.scopeCurrent();
-    const query = parseGraphQuery(input),
-      deadline = graphDeadline(signal);
-    const lease = this.captureGraphOperation(
-      query.scope,
-      signal,
-      async (snapshot, gen, mapping, check) => {
-        const properties =
-          query.scope.mode === 'selected' && query.scope.kind === 'properties'
-            ? query.scope
-            : undefined;
-        const lexical = await this.search({
-          protocolVersion: PROTOCOL,
-          requestId: query.requestId,
-          query: query.query,
-          requestedMode: 'lexical',
-          limit: query.limit,
-          matchMode: query.matchMode,
-          scope: snapshot.scope.sources.map((s) => s.sourceId),
-          ...(properties
-            ? {
-                predicates: properties.predicates,
-                metadata: properties.metadata,
-              }
-            : {}),
-        });
-        check();
-        if (
-          lexical.status !== 'ok' ||
-          lexical.executedMode !== 'lexical' ||
-          lexical.indexGenerationId !== gen.generationId
-        )
-          throw new StandaloneError('GRAPH_SOURCE_STALE');
-        const result = await materializeGraph(
-          gen,
-          snapshot,
-          mapping,
-          query,
-          lexical.hits,
-          this.provider,
-          check,
-        );
-        check();
-        await authenticateGraphCatalog(
-          gen,
-          this.provider,
-          this.parser,
-          false,
-          check,
-          this.yieldJob,
-        );
-        check();
-        if (generationId(gen.rootId, gen.documents) !== gen.generationId)
-          throw new StandaloneError('GRAPH_INDEX_UNAUTHENTICATED');
-        return result;
+    return captureLocalGraphQuery(
+      {
+        graph: this.graph,
+        scopeCurrent: () => this.scopeCurrent(),
+        search: (request) => this.search(request),
+        provider: this.provider,
+        parser: this.parser,
+        getYieldJob: () => this.yieldJob,
       },
-      deadline,
+      input,
+      signal,
     );
-    let result: LocalGraphResult | undefined,
-      started = false,
-      retired = false;
-    const current = () => lease.current() && !retired;
-    const read = async (): Promise<LocalGraphResult> => {
-      if (!current() || started) throw new StandaloneError('GRAPH_SOURCE_STALE');
-      started = true;
-      try {
-        const value = await lease.read();
-        if (!current()) throw new StandaloneError('GRAPH_SOURCE_STALE');
-        result = value;
-        return value;
-      } catch (error) {
-        retired = true;
-        if (!this.scopeCurrent())
-          throw new StandaloneError(signal.aborted ? 'GRAPH_CANCELLED' : 'GRAPH_SOURCE_STALE');
-        throw error;
-      }
-    };
-    const verify = async (): Promise<void> => {
-      if (!current() || !result) throw new StandaloneError('GRAPH_SOURCE_STALE');
-      const retained = result;
-      try {
-        const fresh = this.captureGraphOperation(
-          query.scope,
-          signal,
-          async (snapshot, gen, _mapping, check) => {
-            check();
-            if (!current()) throw new StandaloneError('GRAPH_SOURCE_STALE');
-            verifyRetainedGraph(gen, snapshot, retained);
-            check();
-          },
-          graphDeadline(signal),
-        );
-        await fresh.read();
-        if (!current()) throw new StandaloneError('GRAPH_SOURCE_STALE');
-      } catch (error) {
-        retired = true;
-        if (!this.scopeCurrent())
-          throw new StandaloneError(signal.aborted ? 'GRAPH_CANCELLED' : 'GRAPH_SOURCE_STALE');
-        throw error;
-      }
-    };
-    return Object.freeze({ current, read, verify });
   }
   private reconciliationRetired(revision: number): boolean {
     return this.stopped || this.paused || revision !== this.revision;
@@ -1572,7 +1320,7 @@ export class StandaloneEngine {
     this.scopeCurrent();
     this.stopped = true;
     this.attachmentRun?.abort();
-    this.retireGraph();
+    this.graph.retire();
     this.reconciliation.cancel();
     try {
       if (this.attachments) {

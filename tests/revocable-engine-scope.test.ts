@@ -630,7 +630,7 @@ const ownerState = (engine: StandaloneEngine) =>
   engine as unknown as {
     scopeRetired: boolean;
     generation: unknown;
-    graphCache: unknown;
+    graph: { cache: unknown };
     localReads: { physical: Promise<unknown> | null; logical: Promise<unknown> | null };
     work: Promise<void> | null;
     reconciliation: { all: boolean; pending: Set<string> };
@@ -750,7 +750,7 @@ for (const route of [
         assert.equal(ownerState(engine).scopeRetired, revoke);
         assert.equal(ownerState(engine).generation === null, revoke);
         if (revoke) {
-          assert.equal(ownerState(engine).graphCache, null);
+          assert.equal(ownerState(engine).graph.cache, null);
           await denied(engine);
         } else {
           reader.read = read;
@@ -1057,7 +1057,7 @@ for (const stage of [
           failure = Error('ordinary synthetic read failure');
         if (stage === 'read-again' || stage === 'verify-again') {
           await lease.read();
-          assert.ok(owner.graphCache);
+          assert.ok(owner.graph.cache);
           if (stage === 'verify-again') await lease.verify();
         } else if (stage === 'verify-after-failed-read') {
           reader.read = async () => {
@@ -1095,7 +1095,7 @@ for (const stage of [
         }
         assert.equal(owner.scopeRetired, revoke);
         assert.equal(owner.generation === null, revoke);
-        if (revoke) assert.equal(owner.graphCache, null);
+        if (revoke) assert.equal(owner.graph.cache, null);
         assert.equal(parses(), before);
       } finally {
         await f.cleanup();
@@ -1195,7 +1195,7 @@ for (const stage of ['unchanged', 'parsed', 'final-versions'] as const)
           return;
         }
         assert.equal(owner.generation, revoked ? null : before);
-        assert.equal(owner.graphCache, null);
+        assert.equal(owner.graph.cache, null);
         assert.equal(owner.work, null);
         assert.equal(owner.reconciliation.pending.size, 0);
         assert.equal(owner.reconciliation.all, false);
@@ -1404,7 +1404,7 @@ for (const stage of [
       await engine.captureGraphScope({ mode: 'vault-wide' }, new AbortController().signal).read();
       const owner = ownerState(engine);
       assert.ok(owner.generation);
-      assert.ok(owner.graphCache);
+      assert.ok(owner.graph.cache);
       const deadlineUnixMs = Date.now() + 5000,
         context = { signal: new AbortController().signal, deadlineUnixMs };
       const config: ProviderConfig = {
@@ -1560,7 +1560,7 @@ for (const stage of [
         assert.equal(revoked, expectRevoked);
         assert.equal(owner.scopeRetired, expectRevoked);
         assert.equal(owner.generation === null, expectRevoked);
-        assert.equal(owner.graphCache === null, expectRevoked);
+        assert.equal(owner.graph.cache === null, expectRevoked);
         assert.equal(owner.localReads.physical, null);
         assert.equal(lateDispatch, 0);
         assert.equal(lateMetadata, 0);
@@ -1744,7 +1744,7 @@ for (const route of ['policy', 'preview'] as const)
         assert.equal(revoked, retired);
         assert.equal(owner.scopeRetired, retired);
         assert.equal(owner.generation === null, retired);
-        if (retired) assert.equal(owner.graphCache, null);
+        if (retired) assert.equal(owner.graph.cache, null);
         assert.equal(owner.localReads.physical, null);
         assert.equal(lateReads, 0);
         await Promise.all(nested);
