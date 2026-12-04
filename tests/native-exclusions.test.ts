@@ -14,6 +14,8 @@ import {
   liveRevocationSignal,
 } from '../plugin/src/standalone/hard-search-scope';
 
+import { asynchronousGate } from './helpers/standalone-fixture';
+
 const supported: NativeExclusionPlatform = { version: '1.15.1', desktop: true, linux: true };
 function hostFixture(raw: unknown = null) {
   let rules = raw,
@@ -665,6 +667,71 @@ test('HS2 exact reader drain waits for a physically held descriptor read and a s
       l2.dispose();
     }
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('GC-05 reader retirement waits for both metadata and verified-original operations', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'oks-reader-both-')));
+  const readGate = asynchronousGate(),
+    hintGate = asynchronousGate();
+  const f = hostFixture([]);
+  f.behavior(() => false);
+  const lease = f.capture();
+  let deniedRead: Promise<void> | undefined, deniedHint: Promise<void> | undefined;
+  try {
+    await writeFile(join(root, 'note.md'), 'synthetic original');
+    await writeFile(join(root, 'other.md'), 'synthetic metadata');
+    const reader = await BoundedVaultReader.openWithScope(
+      root,
+      () => ['note.md', 'other.md'],
+      lease.scope,
+    );
+    const openOriginal = fs.open,
+      statOriginal = fs.lstat;
+    t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+      const handle = await openOriginal(...args);
+      if (String(args[0]).endsWith('/note.md')) {
+        const read = handle.read.bind(handle);
+        t.mock.method(handle, 'read', async (...readArgs: unknown[]) => {
+          const result = await Reflect.apply(read, handle, readArgs);
+          readGate.enter();
+          await readGate.held;
+          return result;
+        });
+      }
+      return handle;
+    });
+    t.mock.method(fs, 'lstat', async (...args: unknown[]) => {
+      if (String(args[0]) === join(root, 'other.md')) {
+        hintGate.enter();
+        await hintGate.held;
+      }
+      return Reflect.apply(statOriginal, fs, args);
+    });
+    deniedRead = assert.rejects(reader.readVerifiedOriginal('note.md'), /SEARCH_SCOPE_INVALID/);
+    deniedHint = assert.rejects(reader.versionHints(['other.md']), /SEARCH_SCOPE_INVALID/);
+    await Promise.all([readGate.entered, hintGate.entered]);
+    f.notify();
+    let drained = false;
+    const drain = reader.drainRetired().then(() => {
+      drained = true;
+    });
+    readGate.release();
+    await deniedRead;
+    assert.equal(drained, false);
+    await assert.rejects(reader.readVersionProof('other.md'), /SEARCH_SCOPE_INVALID/);
+    hintGate.release();
+    await deniedHint;
+    await drain;
+    assert.equal(drained, true);
+    assert.equal(lease.scope.current(), false);
+  } finally {
+    readGate.release();
+    hintGate.release();
+    await Promise.allSettled([deniedRead, deniedHint]);
+    t.mock.restoreAll();
+    lease.dispose();
     await rm(root, { recursive: true, force: true });
   }
 });
