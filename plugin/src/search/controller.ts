@@ -14,11 +14,7 @@ import { prepareCompletedTurn } from './retained-history-publication';
 import { EvidenceGenerator, type GeneratedEvidenceClaim } from '../ai/generation-evidence';
 import { EvidenceReranker } from '../ai/rerank-evidence';
 import { pilotConfig } from '../ai/loopback-rerank';
-import {
-  bindActiveDeadline,
-  remainingOperationMs,
-  cancelActiveDeadline,
-} from '../ai/active-deadline';
+import { remainingOperationMs, cancelActiveDeadline } from '../ai/active-deadline';
 import { RerankRuntimeProfiles, type RerankAdmission } from '../ai/rerank-profile';
 import { configDigest, type Classification } from '../ai/disclosure';
 import {
@@ -68,10 +64,12 @@ import { ObserverDispatcher, type ObserverChannel } from './observer-dispatcher'
 import { BasicRequestOwner } from './basic-request-owner';
 import { GraphOperationOwner, type GraphOperation } from './graph-operation-owner';
 import { RetainedChatSessionStore, type RetainedChatSession } from './retained-chat-session-owner';
-import { executeHistoryRead, readRetainedTurn } from './retained-read-execution';
-import { executeScopedTurn, bindRetainedRetrieval } from './scoped-turn-execution';
+import { readRetainedTurn } from './retained-read-execution';
+import { bindRetainedRetrieval } from './scoped-turn-execution';
+import { admitScopedRetrieval } from './scoped-admission-workflow';
+import { readVerifiedHistory } from './verified-history-read-workflow';
 import { executeGraphSearch, openGraphEvidence } from './graph-presentation-execution';
-import { ScopedOperationLifecycle, ScopedRetrievalSlot } from './scoped-retrieval-owner';
+import { ScopedRetrievalSlot } from './scoped-retrieval-owner';
 import { SourceAuthority, type SourceRevisionSeal } from './source-authority';
 import {
   RetirementPinLedger,
@@ -166,7 +164,6 @@ import {
 } from './optional-evidence-contracts';
 export { EVIDENCE_PREVIEW_TTL_MS, type RerankPreview } from './optional-evidence-contracts';
 import {
-  SCOPED_RETRIEVAL_TIMEOUT_MS,
   MAX_CHAT_SESSIONS,
   type Engine,
   type ScopedRetrievalTurn,
@@ -1159,65 +1156,31 @@ export class SearchController {
       !this.concreteAdmissionAvailable()
     )
       return Promise.resolve(chatFailure('BUSY'));
-    const abort = new AbortController(),
-      history = entry.history;
-    let context: CallContext;
-    try {
-      context = bindActiveDeadline(
-        { signal: abort.signal, deadlineUnixMs: Date.now() + SCOPED_RETRIEVAL_TIMEOUT_MS },
-        SCOPED_RETRIEVAL_TIMEOUT_MS,
-      );
-    } catch {
-      return Promise.resolve(chatFailure('TIMEOUT'));
-    }
-    let finish!: (result: ApiResult<T>) => void;
-    const result = new Promise<ApiResult<T>>((resolve) => {
-      finish = resolve;
-    });
-    const operation = new ScopedOperationLifecycle<ApiResult<SearchResponse>, RetainedScopedTurn>({
-      abort,
-      context,
-      revision: this.revision,
-      sourceRevision: this.sourceRevision,
-      resolve: (result) => {
-        if (!result.ok) finish(result);
+    const history = entry.history;
+    return readVerifiedHistory(engine, port, entry, history, session, complete, {
+      revisions: () => ({ revision: this.revision, sourceRevision: this.sourceRevision }),
+      reserve: (operation) => this.scopedSlot.reserve(operation),
+      current: (operation) => {
+        remainingOperationMs(operation.context);
+        if (
+          this.scopedRetrieval !== operation ||
+          operation.retired ||
+          this.sharedAuthorityTransition() ||
+          !this.enabled ||
+          this.paused ||
+          this.engine !== engine ||
+          this.generationPort !== port ||
+          this.revision !== operation.revision ||
+          this.sourceRevision !== operation.sourceRevision ||
+          this.retainedSessions.get(session) !== entry ||
+          entry.history !== history
+        )
+          throw new ProviderFailure('CANCELLED');
       },
-      retained: {
-        session,
-        owner: Object.freeze({}),
-        generation: new RetainedGenerationLifecycle(),
+      clear: () => {
+        if (this.retainedSessions.get(session) === entry && entry.history === history)
+          this.clearRetainedHistory(session);
       },
-    });
-    this.scopedSlot.reserve(operation);
-    const check = (): void => {
-      remainingOperationMs(context);
-      if (
-        this.scopedRetrieval !== operation ||
-        operation.retired ||
-        this.sharedAuthorityTransition() ||
-        !this.enabled ||
-        this.paused ||
-        this.engine !== engine ||
-        this.generationPort !== port ||
-        this.revision !== operation.revision ||
-        this.sourceRevision !== operation.sourceRevision ||
-        this.retainedSessions.get(session) !== entry ||
-        entry.history !== history
-      )
-        throw new ProviderFailure('CANCELLED');
-    };
-    const clear = (): void => {
-      if (this.retainedSessions.get(session) === entry && entry.history === history)
-        this.clearRetainedHistory(session);
-    };
-    operation.setTimeout(() => {
-      clear();
-      this.retireScopedRetrieval(operation, 'TIMEOUT');
-    }, SCOPED_RETRIEVAL_TIMEOUT_MS);
-    void executeHistoryRead(operation, engine, port, entry, history, complete, {
-      check,
-      clear,
-      finish,
       compatible: (entry, scope, config) => this.historyCompatible(entry, scope, config),
       touch: () => {
         this.retainedSessions.touch(session, history, Date.now());
@@ -1226,7 +1189,6 @@ export class SearchController {
       retire: (operation, code) => this.retireScopedRetrieval(operation, code),
       releaseRetired: () => this.releaseRetiredScopedRetrieval(),
     });
-    return result;
   }
   private selectedPriorIds(session:RetainedChatSessionOwner,value:unknown):readonly string[] {
     if (!Array.isArray(value) || value.length>2 || value.some(id=>typeof id!=='string')) throw new ProviderFailure('DISCLOSURE_DENIED');
@@ -1512,60 +1474,29 @@ export class SearchController {
       !this.concreteAdmissionAvailable()
     )
       return rejected('BUSY');
-    const abort = new AbortController();
-    let context: CallContext;
-    try {
-      context = bindActiveDeadline(
-        { signal: abort.signal, deadlineUnixMs: Date.now() + SCOPED_RETRIEVAL_TIMEOUT_MS },
-        SCOPED_RETRIEVAL_TIMEOUT_MS,
-      );
-    } catch {
-      return rejected('TIMEOUT');
-    }
-    let finish!: ActiveScopedRetrieval['finish'];
-    const result = new Promise<ApiResult<SearchResponse>>((resolve) => {
-      finish = resolve;
-    });
-    const operation = new ScopedOperationLifecycle<ApiResult<SearchResponse>, RetainedScopedTurn>({
-      abort,
-      context,
-      revision: this.revision,
-      sourceRevision: this.sourceRevision,
-      resolve: finish,
-      retained,
-    });
-    // Reserve before any engine or settings callback can reenter.
-    this.scopedSlot.reserve(operation);
-    const owned = (): boolean =>
-      this.scopedRetrieval === operation &&
-      !operation.retired &&
-      !this.disposed &&
-      this.enabled &&
-      !this.paused &&
-      this.revision === operation.revision &&
-      this.sourceRevision === operation.sourceRevision &&
-      this.engine === engine &&
-      (!retained || this.retainedSessions.has(retained.session)) &&
-      !this.sharedAuthorityTransition() &&
-      !abort.signal.aborted;
-    const check = (): void => {
-      remainingOperationMs(context);
-      if (!owned()) throw new StandaloneError('SUPERSEDED');
-    };
-    const configBinding = (): string => {
-      const pref = this.generationPort?.config();
-      return JSON.stringify([
-        pref?.state === 'configured' ? configDigest('generation', pref) : (pref?.state ?? null),
-        this.generationPort?.scopeId() ?? null,
-      ]);
-    };
-    const retire = (code: string): void => this.retireScopedRetrieval(operation, code);
-    operation.setTimeout(() => retire('TIMEOUT'), SCOPED_RETRIEVAL_TIMEOUT_MS);
-    void executeScopedTurn(operation, engine, selection, request, {
-      check,
-      configBinding,
-      retire,
-      finish,
+    return admitScopedRetrieval(engine, selection, request, retained, {
+      revisions: () => ({ revision: this.revision, sourceRevision: this.sourceRevision }),
+      reserve: (operation) => this.scopedSlot.reserve(operation),
+      current: (operation) =>
+        this.scopedRetrieval === operation &&
+        !operation.retired &&
+        !this.disposed &&
+        this.enabled &&
+        !this.paused &&
+        this.revision === operation.revision &&
+        this.sourceRevision === operation.sourceRevision &&
+        this.engine === engine &&
+        (!retained || this.retainedSessions.has(retained.session)) &&
+        !this.sharedAuthorityTransition() &&
+        !operation.abort.signal.aborted,
+      configurationBinding: () => {
+        const pref = this.generationPort?.config();
+        return JSON.stringify([
+          pref?.state === 'configured' ? configDigest('generation', pref) : (pref?.state ?? null),
+          this.generationPort?.scopeId() ?? null,
+        ]);
+      },
+      retire: (operation, code) => this.retireScopedRetrieval(operation, code),
       release: (operation) => this.scopedSlot.release(operation),
       bindRetained: (retained, lease, detached, config, generation, current) =>
         bindRetainedRetrieval(
@@ -1585,7 +1516,6 @@ export class SearchController {
           },
         ),
     });
-    return Object.freeze({ result, cancel: () => retire('CANCELLED') });
   }
   private releaseRetiredScopedRetrieval(): void {
     this.scopedSlot.releaseRetired(this.retirement.running);
