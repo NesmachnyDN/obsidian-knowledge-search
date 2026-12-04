@@ -34,11 +34,11 @@ import { DenseMachine } from './ai/dense-machine';
 import { DenseUiController } from './ai/dense-ui-controller';
 import { ApiDenseHost } from './ai/dense-host';
 import { AdvancedHealthBridge } from './advanced/health';
+import { AdvancedHostLifecycle, stopAdvancedIngestion } from './search/advanced-host-lifecycle';
 import { AdvancedIngestionManager } from './advanced/manager';
 import { AdvancedRetrievalManager } from './advanced/retrieval-manager';
 import { AdvancedSearchModal } from './advanced/search-modal';
 import { ModelError } from './advanced/model-protocol';
-import { readSource, trustedVaultRoot } from './advanced/source';
 import type {
   AdvancedEvidenceHit,
   RetrievalRequest,
@@ -83,6 +83,15 @@ import { enqueueSettingsTransaction } from './search/settings-transaction';
 import { persistQueuedSettings } from './search/settings-persistence';
 import { startNativeStandalone } from './search/standalone-host-startup';
 import { stopNativeStandalone } from './search/standalone-host-retirement';
+import {
+  legacySourceRouteAdmitted,
+  ingestLegacyAdvanced,
+  verifiedLegacyAdvanced,
+  indexLegacyAdvanced,
+  searchLegacyAdvanced,
+  type LegacyAdvancedPort,
+} from './search/legacy-advanced-routes';
+import { openLegacyAdvancedHit } from './search/legacy-advanced-navigation';
 import {
   captureNativeHostLease,
   type NativeExclusionLease,
@@ -227,7 +236,20 @@ export default class SyntheticEvidencePlugin extends Plugin {
   private trackAdvancedRetirement(work: Promise<void>): void {
     this.searchController.trackSourceDrain(this.trackStorageDrain(work));
   }
-  private advancedStartup?: Promise<void>;
+  private readonly advancedLifecycle = new AdvancedHostLifecycle({
+    health: this.advancedHealth,
+    barriers: advancedBarriers,
+    adapter: () => {
+      const adapter = this.app.vault.adapter;
+      return adapter instanceof FileSystemAdapter ? adapter : undefined;
+    },
+    layoutReady: () => this.layoutReady,
+    unloaded: () => this.unloaded,
+    preference: () => this.settings.advanced,
+  });
+  private get advancedStartup(): Promise<void> | undefined {
+    return this.advancedLifecycle.startup;
+  }
   // Cloud selection is never a local pilot. Actual profile admission is a
   // later provider-specific gate; a configured URL cannot issue a profile.
   private readonly generationPolicyHost = new GenerationPolicyHost(
@@ -860,11 +882,8 @@ export default class SyntheticEvidencePlugin extends Plugin {
       new Notice('OKS: settings could not be saved.');
     }
   }
-  /** Legacy Advanced/probe workers independently reopen originals and cannot
-   * yet prove current native scope before every physical read. Preserve their
-   * historical implementation without admitting it in this host profile. */
   private legacySourceRouteAdmitted(): boolean {
-    return false;
+    return legacySourceRouteAdmitted();
   }
   /** Snapshot the existing revision; no legacy route can admit itself. */
   private captureLegacySourceCurrent(): () => boolean {
@@ -872,23 +891,22 @@ export default class SyntheticEvidencePlugin extends Plugin {
     return () =>
       !this.denseSettingsChanging && this.searchController.sourceAuthorityCurrent(revision);
   }
-  private admitLegacyDocument(
-    path: string,
-    rejected: () => Error,
-  ): { adapter: FileSystemAdapter; file: TFile; root: string; sourceCurrent: () => boolean } {
-    const sourceCurrent = this.captureLegacySourceCurrent();
-    const adapter = this.app.vault.adapter;
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (
-      !sourceCurrent() ||
-      !this.layoutReady ||
-      !this.settings.ingestion.enabled ||
-      !(adapter instanceof FileSystemAdapter) ||
-      !(file instanceof TFile) ||
-      file.path !== path
-    )
-      throw rejected();
-    return { adapter, file, root: resolve(adapter.getBasePath()), sourceCurrent };
+  private legacyAdvancedPort(): LegacyAdvancedPort {
+    return {
+      app: () => this.app,
+      isAdapter: (value): value is FileSystemAdapter => value instanceof FileSystemAdapter,
+      isFile: (value): value is TFile => value instanceof TFile,
+      isMarkdownView: (value): value is MarkdownView => value instanceof MarkdownView,
+      layoutReady: () => this.layoutReady,
+      settings: () => this.settings,
+      pluginId: () => this.manifest.id,
+      captureSourceCurrent: () => this.captureLegacySourceCurrent(),
+      storageBarriers: ingestionBarriers,
+      ingestion: this.advancedIngestion,
+      retrieval: this.advancedRetrieval,
+      verified: (path) => this.verifiedAdvancedResult(path),
+      ingest: (path) => this.ingestAdvancedPath(path),
+    };
   }
   async ingestAdvancedActiveFile(): Promise<void> {
     const file = this.app.workspace.getActiveFile();
@@ -904,61 +922,12 @@ export default class SyntheticEvidencePlugin extends Plugin {
     );
   }
   /** Public opt-in action: only existing Obsidian TFile, never arbitrary host path. */
-  async ingestAdvancedPath(path: string): Promise<IngestResponse> {
-    if (!this.legacySourceRouteAdmitted()) throw new IngestError('ADVANCED_UNAVAILABLE');
-    const { adapter, file, root, sourceCurrent } = this.admitLegacyDocument(
-      path,
-      () => new IngestError('SOURCE_REJECTED'),
-    );
-    try {
-      await ingestionBarriers.get(root);
-    } catch {
-      throw new IngestError('ADVANCED_UNAVAILABLE');
-    }
-    const cfg = { ...this.settings.ingestion };
-    const allowed = (): boolean =>
-      sourceCurrent() &&
-      this.layoutReady &&
-      this.settings.ingestion.enabled &&
-      JSON.stringify(this.settings.ingestion) === JSON.stringify(cfg) &&
-      this.app.vault.adapter === adapter &&
-      this.app.vault.getAbstractFileByPath(path) === file &&
-      file.path === path;
-    if (!allowed()) throw new IngestError('ADVANCED_CANCELLED');
-    const result = await this.advancedIngestion.ingest(cfg, root, this.manifest.id, path, allowed);
-    if (!allowed()) throw new IngestError('ADVANCED_CANCELLED');
-    return result;
+  ingestAdvancedPath(path: string): Promise<IngestResponse> {
+    return ingestLegacyAdvanced(path, () => this.legacyAdvancedPort());
   }
   /** Re-reads source bytes before returning any Advanced evidence to a caller. */
-  async verifiedAdvancedResult(path: string): Promise<IngestResponse | null> {
-    if (!this.legacySourceRouteAdmitted()) return null;
-    const sourceCurrent = this.captureLegacySourceCurrent();
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (!this.settings.ingestion.enabled || !sourceCurrent() || !(file instanceof TFile))
-      return null;
-    const adapter = this.app.vault.adapter;
-    if (!(adapter instanceof FileSystemAdapter)) return null;
-    try {
-      await ingestionBarriers.get(resolve(adapter.getBasePath()));
-    } catch {
-      throw new IngestError('ADVANCED_UNAVAILABLE');
-    }
-    if (
-      !sourceCurrent() ||
-      !this.settings.ingestion.enabled ||
-      this.app.vault.adapter !== adapter ||
-      this.app.vault.getAbstractFileByPath(path) !== file
-    )
-      return null;
-    await this.advancedIngestion.recover(resolve(adapter.getBasePath()), this.manifest.id);
-    const allowed = () =>
-      sourceCurrent() &&
-      this.settings.ingestion.enabled &&
-      this.app.vault.adapter === adapter &&
-      this.app.vault.getAbstractFileByPath(path) === file &&
-      file.path === path;
-    const result = await this.advancedIngestion.verified(path, allowed);
-    return allowed() ? result : null;
+  verifiedAdvancedResult(path: string): Promise<IngestResponse | null> {
+    return verifiedLegacyAdvanced(path, () => this.legacyAdvancedPort());
   }
   async indexAdvancedActiveFile(rebuild = false): Promise<void> {
     const file = this.app.workspace.getActiveFile();
@@ -966,75 +935,11 @@ export default class SyntheticEvidencePlugin extends Plugin {
     await this.indexAdvancedPath(file.path, rebuild);
     new Notice('OKS Advanced: real BGE-M3 index committed for ' + file.name);
   }
-  async indexAdvancedPath(path: string, rebuild = false): Promise<void> {
-    if (!this.legacySourceRouteAdmitted()) throw new ModelError('MODEL_UNAVAILABLE');
-    const { adapter, file, root, sourceCurrent } = this.admitLegacyDocument(
-      path,
-      () => new ModelError('SOURCE_REJECTED'),
-    );
-    try {
-      await ingestionBarriers.get(root);
-    } catch {
-      throw new ModelError('MODEL_UNAVAILABLE');
-    }
-    if (
-      !sourceCurrent() ||
-      !this.settings.ingestion.enabled ||
-      this.app.vault.adapter !== adapter ||
-      this.app.vault.getAbstractFileByPath(path) !== file
-    )
-      throw new ModelError('SOURCE_STALE');
-    const cfg = { ...this.settings.ingestion };
-    const authorized = () =>
-      sourceCurrent() &&
-      this.layoutReady &&
-      this.settings.ingestion.enabled &&
-      JSON.stringify(this.settings.ingestion) === JSON.stringify(cfg) &&
-      this.app.vault.getAbstractFileByPath(path) === file &&
-      file.path === path;
-    const verified = await this.verifiedAdvancedResult(path);
-    if (!authorized()) throw new ModelError('SOURCE_STALE');
-    if (!verified) await this.ingestAdvancedPath(path);
-    if (!authorized()) throw new ModelError('SOURCE_STALE');
-    await this.advancedRetrieval.index(cfg, root, this.manifest.id, path, authorized, rebuild);
-    if (!authorized()) throw new ModelError('MODEL_CANCELLED');
+  indexAdvancedPath(path: string, rebuild = false): Promise<void> {
+    return indexLegacyAdvanced(path, rebuild, () => this.legacyAdvancedPort());
   }
-  async searchAdvanced(request: RetrievalRequest): Promise<RetrievalResponse> {
-    if (!this.legacySourceRouteAdmitted()) throw new ModelError('MODEL_UNAVAILABLE');
-    const sourceCurrent = this.captureLegacySourceCurrent();
-    const adapter = this.app.vault.adapter;
-    if (
-      !sourceCurrent() ||
-      !this.layoutReady ||
-      !this.settings.ingestion.enabled ||
-      !(adapter instanceof FileSystemAdapter)
-    )
-      throw new ModelError('MODEL_UNAVAILABLE');
-    const root = resolve(adapter.getBasePath());
-    try {
-      await ingestionBarriers.get(root);
-    } catch {
-      throw new ModelError('MODEL_UNAVAILABLE');
-    }
-    if (!sourceCurrent() || !this.settings.ingestion.enabled || this.app.vault.adapter !== adapter)
-      throw new ModelError('MODEL_UNAVAILABLE');
-    const cfg = { ...this.settings.ingestion };
-    const authorized = (path: string): boolean =>
-      this.layoutReady &&
-      sourceCurrent() &&
-      this.settings.ingestion.enabled &&
-      JSON.stringify(this.settings.ingestion) === JSON.stringify(cfg) &&
-      this.app.vault.getAbstractFileByPath(path) instanceof TFile;
-    const result = await this.advancedRetrieval.search(
-      cfg,
-      root,
-      this.manifest.id,
-      request,
-      authorized,
-      sourceCurrent,
-    );
-    if (!sourceCurrent() && result.status !== 'failed') throw new ModelError('MODEL_CANCELLED');
-    return result;
+  searchAdvanced(request: RetrievalRequest): Promise<RetrievalResponse> {
+    return searchLegacyAdvanced(request, () => this.legacyAdvancedPort());
   }
   openAdvancedSearch(): void {
     if (!this.legacySourceRouteAdmitted()) {
@@ -1053,79 +958,16 @@ export default class SyntheticEvidencePlugin extends Plugin {
       () => JSON.stringify(this.advancedRetrieval.snapshot()),
     ).open();
   }
-  async openAdvancedHit(hit: AdvancedEvidenceHit): Promise<void> {
-    if (!this.legacySourceRouteAdmitted()) throw new ModelError('MODEL_UNAVAILABLE');
-    const sourceCurrent = this.captureLegacySourceCurrent();
-    const path = hit.vaultRelativeReference,
-      file = this.app.vault.getAbstractFileByPath(path);
-    const adapter = this.app.vault.adapter;
-    if (!(file instanceof TFile) || !(adapter instanceof FileSystemAdapter) || !sourceCurrent())
-      throw new ModelError('SOURCE_STALE');
-    const authorized = () =>
-      sourceCurrent() &&
-      this.settings.ingestion.enabled &&
-      this.app.vault.getAbstractFileByPath(path) === file &&
-      file.path === path;
-    await this.advancedRetrieval.verifyHit(hit, path, authorized);
-    const root = await trustedVaultRoot(resolve(adapter.getBasePath()));
-    const source = await readSource(root, path);
-    if (source.sha256 !== hit.sourceSha256 || !authorized()) throw new ModelError('SOURCE_STALE');
-    const loc = hit.sourceLocators[0];
-    if (!loc || loc.sourceVersion !== source.sha256) throw new ModelError('EVIDENCE_INVALID');
-    if (loc.locatorKind === 'markdown') {
-      if (
-        loc.byteStart === null ||
-        loc.byteEnd === null ||
-        loc.lineStart === null ||
-        loc.lineEnd !== loc.lineStart
-      )
-        throw new ModelError('EVIDENCE_INVALID');
-      const excerpt = new TextDecoder('utf-8', { fatal: true }).decode(
-        source.bytes.subarray(loc.byteStart, loc.byteEnd),
-      );
-      if (excerpt !== hit.originalExcerpt) throw new ModelError('EVIDENCE_INVALID');
-    } else if (loc.locatorKind !== 'native' || !loc.nativeItemRef)
-      throw new ModelError('EVIDENCE_INVALID');
-    const leaf = this.app.workspace.getLeaf('tab');
-    if (!authorized()) throw new ModelError('SOURCE_STALE');
-    await leaf.openFile(file, { active: true });
-    await this.advancedRetrieval.verifyHit(hit, path, authorized);
-    if (loc.locatorKind === 'markdown') {
-      const view = leaf.view;
-      if (!(view instanceof MarkdownView) || view.file !== file)
-        throw new ModelError('NAVIGATION_REJECTED');
-      const sourceText = new TextDecoder('utf-8', { fatal: true }).decode(source.bytes);
-      if (view.editor.getValue().replace(/\r\n|\r/g, '\n') !== sourceText.replace(/\r\n|\r/g, '\n'))
-        throw new ModelError('SOURCE_STALE');
-      const prefix = new TextDecoder('utf-8', { fatal: true }).decode(
-        source.bytes.subarray(0, loc.byteStart!),
-      );
-      const line = loc.lineStart! - 1,
-        ch = prefix.split(/\r\n|\r|\n/).at(-1)!.length;
-      if (!authorized()) throw new ModelError('SOURCE_STALE');
-      view.editor.setSelection({ line, ch }, { line, ch: ch + hit.originalExcerpt.length });
-      if (!authorized()) throw new ModelError('SOURCE_STALE');
-      view.editor.scrollIntoView(
-        { from: { line, ch }, to: { line, ch: ch + hit.originalExcerpt.length } },
-        true,
-      );
-    }
-    // PDF/DOCX: preserve the true native locator in the result; Obsidian's
-    // public file-open API cannot guarantee page/cell navigation for DOCX.
+  openAdvancedHit(hit: AdvancedEvidenceHit): Promise<void> {
+    return openLegacyAdvancedHit(hit, () => this.legacyAdvancedPort());
   }
   async cancelAdvancedWork(): Promise<void> {
     await this.advancedRetrieval.stop();
   }
   private stopIngestion(): Promise<void> {
-    // Both concrete managers must drain even when one rejects.
-    const stopping = Promise.allSettled([
-      Promise.resolve().then(() => this.advancedRetrieval.releaseStorage()),
-      Promise.resolve().then(() => this.advancedIngestion.stop()),
-    ]).then((results) => {
-      if (results.some((result) => result.status === 'rejected'))
-        throw new IngestError('ADVANCED_UNAVAILABLE');
-    });
-    return this.trackStorageDrain(stopping);
+    return stopAdvancedIngestion(this.advancedIngestion, this.advancedRetrieval, (work) =>
+      this.trackStorageDrain(work),
+    );
   }
   private trackStorageDrain(stopping: Promise<void>, rootPath?: string): Promise<void> {
     const adapter = this.app.vault.adapter;
@@ -1134,46 +976,13 @@ export default class SyntheticEvidencePlugin extends Plugin {
     return trackReloadDrain(ingestionBarriers, key, stopping);
   }
   private stopAdvanced(): Promise<void> {
-    const stopping = this.advancedHealth.stop();
-    const adapter = this.app.vault.adapter;
-    if (!(adapter instanceof FileSystemAdapter)) return stopping;
-    const key = resolve(adapter.getBasePath());
-    return trackReloadDrain(advancedBarriers, key, stopping);
+    return this.advancedLifecycle.stop();
   }
-  private async advancedAdmissionAllowed(): Promise<boolean> {
-    const adapter = this.app.vault.adapter;
-    if (adapter instanceof FileSystemAdapter) {
-      try {
-        await advancedBarriers.get(resolve(adapter.getBasePath()));
-      } catch {
-        this.advancedHealth.blockOnPriorShutdown();
-        return false;
-      }
-    }
-    return !this.unloaded && this.settings.advanced.enabled;
-  }
-  /** Advanced is an independent explicit opt-in; a healthy transport is not a dense-ready leg. */
   private initializeAdvanced(): Promise<void> {
-    if (!this.layoutReady || this.unloaded || !this.settings.advanced.enabled)
-      return Promise.resolve();
-    if (this.advancedStartup) return this.advancedStartup;
-    const config = { ...this.settings.advanced };
-    this.advancedStartup = (async () => {
-      if (
-        (await this.advancedAdmissionAllowed()) &&
-        JSON.stringify(config) === JSON.stringify(this.settings.advanced)
-      )
-        await this.advancedHealth.start(config);
-    })().finally(() => {
-      this.advancedStartup = undefined;
-    });
-    return this.advancedStartup;
+    return this.advancedLifecycle.initialize();
   }
-  async checkAdvancedHealth(): Promise<void> {
-    if (this.unloaded || !this.settings.advanced.enabled) return;
-    await this.advancedStartup;
-    if (await this.advancedAdmissionAllowed())
-      await this.advancedHealth.start(this.settings.advanced);
+  checkAdvancedHealth(): Promise<void> {
+    return this.advancedLifecycle.check();
   }
   private initializeStandalone(): Promise<void> {
     return this.standaloneHost.initialize(
