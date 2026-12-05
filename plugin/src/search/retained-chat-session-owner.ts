@@ -1,3 +1,4 @@
+import { ProviderFailure } from '../ai/contracts';
 import type { GenerationPolicyPort } from '../ai/generation-policy';
 import type {
   CompletedChatTurn,
@@ -71,6 +72,18 @@ export class RetainedChatSessionStore {
 
   get(session: RetainedChatSessionOwner): RetainedChatSession | undefined {
     return this.sessions.get(session)?.view;
+  }
+
+  selectedPriorIds(session: RetainedChatSessionOwner, value: unknown): readonly string[] {
+    if (!Array.isArray(value) || value.length > 2 || value.some((id) => typeof id !== 'string'))
+      throw new ProviderFailure('DISCLOSURE_DENIED');
+    const entry = this.get(session);
+    if (
+      new Set(value).size !== value.length ||
+      !value.every((id) => entry?.history.some((turn) => turn.id === id))
+    )
+      throw new ProviderFailure('DISCLOSURE_DENIED');
+    return Object.freeze([...value]);
   }
 
   clearHistory(
