@@ -1,3 +1,8 @@
+import { ControllerHostBinding, type ControllerAction } from './controller-host-binding';
+import {
+  LocalPolicyPreviewWorkflow,
+  type LocalPolicyPreview,
+} from './local-policy-preview-workflow';
 import {
   ControllerRetirementExecutor,
   MAX_SOURCE_RETIREMENT_OBLIGATIONS,
@@ -46,8 +51,6 @@ import type { NavigationAuthority } from './navigation';
 import {
   diagnostics,
   evidenceOperationSnapshot,
-  safeCode,
-  statusSnapshot,
   uiSnapshot,
   type SearchStatus,
   type UiState,
@@ -124,10 +127,40 @@ export type RerankPort = {
 };
 export type { GenerationState, RerankState, UiState } from './status';
 export class SearchController {
-  private engine?: Engine;
-  private enabled = true;
-  private paused = false;
-  private error: string | null = null;
+  private readonly hostBinding = new ControllerHostBinding({
+    disposed: () => this.disposed,
+    invalidate: () => this.invalidate(),
+    emit: () => this.emit(),
+    revokeProfile: () => this.rerankProfiles.revoke(),
+    basicAuthorityFault: () => this.basicAuthorityFault,
+    advancedStatus: () => this.advancedStatus?.(),
+    ingestionStatus: () => this.ingestionStatus?.(),
+    controlTransition: () =>
+      !!(
+        this.publication.sharedResetDepth ||
+        this.retirement.running ||
+        this.publication.revokingSharedAuthority
+      ),
+    recoverControlRetirement: (action) => this.sourceRetirement.recoverControlRetirement(action),
+    runtimeSettingsChanging: () => this.runtimeSettingsChanging,
+    sharedAuthorityFault: () => this.sharedAuthorityFault,
+    pendingHostRetirement: () => !!this.publication.pendingHostRetirement,
+    notifying: () => this.notifying,
+    revision: () => this.revision,
+    invalidateForControl: (retireHost) => this.invalidateState(true, false, retireHost, true),
+  });
+  private get engine(): Engine | undefined {
+    return this.hostBinding.currentEngine;
+  }
+  private get enabled(): boolean {
+    return this.hostBinding.isEnabled;
+  }
+  private get paused(): boolean {
+    return this.hostBinding.isPaused;
+  }
+  private get error(): string | null {
+    return this.hostBinding.currentError;
+  }
   private get disposed(): boolean {
     return this.sharedRetirement.disposed;
   }
@@ -335,7 +368,7 @@ export class SearchController {
   private readonly generationPolicyGate:GenerationPolicyGate;
   private readonly optionalPolicyOperations = new OptionalPolicyOperationOwner<
     PendingEvidencePreview,
-    { abort: AbortController; seal: SourceRevisionSeal; engine: Engine }
+    LocalPolicyPreview
   >();
   private get generationPolicyPreparation() {
     return this.optionalPolicyOperations.currentPreparation();
@@ -521,9 +554,7 @@ export class SearchController {
       revokeProfile: () => this.rerankProfiles.revoke(),
       clearSessions: () => this.retainedSessions.clear(),
       sealCredential: () => this.generationCredential.seal(),
-      detachEngine: () => {
-        this.engine = undefined;
-      },
+      detachEngine: () => this.hostBinding.clearEngine(),
       clearPreviews: () => {
         this.evidencePreviews.clear('reranking', false, true);
         this.evidencePreviews.clear('generation', false, true);
@@ -540,9 +571,25 @@ export class SearchController {
     () => this.revision,
     () => this.notifying,
   );
+  private readonly localPreviewWorkflow = new LocalPolicyPreviewWorkflow(
+    this.optionalPolicyOperations,
+    this.source,
+    {
+      engine: () => this.engine,
+      enabled: () => this.enabled,
+      paused: () => this.paused,
+      disposed: () => this.disposed,
+      runtimeSettingsChanging: () => this.runtimeSettingsChanging,
+      sharedTransition: () => this.sharedAuthorityTransition(),
+      concreteAvailable: () => this.concreteAdmissionAvailable(),
+      revision: () => this.revision,
+      enqueue: (pin) => this.enqueueRetirement(pin),
+      drain: () => this.drainRetirements(),
+    },
+  );
   /** One local preview owner; the engine retains the existing physical parser slot. */
   private get localPolicyPreview() {
-    return this.optionalPolicyOperations.currentLocalPreview();
+    return this.localPreviewWorkflow.current;
   }
   /** An asynchronous owner cannot be considered retired on dispatch alone.
    * A rejected drain is terminal-only; rebuild cannot prove process exit. */
@@ -608,55 +655,13 @@ export class SearchController {
     current(): boolean;
     release(): void;
   }> {
-    const seal = this.captureSourceAuthority(),
-      engine = this.engine;
-    if (
-      !seal ||
-      seal.retired ||
-      !engine ||
-      !this.enabled ||
-      this.paused ||
-      this.localPolicyPreview ||
-      !this.concreteAdmissionAvailable() ||
-      this.sharedAuthorityTransition()
-    )
-      throw new StandaloneError('SOURCE_REJECTED');
-    const owner = { abort: new AbortController(), seal, engine };
-    if (!this.optionalPolicyOperations.claimLocalPreview(owner))
-      throw new StandaloneError('SOURCE_REJECTED');
-    const live = () =>
-      this.localPolicyPreview === owner &&
-      !owner.abort.signal.aborted &&
-      !seal.retired &&
-      this.engine === engine &&
-      this.enabled &&
-      !this.paused &&
-      !this.disposed &&
-      !this.runtimeSettingsChanging;
-    return Object.freeze({
-      signal: owner.abort.signal,
-      current: () => live() && this.sourceAuthorityCurrent(seal.revision) && live(),
-      release: () => {
-        this.optionalPolicyOperations.releaseLocalPreview(owner);
-      },
-    });
+    return this.localPreviewWorkflow.begin();
   }
   private revokeLocalPolicyPreview(): void {
-    const owner = this.localPolicyPreview;
-    if (!owner) return;
-    this.optionalPolicyOperations.releaseLocalPreview(owner);
-    this.enqueueRetirement({
-      kind: 'evidence',
-      revision: this.revision,
-      owner: owner.abort,
-      attempted: false,
-      run: () => owner.abort.abort(),
-    });
+    this.localPreviewWorkflow.revoke();
   }
-  cancelLocalPolicyPreview():void {
-    if(!this.localPolicyPreview)return;
-    this.revokeLocalPolicyPreview();
-    this.drainRetirements();
+  cancelLocalPolicyPreview(): void {
+    this.localPreviewWorkflow.cancel();
   }
   private get deliveringLifecycle(): boolean {
     return this.observers.deliveringLifecycleNotification;
@@ -705,22 +710,16 @@ export class SearchController {
     });
   }
   attach(engine: Engine): void {
-    if (this.disposed) return;
-    const replaced = this.engine !== undefined && this.engine !== engine;
-    this.engine = engine; this.error = null;
-    if (replaced) this.invalidate(); else this.emit();
+    this.hostBinding.attach(engine);
   }
   configure(enabled: boolean, paused: boolean, error: string | null = null): void {
-    if (this.disposed) return;
-    this.enabled = enabled; this.paused = paused; this.error = safeCode(error); this.invalidate();
+    this.hostBinding.configure(enabled, paused, error);
   }
-  detach(): void { if (this.disposed) return; this.engine = undefined; this.rerankProfiles.revoke(); this.invalidate(); }
+  detach(): void {
+    this.hostBinding.detach();
+  }
   status(): SearchStatus {
-    const failed = !this.disposed && this.basicAuthorityFault;
-    const engine = this.engine?.status();
-    return statusSnapshot(failed && engine ? {...engine,status:'failed',generationId:null,error:'INTERNAL_FAILURE'} : engine,
-      !this.disposed && this.enabled, this.paused, failed ? 'INTERNAL_FAILURE' : this.error,
-      this.advancedStatus?.(), this.ingestionStatus?.());
+    return this.hostBinding.status();
   }
   snapshot(): UiState {
     if (!this.observeSourceScope()) return uiSnapshot(this.state, false);
@@ -1243,52 +1242,10 @@ export class SearchController {
     return this.basicSearch.openRelatedCard(index, cardIndex, expected);
   }
   control(
-    action: 'pause' | 'cancel' | 'resume' | 'rebuild',
+    action: ControllerAction,
     retireHost?: RetirementTarget,
   ): ApiResult<{ cancelled: boolean | null }> {
-    if (this.disposed) return failure('DISABLED');
-    if (
-      this.publication.sharedResetDepth ||
-      this.retirement.running ||
-      this.publication.revokingSharedAuthority
-    )
-      return failure('SUPERSEDED');
-    const recovery = this.recoverControlRetirement(action);
-    if (recovery) return failure(recovery);
-    if (this.runtimeSettingsChanging) return failure('SUPERSEDED');
-    if (!this.enabled || !this.engine) return failure('DISABLED');
-    if (this.sharedAuthorityFault && this.publication.pendingHostRetirement && this.notifying)
-      return failure('INTERNAL_FAILURE');
-    const engine = this.engine,
-      revision = this.revision + 1;
-    try {
-      this.invalidateState(true, false, retireHost, true);
-    } catch {
-      return failure('INTERNAL_FAILURE');
-    }
-    // The initial shared invalidation is synchronous. Do not execute a stale
-    // control command after an observer supersedes its revision or detaches.
-    if (!this.controlCurrent(engine, revision)) return failure('SUPERSEDED');
-    if (this.sharedAuthorityFault) return failure('INTERNAL_FAILURE');
-    try {
-      const pause = action === 'pause' || action === 'cancel';
-      const cancelled = pause ? engine.cancel() : (engine[action](), null);
-      if (!this.controlCurrent(engine, revision)) return failure('SUPERSEDED');
-      this.paused = pause;
-      this.emit();
-      if (!this.controlCurrent(engine, revision)) return failure('SUPERSEDED');
-      return { apiVersion: 1, ok: true, value: { cancelled } };
-    } catch {
-      return failure('INTERNAL_FAILURE');
-    }
-  }
-  private recoverControlRetirement(
-    action: 'pause' | 'cancel' | 'resume' | 'rebuild',
-  ): string | undefined {
-    return this.sourceRetirement.recoverControlRetirement(action);
-  }
-  private controlCurrent(engine: Engine, revision: number): boolean {
-    return !this.disposed && this.revision === revision && this.engine === engine;
+    return this.hostBinding.control(action, retireHost);
   }
   /** Commit terminal logical authority before any physical teardown. */
   sealTerminal(): void {
