@@ -1,3 +1,4 @@
+import { OptionalRoleAdmission } from './optional-role-admission';
 import { RetainedGenerationWorkflow } from './retained-generation-workflow';
 import { EvidenceGenerator, type GeneratedEvidenceClaim } from '../ai/generation-evidence';
 import { EvidenceReranker } from '../ai/rerank-evidence';
@@ -243,8 +244,28 @@ export class SearchController {
       });
     },
   });
-  private generationAdmissionDepth = 0;
   private readonly generationTransitions = new GenerationTransitionOwner();
+  private readonly optionalAdmission = new OptionalRoleAdmission(this.generationTransitions, {
+    disposed: () => this.disposed,
+    policy: (role) =>
+      role === 'generation' ? this.selectedGenerationPolicy() : this.selectedRerankPolicy(),
+    preparation: () => this.generationPolicyPreparation,
+    prepared: (role) => this.prepared[role],
+    active: (role) => this.activeEvidence.current(role),
+    scopedBusy: () => !!this.scopedRetrieval,
+    previewReading: () => this.generationPreviewReading,
+    policyBusy: () => this.generationPolicyGate.busy,
+    exclusiveBusy: () => this.generationCredential.exclusiveBusy,
+    sharedTransition: () => this.sharedAuthorityTransition(),
+    roleRetirement: (role) => !!this.roleRetirement(role),
+    concreteAvailable: () => this.concreteAdmissionAvailable(),
+    prepare: (role, token, viewOwner, publish) =>
+      this.prepareEvidence(role, token, viewOwner, publish),
+    preparePolicy: (role, token, viewOwner) => this.preparePolicyEvidence(role, token, viewOwner),
+    confirm: (role, preview, classification, token) =>
+      this.confirmEvidence(role, preview, classification, token),
+    cancel: (role) => this.cancelEvidence(role),
+  });
   private get generationTransition(): GenerationTransition | undefined {
     return this.generationTransitions.current();
   }
@@ -259,8 +280,9 @@ export class SearchController {
   private get generationPolicyPreparation() {
     return this.optionalPolicyOperations.currentPreparation();
   }
-  private readonly defaultGenerationView = Object.freeze({});
-  private readonly generationViews = new WeakSet<object>();
+  private get defaultGenerationView(): object {
+    return this.generationTransitions.view();
+  }
   private readonly generationCredential: GenerationCredentialAuthority;
   private readonly generator = new EvidenceGenerator();
   private readonly reranker = new EvidenceReranker();
@@ -637,7 +659,7 @@ export class SearchController {
   embeddingAdmissionAvailable(): boolean {
     return (
       !this.sharedAuthorityTransition() &&
-      !this.generationAdmissionDepth &&
+      !this.generationTransitions.admissionActive() &&
       !this.generationTransition &&
       !this.generationPreviewReading &&
       !this.generationPolicyPreparation &&
@@ -1205,7 +1227,7 @@ export class SearchController {
   private scopedAdmissionBusy(): boolean {
     return !!(
       this.generationCredential.exclusiveBusy ||
-      this.generationAdmissionDepth ||
+      this.generationTransitions.admissionActive() ||
       this.generationPolicyPreparation ||
       this.generationPolicyGate.busy ||
       this.prepared.generation ||
@@ -1275,51 +1297,31 @@ export class SearchController {
     return role === 'reranking' ? this.rerankPort : this.generationPort;
   }
   prepareRerank(): RerankPreview {
-    if(this.selectedRerankPolicy())throw new ProviderFailure('NOT_READY');
-    if(this.generationPolicyPreparation?.role==='reranking'||this.prepared.reranking?.credential||this.activeEvidence.reranking?.credential)
-      throw new ProviderFailure('BUSY');
-    return this.prepareEvidence('reranking');
+    return this.optionalAdmission.prepareRerank();
   }
-  createGenerationViewOwner():object {
-    if (this.disposed) throw new ProviderFailure('NOT_READY');
-    const owner=Object.freeze({});
-    this.generationViews.add(owner);
-    return owner;
+  createGenerationViewOwner(): object {
+    return this.optionalAdmission.createGenerationViewOwner();
   }
-  private generationViewCurrent(owner:object):boolean {
-    return !this.disposed && (owner===this.defaultGenerationView || this.generationViews.has(owner));
-  }
-  private ownsGenerationView(owner: object): boolean {
-    return (
-      this.prepared.generation?.credential?.viewOwner === owner ||
-      this.activeEvidence.generation?.credential?.viewOwner === owner ||
-      (this.generationTransition?.role === 'generation' &&
-        this.generationTransition.viewOwner === owner)
-    );
+  private generationViewCurrent(owner: object): boolean {
+    return this.optionalAdmission.generationViewCurrent(owner);
   }
   closeGenerationViewOwner(owner: object): void {
-    if (!this.generationViews.delete(owner)) return;
-    if (this.ownsGenerationView(owner)) this.cancelEvidence('generation');
-    if (
-      this.prepared.reranking?.credential?.viewOwner === owner ||
-      this.activeEvidence.reranking?.credential?.viewOwner === owner ||
-      (this.generationTransition?.role === 'reranking' &&
-        this.generationTransition.viewOwner === owner)
-    )
-      this.cancelEvidence('reranking');
+    this.optionalAdmission.closeGenerationViewOwner(owner);
   }
-  prepareGeneration(token:string,viewOwner:object=this.defaultGenerationView): RerankPreview {
-    // The historical synchronous pilot cannot skip an admitted asynchronous
-    // original-byte evaluation.
-    if (this.selectedGenerationPolicy()) throw new ProviderFailure('NOT_READY');
-    return this.prepareGenerationUnchecked(token,viewOwner);
+  prepareGeneration(token: string, viewOwner: object = this.defaultGenerationView): RerankPreview {
+    return this.optionalAdmission.prepareGeneration(token, viewOwner);
   }
-  /** The policy path is host-port-only and evaluates before returning a preview. */
-  async prepareGenerationWithPolicy(token:string,viewOwner:object=this.defaultGenerationView):Promise<RerankPreview> {
-    return this.preparePolicyEvidence('generation',token,viewOwner);
+  async prepareGenerationWithPolicy(
+    token: string,
+    viewOwner: object = this.defaultGenerationView,
+  ): Promise<RerankPreview> {
+    return this.optionalAdmission.prepareGenerationWithPolicy(token, viewOwner);
   }
-  async prepareRerankWithPolicy(token:string,viewOwner:object=this.defaultGenerationView):Promise<RerankPreview> {
-    return this.preparePolicyEvidence('reranking',token,viewOwner);
+  async prepareRerankWithPolicy(
+    token: string,
+    viewOwner: object = this.defaultGenerationView,
+  ): Promise<RerankPreview> {
+    return this.optionalAdmission.prepareRerankWithPolicy(token, viewOwner);
   }
   private preparePolicyEvidence(
     role: EvidenceRole,
@@ -1327,10 +1329,10 @@ export class SearchController {
     viewOwner: object,
   ): Promise<RerankPreview> {
     return prepareOptionalPolicy(role, token, viewOwner, this.optionalPolicyOperations, {
-      admit: (role, viewOwner) => this.admitPolicyPreparation(role, viewOwner),
+      admit: (role, viewOwner) => this.optionalAdmission.admitPolicyPreparation(role, viewOwner),
       prepare: (role, token, viewOwner) =>
         role === 'generation'
-          ? this.prepareGenerationUnchecked(token, viewOwner, false)
+          ? this.optionalAdmission.prepareGenerationUnchecked(token, viewOwner, false)
           : this.prepareEvidence(role, token, viewOwner, false),
       prepared: (role) => this.prepared[role],
       owns: (preparation, pending, preview, policy, viewOwner) =>
@@ -1342,46 +1344,6 @@ export class SearchController {
       emit: () => this.emitEvidence(),
       cancel: (role) => this.cancelEvidence(role),
     });
-  }
-  private admitPolicyPreparation(
-    role: EvidenceRole,
-    viewOwner: object,
-  ): GenerationPolicyPort | RerankPolicyPort {
-    const policy =
-      role === 'generation' ? this.selectedGenerationPolicy() : this.selectedRerankPolicy();
-    if (!policy) throw new ProviderFailure('NOT_READY');
-    if (this.policyPreparationBusy() || this.policyRoleBusy(role, viewOwner))
-      throw new ProviderFailure('BUSY');
-    if (
-      !this.generationViewCurrent(viewOwner) ||
-      this.sharedAuthorityTransition() ||
-      this.roleRetirement(role)
-    )
-      throw new ProviderFailure('NOT_READY');
-    if (!this.concreteAdmissionAvailable()) throw new ProviderFailure('BUSY');
-    return policy;
-  }
-  private policyPreparationBusy(): boolean {
-    return !!(
-      this.generationCredential.exclusiveBusy ||
-      this.generationAdmissionDepth ||
-      this.generationPolicyPreparation ||
-      this.generationPolicyGate.busy ||
-      this.generationTransition ||
-      this.generationPreviewReading ||
-      this.scopedRetrieval
-    );
-  }
-  private policyRoleBusy(role: EvidenceRole, viewOwner: object): boolean {
-    return !!(
-      (role === 'reranking' &&
-        (this.prepared.generation ||
-          this.activeEvidence.generation ||
-          (this.prepared.reranking?.credential &&
-            this.prepared.reranking.credential.viewOwner !== viewOwner))) ||
-      (role === 'generation' &&
-        (this.prepared.reranking?.credential || this.activeEvidence.reranking?.credential))
-    );
   }
   private policyPreparationCurrent(
     role: EvidenceRole,
@@ -1420,15 +1382,6 @@ export class SearchController {
       !this.sharedAuthorityTransition() &&
       !this.disposed
     );
-  }
-  private prepareGenerationUnchecked(token:string,viewOwner:object,publish=true):RerankPreview {
-    if (!this.generationViewCurrent(viewOwner)) throw new ProviderFailure('NOT_READY');
-    if (this.scopedRetrieval || this.generationTransition || this.generationPreviewReading
-      ||this.generationPolicyPreparation?.role==='reranking'||this.prepared.reranking?.credential||this.activeEvidence.reranking?.credential
-      || (this.prepared.generation && !this.ownsGenerationView(viewOwner))) throw new ProviderFailure('BUSY');
-    this.generationAdmissionDepth++;
-    try { return this.prepareEvidence('generation',token,viewOwner,publish); }
-    finally { this.generationAdmissionDepth--; }
   }
   /** Settings changes revoke admission itself, not just pending consent. */
   revokeRerankProfile(): void { this.rerankProfiles.revoke(); }
@@ -1651,36 +1604,32 @@ export class SearchController {
   private cancelEvidence(role: EvidenceRole): void {
     if (this.cancelEvidenceState(role,true)) this.emitEvidence();
   }
-  cancelRerank(): void { this.cancelEvidence('reranking'); }
-  cancelGeneration(viewOwner?:object): void {
-    if(viewOwner===undefined || this.generationViewCurrent(viewOwner) && this.ownsGenerationView(viewOwner))
-      this.cancelEvidence('generation');
+  cancelRerank(): void {
+    this.optionalAdmission.cancelRerank();
   }
-  rerankConfirmed(preview: RerankPreview, classification: 'synthetic' | 'public', token: string): Promise<void> {
-    if(this.selectedRerankPolicy()||this.prepared.reranking?.credential)return Promise.reject(new ProviderFailure('DISCLOSURE_DENIED'));
-    return this.confirmEvidence('reranking',preview,classification,token);
+  cancelGeneration(viewOwner?: object): void {
+    this.optionalAdmission.cancelGeneration(viewOwner);
   }
-  rerankConfirmedWithPolicy(preview:RerankPreview,classification:'synthetic'|'public',viewOwner:object=this.defaultGenerationView):Promise<void>{
-    if(this.generationAdmissionDepth||this.generationTransition||this.generationPreviewReading||this.generationPolicyPreparation||this.generationPolicyGate.busy||this.scopedRetrieval)
-      return Promise.reject(new ProviderFailure('BUSY'));
-    const pending=this.prepared.reranking;
-    if(!pending?.preview.policy||!pending.credential||pending.credential.viewOwner!==viewOwner
-      ||!this.generationViewCurrent(viewOwner)||preview.credentialStamp?.hostId!==pending.credential.stamp.hostId)
-      return Promise.reject(new ProviderFailure('DISCLOSURE_DENIED'));
-    this.generationAdmissionDepth++;
-    try{return this.confirmEvidence('reranking',preview,classification);}
-    finally{this.generationAdmissionDepth--;}
+  rerankConfirmed(
+    preview: RerankPreview,
+    classification: 'synthetic' | 'public',
+    token: string,
+  ): Promise<void> {
+    return this.optionalAdmission.rerankConfirmed(preview, classification, token);
   }
-  generationConfirmed(preview: RerankPreview, classification: 'synthetic' | 'public',viewOwner:object=this.defaultGenerationView): Promise<void> {
-    if (this.scopedRetrieval || this.generationTransition || this.generationPreviewReading || this.generationPolicyPreparation || this.generationPolicyGate.busy) return Promise.reject(new ProviderFailure('BUSY'));
-    const binding=this.prepared.generation?.credential;
-    // Foreign host/view attempts do not consume another owner's pending consent.
-    if (this.selectedGenerationPolicy() && !this.prepared.generation?.preview.policy) return Promise.reject(new ProviderFailure('DISCLOSURE_DENIED'));
-    if (!this.generationViewCurrent(viewOwner) || !binding || binding.viewOwner!==viewOwner
-      || preview?.credentialStamp?.hostId!==binding.stamp.hostId) return Promise.reject(new ProviderFailure('DISCLOSURE_DENIED'));
-    this.generationAdmissionDepth++;
-    try { return this.confirmEvidence('generation',preview,classification); }
-    finally { this.generationAdmissionDepth--; }
+  rerankConfirmedWithPolicy(
+    preview: RerankPreview,
+    classification: 'synthetic' | 'public',
+    viewOwner: object = this.defaultGenerationView,
+  ): Promise<void> {
+    return this.optionalAdmission.rerankConfirmedWithPolicy(preview, classification, viewOwner);
+  }
+  generationConfirmed(
+    preview: RerankPreview,
+    classification: 'synthetic' | 'public',
+    viewOwner: object = this.defaultGenerationView,
+  ): Promise<void> {
+    return this.optionalAdmission.generationConfirmed(preview, classification, viewOwner);
   }
   private confirmEvidence(
     role: EvidenceRole,
