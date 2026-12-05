@@ -1105,9 +1105,6 @@ export class SearchController {
       this.sourceRevision === operation.sourceRevision
     );
   }
-  private clearRetainedHistory(session: RetainedChatSessionOwner | undefined): void {
-    this.retainedSessions.clearHistory(session);
-  }
   private clearAllRetainedHistory(): void {
     this.retainedSessions.clearAllHistory();
   }
