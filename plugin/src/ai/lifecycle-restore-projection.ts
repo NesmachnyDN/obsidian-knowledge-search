@@ -7,6 +7,7 @@ import {
   copyProof,
   objectIdentity,
   sameProof,
+  sameLedgerAnchor,
   type Entry,
   type LifecycleRestoreHost,
 } from './lifecycle-contracts';
@@ -127,4 +128,54 @@ export async function collectLifecycleRestoreCandidate<T extends object>(input: 
   // trusted host serializes this whole operation with writes and close.
   const committed = await ledger.read();
   return { draft, loaded, committed };
+}
+
+type LoadedLifecycle = NonNullable<Awaited<ReturnType<DurableLifecycleLedger['read']>>>;
+
+/** The owner reserves the one restore attempt before returning this exact
+ * execution capability. It alone performs live installation and cleanup. */
+export type LifecycleRestoreAuthority<T extends object> = Readonly<{
+  rootId: string;
+  intact: () => boolean;
+  publish: (records: ReadonlyMap<string, Entry<T>>, loaded: LoadedLifecycle) => void;
+  finish: (published: boolean) => void;
+}>;
+
+export async function executeLifecycleRestore<T extends object>(
+  ledger: DurableLifecycleLedger,
+  reader: BoundedVaultReader,
+  host: LifecycleRestoreHost<T>,
+  reserve: () => LifecycleRestoreAuthority<T> | null,
+): Promise<boolean> {
+  // Preserve the original pre-try reservation and async rejection boundary.
+  const authority = reserve();
+  if (!authority) return false;
+  const { rootId, intact, publish, finish } = authority;
+  const current = () => intact() && host.current() === true && intact();
+  let published = false;
+  try {
+    const candidate = await collectLifecycleRestoreCandidate({
+      ledger,
+      reader,
+      host,
+      rootId,
+      current,
+    });
+    if (!candidate) return false;
+    const { draft, loaded, committed } = candidate;
+    const restored = draft.entries;
+    if (!committed || !sameLedgerAnchor(committed.anchor, loaded.anchor) || !current())
+      return false;
+    // Reauthenticate all native owners after the last await, including denied records.
+    if (!draft.reauthenticate(loaded.snapshot.entries, host, intact)) return false;
+    if (!current()) return false;
+    // No callback to caller-owned code or await between the fence and installation.
+    publish(restored, loaded);
+    published = true;
+    return true;
+  } catch {
+    return false;
+  } finally {
+    finish(published);
+  }
 }

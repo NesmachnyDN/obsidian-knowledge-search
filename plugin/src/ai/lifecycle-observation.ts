@@ -1,7 +1,11 @@
 import type { BoundedVaultReader, DescriptorLifecycleProof } from '../standalone/source';
 import type { DurableLifecycleLedger } from './lifecycle-ledger';
 import type { LedgerAnchor, LedgerEntry } from './lifecycle-ledger-schema';
+import { lifecycleReaderMatches } from './lifecycle-host-validation';
 import {
+  captureLifecycleObservationRequests,
+  sameContext,
+  type LifecycleContext,
   admitted,
   copyProof,
   objectIdentity,
@@ -122,4 +126,97 @@ export async function collectLifecycleObservationCandidate<T extends object>(
   if (!final || !sameLifecycleObservations(first, final)) return null;
   const anchor = await input.ledger.read();
   return { final, anchor };
+}
+
+/** Captured owner identity, not a second authority. Capture the revision
+ * fence only after the caller's observation requests have been copied. */
+export type CommittedObservationAuthority<T extends object> = Readonly<{
+  capturedContext: LifecycleContext;
+  expectedAnchor: LedgerAnchor;
+  signal: AbortSignal;
+  exact: ReadonlyMap<string, Entry<T>>;
+  captureFence(): () => boolean;
+}>;
+
+function observationHostMatches<T extends object>(
+  context: LifecycleContext,
+  ledger: DurableLifecycleLedger,
+  reader: BoundedVaultReader,
+  host: LifecycleRestoreHost<T>,
+  authority: CommittedObservationAuthority<T>,
+): boolean {
+  const { capturedContext, signal } = authority;
+  return (
+    lifecycleReaderMatches(ledger, reader, capturedContext) &&
+    !!host &&
+    host.signal === signal &&
+    signal instanceof AbortSignal &&
+    typeof host.current === 'function' &&
+    typeof host.resolveNativeOwner === 'function' &&
+    sameContext(context, capturedContext)
+  );
+}
+
+function finalNativeOwnersCurrent<T extends object>(
+  requests: readonly LifecycleObservationRequest[],
+  exact: ReadonlyMap<string, Entry<T>>,
+  host: LifecycleRestoreHost<T>,
+  current: () => boolean,
+): boolean {
+  for (const request of requests) {
+    const entry = exact.get(request.sourceId);
+    if (!admitted(entry) || host.resolveNativeOwner(request.sourceId) !== entry.owner || !current())
+      return false;
+  }
+  return true;
+}
+
+/** Read-only observation orchestration. The tracker captures the original
+ * authority synchronously; the workflow rechecks it after every final effect. */
+export async function executeCommittedLifecycleObservation<T extends object>(
+  context: LifecycleContext,
+  ledger: DurableLifecycleLedger,
+  reader: BoundedVaultReader,
+  host: LifecycleRestoreHost<T>,
+  requests: readonly LifecycleObservationRequest[],
+  capture: () => CommittedObservationAuthority<T> | null,
+): Promise<readonly LifecycleObservation[] | null> {
+  const authority = capture();
+  if (!authority || !observationHostMatches(context, ledger, reader, host, authority)) return null;
+  const copied = captureLifecycleObservationRequests(requests);
+  if (!copied) return null;
+  const { capturedContext, expectedAnchor, exact } = authority;
+  const intact = authority.captureFence();
+  const current = (): boolean => {
+    if (!intact()) return false;
+    try {
+      return host.current() === true && intact();
+    } catch {
+      return false;
+    }
+  };
+  try {
+    const observed = await collectLifecycleObservationCandidate({
+      ledger,
+      reader,
+      host,
+      requests: copied,
+      exact,
+      expectedAnchor,
+      rootId: capturedContext.rootId,
+      current,
+    });
+    if (
+      !observed ||
+      !observed.anchor ||
+      !sameLedgerAnchor(observed.anchor.anchor, expectedAnchor) ||
+      !current()
+    )
+      return null;
+    // The final anchor read is asynchronous. Re-resolve every native owner.
+    if (!finalNativeOwnersCurrent(copied, exact, host, current)) return null;
+    return intact() && ledger.committedAnchorCurrent(expectedAnchor) ? observed.final : null;
+  } catch {
+    return null;
+  }
 }
