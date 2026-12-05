@@ -50,11 +50,7 @@ import {
 } from '../standalone/contracts';
 import type { LocalGraphResult } from '../standalone/graph-retrieval';
 import { parseGraphQuery } from '../standalone/graph-expansion';
-import {
-  type ScopeSelector,
-  type ScopedSearch,
-  type ScopeSnapshot,
-} from '../standalone/chat-scope';
+import type { ScopeSnapshot } from '../standalone/chat-scope';
 import type { NavigationAuthority } from './navigation';
 import {
   diagnostics,
@@ -71,11 +67,8 @@ import { BasicRequestOwner } from './basic-request-owner';
 import { GraphOperationOwner, type GraphOperation } from './graph-operation-owner';
 import { RetainedChatSessionStore } from './retained-chat-session-owner';
 import { readRetainedTurn } from './retained-read-execution';
-import { bindRetainedRetrieval } from './scoped-turn-execution';
-import { admitScopedRetrieval } from './scoped-admission-workflow';
-import { readVerifiedHistory } from './verified-history-read-workflow';
 import { executeGraphSearch, openGraphEvidence } from './graph-presentation-execution';
-import { ScopedRetrievalSlot } from './scoped-retrieval-owner';
+import { ScopedChatOwner, type ScopedTurnAdmission } from './scoped-chat-owner';
 import { SourceAuthority, type SourceRevisionSeal } from './source-authority';
 import {
   RetirementPinLedger,
@@ -115,7 +108,7 @@ export type {
 
 import { failure, chatFailure, type ApiResult } from './controller-result';
 export type { ApiError, ApiResult } from './controller-result';
-import { parseSearch, parseScopedRequest } from './search-input';
+import { parseSearch } from './search-input';
 export { parseSearch, propertyInput } from './search-input';
 type RetirementObligation = RetirementPin<EvidenceRole>;
 type RetirementPinState = RetirementPinInspection<EvidenceRole>;
@@ -214,9 +207,8 @@ export class SearchController {
   private readonly activeEvidence = new ActiveEvidenceOperationOwner<ActiveEvidenceOperation>();
   // This is deliberately not a caller-visible handle. Only this host can cancel,
   // retire, or publish a scoped retrieval turn.
-  private readonly scopedSlot = new ScopedRetrievalSlot<ActiveScopedRetrieval>();
   private get scopedRetrieval(): ActiveScopedRetrieval | undefined {
-    return this.scopedSlot.current;
+    return this.scopedChat.current;
   }
   /** Graph presentation is a separate, host-owned result channel. It never
    * becomes lexical UI state or AI evidence. */
@@ -233,6 +225,30 @@ export class SearchController {
       this.generationCredential.current(owner, binding, stamp),
     clearHistory: (session) => this.clearRetainedHistory(session),
     retire: (operation, code) => this.retireScopedRetrieval(operation, code),
+  });
+  private readonly scopedChat = new ScopedChatOwner({
+    sessions: this.retainedSessions,
+    compatible: (entry, scope, config) =>
+      this.retainedChecks.historyCompatible(entry, scope, config),
+    revisions: () => ({ revision: this.revision, sourceRevision: this.sourceRevision }),
+    sourceRevision: () => this.sourceRevision,
+    generationPort: () => this.generationPort,
+    admit: (retained) => this.admitScopedTurn(retained),
+    turnCurrent: (operation, engine, retained) =>
+      this.scopedTurnCurrent(operation, engine, retained),
+    historyCurrent: (operation, engine, port) => this.scopedHistoryCurrent(operation, engine, port),
+    revokeCredential: (owner) => this.generationCredential.revoke(owner),
+    retire: (operation, code) => this.retireScopedRetrieval(operation, code),
+    releaseRetired: () => this.releaseRetiredScopedRetrieval(),
+    enqueueAbort: (operation) => {
+      this.enqueueRetirement({
+        kind: 'evidence',
+        revision: operation.revision,
+        owner: operation.abort,
+        attempted: false,
+        run: () => operation.abort.abort(),
+      });
+    },
   });
   private generationAdmissionDepth = 0;
   private readonly generationTransitions = new GenerationTransitionOwner();
@@ -1117,40 +1133,22 @@ export class SearchController {
       !this.concreteAdmissionAvailable()
     )
       return Promise.resolve(chatFailure('BUSY'));
-    const history = entry.history;
-    return readVerifiedHistory(engine, port, entry, history, session, complete, {
-      revisions: () => ({ revision: this.revision, sourceRevision: this.sourceRevision }),
-      reserve: (operation) => this.scopedSlot.reserve(operation),
-      current: (operation) => {
-        remainingOperationMs(operation.context);
-        if (
-          this.scopedRetrieval !== operation ||
-          operation.retired ||
-          this.sharedAuthorityTransition() ||
-          !this.enabled ||
-          this.paused ||
-          this.engine !== engine ||
-          this.generationPort !== port ||
-          this.revision !== operation.revision ||
-          this.sourceRevision !== operation.sourceRevision ||
-          this.retainedSessions.get(session) !== entry ||
-          entry.history !== history
-        )
-          throw new ProviderFailure('CANCELLED');
-      },
-      clear: () => {
-        if (this.retainedSessions.get(session) === entry && entry.history === history)
-          this.clearRetainedHistory(session);
-      },
-      compatible: (entry, scope, config) =>
-        this.retainedChecks.historyCompatible(entry, scope, config),
-      touch: () => {
-        this.retainedSessions.touch(session, history, Date.now());
-      },
-      release: (operation) => this.scopedSlot.release(operation),
-      retire: (operation, code) => this.retireScopedRetrieval(operation, code),
-      releaseRetired: () => this.releaseRetiredScopedRetrieval(),
-    });
+    return this.scopedChat.readHistory(engine, port, entry, entry.history, session, complete);
+  }
+  private scopedHistoryCurrent(
+    operation: ActiveScopedRetrieval,
+    engine: Engine,
+    port: RerankPort,
+  ): boolean {
+    return (
+      !this.sharedAuthorityTransition() &&
+      this.enabled &&
+      !this.paused &&
+      this.engine === engine &&
+      this.generationPort === port &&
+      this.revision === operation.revision &&
+      this.sourceRevision === operation.sourceRevision
+    );
   }
   private clearRetainedHistory(session: RetainedChatSessionOwner | undefined): void {
     this.retainedSessions.clearHistory(session);
@@ -1349,24 +1347,23 @@ export class SearchController {
     input: unknown,
     retained?: RetainedScopedTurn,
   ): ScopedRetrievalTurn {
-    const rejected = (code: string): ScopedRetrievalTurn =>
-      Object.freeze({ result: Promise.resolve(failure(code)), cancel: () => {} });
-    let request: ScopedSearch, selection: ScopeSelector;
-    try {
-      ({ request, selection } = parseScopedRequest(selector, input));
-    } catch (error) {
-      return rejected(error instanceof StandaloneError ? error.code : 'INVALID_REQUEST');
-    }
-    if (this.disposed || !this.enabled) return rejected('DISABLED');
-    if (retained && !this.retainedSessions.has(retained.session)) return rejected('SUPERSEDED');
-    if (this.paused) return rejected('PAUSED');
+    return this.scopedChat.start(selector, input, retained);
+  }
+  private admitScopedTurn(retained: RetainedScopedTurn | undefined): ScopedTurnAdmission {
+    if (this.disposed || !this.enabled) return { code: 'DISABLED' };
+    if (retained && !this.retainedSessions.has(retained.session)) return { code: 'SUPERSEDED' };
+    if (this.paused) return { code: 'PAUSED' };
     if (this.runtimeSettingsChanging || this.sharedRetirementTransition())
-      return rejected('SUPERSEDED');
+      return { code: 'SUPERSEDED' };
     // Preserve the physical-slot BUSY result during an ordinary standalone drain.
-    if (this.retirement.running) return rejected('BUSY');
+    if (this.retirement.running) return { code: 'BUSY' };
     const engine = this.engine;
-    if (!engine?.captureChatScope) return rejected('CAPABILITY_UNAVAILABLE');
-    if (
+    if (!engine?.captureChatScope) return { code: 'CAPABILITY_UNAVAILABLE' };
+    if (this.scopedAdmissionBusy()) return { code: 'BUSY' };
+    return { engine };
+  }
+  private scopedAdmissionBusy(): boolean {
+    return !!(
       this.generationCredential.exclusiveBusy ||
       this.generationAdmissionDepth ||
       this.generationPolicyPreparation ||
@@ -1380,81 +1377,32 @@ export class SearchController {
       this.basic.isActive ||
       this.basic.hasPending ||
       !this.concreteAdmissionAvailable()
-    )
-      return rejected('BUSY');
-    return admitScopedRetrieval(engine, selection, request, retained, {
-      revisions: () => ({ revision: this.revision, sourceRevision: this.sourceRevision }),
-      reserve: (operation) => this.scopedSlot.reserve(operation),
-      current: (operation) =>
-        this.scopedRetrieval === operation &&
-        !operation.retired &&
-        !this.disposed &&
-        this.enabled &&
-        !this.paused &&
-        this.revision === operation.revision &&
-        this.sourceRevision === operation.sourceRevision &&
-        this.engine === engine &&
-        (!retained || this.retainedSessions.has(retained.session)) &&
-        !this.sharedAuthorityTransition() &&
-        !operation.abort.signal.aborted,
-      configurationBinding: () => {
-        const pref = this.generationPort?.config();
-        return JSON.stringify([
-          pref?.state === 'configured' ? configDigest('generation', pref) : (pref?.state ?? null),
-          this.generationPort?.scopeId() ?? null,
-        ]);
-      },
-      retire: (operation, code) => this.retireScopedRetrieval(operation, code),
-      release: (operation) => this.scopedSlot.release(operation),
-      bindRetained: (retained, lease, detached, config, generation, current) =>
-        bindRetainedRetrieval(
-          retained,
-          lease,
-          detached,
-          request.query,
-          config,
-          generation,
-          current,
-          {
-            sessions: this.retainedSessions,
-            preference: () => this.generationPort?.config(),
-            compatible: (entry, scope, config) =>
-              this.retainedChecks.historyCompatible(entry, scope, config),
-            clearHistory: (session) => this.clearRetainedHistory(session),
-            sourceRevision: () => this.sourceRevision,
-          },
-        ),
-    });
+    );
+  }
+  private scopedTurnCurrent(
+    operation: ActiveScopedRetrieval,
+    engine: Engine,
+    retained: RetainedScopedTurn | undefined,
+  ): boolean {
+    return (
+      !this.disposed &&
+      this.enabled &&
+      !this.paused &&
+      this.revision === operation.revision &&
+      this.sourceRevision === operation.sourceRevision &&
+      this.engine === engine &&
+      (!retained || this.retainedSessions.has(retained.session)) &&
+      !this.sharedAuthorityTransition()
+    );
   }
   private releaseRetiredScopedRetrieval(): void {
-    this.scopedSlot.releaseRetired(this.retirement.running);
+    this.scopedChat.releaseRetired(this.retirement.running);
   }
   private retireScopedRetrieval(operation: ActiveScopedRetrieval, code: string): void {
-    if (this.scopedRetrieval !== operation || operation.retired) return;
-    this.revokeScopedRetrieval(operation,code);
-    this.drainRetirements();
+    if (this.scopedChat.revoke(operation, code)) this.drainRetirements();
   }
   private revokeScopedRetrieval(operation = this.scopedRetrieval, code = 'SUPERSEDED'): void {
-    if (!operation || this.scopedRetrieval !== operation || !operation.seal()) return;
-    const reason=cancelActiveDeadline(operation.context);
-    const result = failure(reason.code === 'TIMEOUT' ? 'TIMEOUT' : code);
-    const retained = operation.retained;
-    if (retained) {
-      const finishRead=retained.finishRead;
-      const rejectCredential=retained.rejectCredential, rejectPreview=retained.rejectPreview;
-      this.generationCredential.revoke(retained.owner);
-      retained.rejectCredential=undefined;retained.rejectPreview=undefined;retained.configuration=undefined;
-      retained.question=undefined;retained.prior=undefined;retained.priorIds=undefined;
-      this.clearRetainedGeneration(retained);
-      retained.lease=undefined;retained.response=undefined;retained.check=undefined;retained.finishRead=undefined;
-      finishRead?.(result);
-      rejectCredential?.(new ProviderFailure(reason.code==='TIMEOUT' ? 'TIMEOUT' : 'CANCELLED'));
-      rejectPreview?.(new ProviderFailure(reason.code==='TIMEOUT' ? 'TIMEOUT' : 'CANCELLED'));
-    }
-    operation.finish(result);
-    // Logical retirement is complete; physical abort joins the shared ledger.
-    this.enqueueRetirement({kind:'evidence',revision:operation.revision,owner:operation.abort,
-      attempted:false,run:()=>operation.abort.abort()});
+    this.scopedChat.revoke(operation, code);
   }
   private async pump(): Promise<void> {
     if (

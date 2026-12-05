@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { SearchController } from '../plugin/src/search/controller';
+import type { ActiveScopedRetrieval } from '../plugin/src/search/retained-chat-contracts';
 import type { ChatScopeLease } from '../plugin/src/standalone/engine';
 import { hash, type SearchRequest, type SearchResponse } from '../plugin/src/standalone/contracts';
 
@@ -74,16 +75,27 @@ test('scoped reservation fences reentrant configuration and stale cancellation o
     probe = true;
     const first = controller.startScopedChatRetrieval(selector, request);
     assert.deepEqual(await nested[0]?.result, { apiVersion: 1, ok: false, error: 'BUSY' });
+    const internal = controller as unknown as { readonly scopedRetrieval?: ActiveScopedRetrieval };
+    const exact = internal.scopedRetrieval!;
+    const seen: boolean[] = [];
+    exact.abort.signal.addEventListener('abort', () => {
+      seen.push(exact.retired, internal.scopedRetrieval === exact);
+    });
     first.cancel();
+    assert.deepEqual(seen, [true, true]);
     assert.deepEqual(await first.result, { apiVersion: 1, ok: false, error: 'CANCELLED' });
     const blocked = controller.startScopedChatRetrieval(selector, request);
     assert.deepEqual(await blocked.result, { apiVersion: 1, ok: false, error: 'BUSY' });
+    assert.equal(internal.scopedRetrieval, exact);
     resolveFirst(lease);
     await new Promise<void>((resolve) => setImmediate(resolve));
     probe = true;
     const successor = controller.startScopedChatRetrieval(selector, request);
+    const successorOwner = internal.scopedRetrieval;
+    assert.ok(successorOwner && successorOwner !== exact);
     first.cancel();
     blocked.cancel();
+    assert.equal(internal.scopedRetrieval, successorOwner);
     assert.deepEqual(await nested[1]?.result, { apiVersion: 1, ok: false, error: 'BUSY' });
     assert.equal((await successor.result).ok, true);
     assert.equal(signals.length, 2);
