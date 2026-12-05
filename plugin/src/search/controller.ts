@@ -354,29 +354,15 @@ export class SearchController {
   private observeSourceScope(): boolean {
     return this.source.scopeCurrent();
   }
-  // Only Graph/scoped revocation enqueues role-less evidence with an exact
-  // abort owner. A completed failed attempt retains its pin and all physical
-  // claims, but does not itself invalidate the current immutable Basic read.
-  private independentBasicPin(item: RetirementPinState): boolean {
-    return item.kind === 'evidence' && !item.role && !!item.owner && item.attempted && !!item.failed && !item.running;
+  private get explicitRetirementPending(): boolean {
+    return this.sourceRetirementPending || this.retirement.pending();
   }
-  private retirementPending(forBasic = false): boolean {
-    return (
-      this.sourceRetirementPending ||
-      this.retirement.some(
-        (item) =>
-          item.kind !== 'source' &&
-          !item.role &&
-          (item.failed || !this.retirement.running) &&
-          (!forBasic || !this.independentBasicPin(item)),
-      )
-    );
+  private get basicRetirementPending(): boolean {
+    return this.sourceRetirementPending || this.retirement.pending(true);
   }
-  private get explicitRetirementPending(): boolean { return this.retirementPending(); }
-  private get basicRetirementPending(): boolean { return this.retirementPending(true); }
   // Shared-wave origin determines explicit recovery, not failure domain.
   private get sharedOptionalRetirementPending(): boolean {
-    return this.retirement.some((item) => item.kind === 'evidence' && !!item.role && !!item.failed);
+    return this.retirement.sharedOptionalPending;
   }
   private get sharedAuthorityFault(): boolean {
     return this.retirement.sharedHookFault || this.explicitRetirementPending;
@@ -778,57 +764,27 @@ export class SearchController {
     return this.retirement.enqueue(obligation);
   }
   private drainRetirements(): void {
-    if (!this.retirement.startDrain()) return;
-    const sourceRunningAtEntry = this.retirement.sourceRunning;
-    try {
-      // Each concrete obligation is attempted at most once per bounded wave.
-      // Nested work may join it, but cannot recursively retry a failure.
-      let sourceAttempts = 0, concreteAttempts = 0;
-      // Preserve the source-wave budget, while reserving attempts for every
-      // concrete owner, including one terminal retry of previously failed
-      // owners. A running owner is never retried by nested disposal.
-      // A shared drain closes concrete admission. Its entry set contains all
-      // existing owners, including not-yet-enqueued slots; nested transfers
-      // cannot grow it. Allow one initial attempt and one terminal retry.
-      const concreteBudget = 2 * Math.max(MAX_CONCRETE_RETIREMENT_OWNERS,this.concreteOwners().size);
-      for (let count = 0; count < MAX_SOURCE_RETIREMENT_OBLIGATIONS + concreteBudget; count++) {
-        if (this.disposed && !this.terminalRetired) break;
-        const next = this.retirement.executeNext(
-          MAX_SOURCE_RETIREMENT_OBLIGATIONS,
-          sourceAttempts,
-          concreteAttempts,
-          concreteBudget,
-          (obligation) => {
-            if (obligation.kind === 'source') {
-              sourceAttempts++;
-              return !this.disposed;
-            }
-            concreteAttempts++;
-            return true;
-          },
-        );
-        if (!next) break;
-        const obligation = next.pin;
-        if (next.succeeded === false) this.reportRetirementFailure(obligation);
-        // A role cancellation that joined this wave needs its evidence
-        // notification even when the caller returned before physical abort.
-        if (obligation.kind === 'role' && !this.disposed) this.emitEvidence();
-      }
-    } finally {
-      this.retirement.finishDrain(sourceRunningAtEntry);
-      // A nested source event may promote an ordinary drain. Restore only
-      // the outer source owner's state; never clear its active barrier.
-      this.releaseRetiredScopedRetrieval();
-      if (
-        !this.disposed &&
-        !this.publication.sharedResetDepth &&
-        !this.retirement.sourceRunning &&
-        this.explicitRetirementPending &&
-        !this.sharedPublicationPending()
-      )
-        this.reserveRetirementPublication();
-      this.completeRetirementPublication();
-    }
+    this.retirement.drainWave({
+      sourceBudget: MAX_SOURCE_RETIREMENT_OBLIGATIONS,
+      concreteOwnerLimit: MAX_CONCRETE_RETIREMENT_OWNERS,
+      concreteOwnerCount: () => this.concreteOwners().size,
+      disposed: () => this.disposed,
+      terminalRetired: () => this.terminalRetired,
+      reportFailure: (pin) => this.reportRetirementFailure(pin),
+      notifyRole: () => this.emitEvidence(),
+      settled: () => {
+        this.releaseRetiredScopedRetrieval();
+        if (
+          !this.disposed &&
+          !this.publication.sharedResetDepth &&
+          !this.retirement.sourceRunning &&
+          this.explicitRetirementPending &&
+          !this.sharedPublicationPending()
+        )
+          this.reserveRetirementPublication();
+        this.completeRetirementPublication();
+      },
+    });
   }
   private transitionSourceRetirement(retry: boolean): void {
     if (this.disposed || this.retirement.running || this.retirement.sourceRunning) return;
@@ -845,7 +801,11 @@ export class SearchController {
       else this.completeRetirementPublication();
     }
   }
-  private resetSharedState(state: UiState, reserve?: (revision: number) => void, invalidateHistory = false): number {
+  private resetSharedState(
+    state: UiState,
+    reserve?: (revision: number) => void,
+    invalidateHistory = false,
+  ): number {
     const revision = this.basic.reset(failure('SUPERSEDED'));
     this.publication.beginReset();
     try {
@@ -855,7 +815,10 @@ export class SearchController {
       // Ordinary Basic Search is not a chat authority transition.  Source,
       // runtime, provider or host revocation must clear history before any
       // cancellation callback can reenter.
-      if (invalidateHistory) {this.clearAllRetainedHistory();this.revokeLocalPolicyPreview();}
+      if (invalidateHistory) {
+        this.clearAllRetainedHistory();
+        this.revokeLocalPolicyPreview();
+      }
       this.state = state;
       this.revokeGraphOperation();
       reserve?.(revision);
@@ -864,8 +827,7 @@ export class SearchController {
       if (
         !this.disposed &&
         !this.retirement.running &&
-        (this.retirement.some((item) => !item.role && !this.independentBasicPin(item)) ||
-          this.retirement.overflow)
+        (this.retirement.blockingBasicPins || this.retirement.overflow)
       )
         this.failRetirement();
       return revision;
@@ -1990,7 +1952,10 @@ export class SearchController {
       this.message('NAVIGATION_REJECTED');return failure('NAVIGATION_REJECTED');
     }
   }
-  control(action: 'pause' | 'cancel' | 'resume' | 'rebuild', retireHost?: RetirementTarget): ApiResult<{ cancelled: boolean | null }> {
+  control(
+    action: 'pause' | 'cancel' | 'resume' | 'rebuild',
+    retireHost?: RetirementTarget,
+  ): ApiResult<{ cancelled: boolean | null }> {
     if (this.disposed) return failure('DISABLED');
     if (
       this.publication.sharedResetDepth ||
@@ -1998,7 +1963,42 @@ export class SearchController {
       this.publication.revokingSharedAuthority
     )
       return failure('SUPERSEDED');
-    if (this.explicitRetirementPending || (action === 'rebuild' && this.sharedOptionalRetirementPending)) {
+    const recovery = this.recoverControlRetirement(action);
+    if (recovery) return failure(recovery);
+    if (this.runtimeSettingsChanging) return failure('SUPERSEDED');
+    if (!this.enabled || !this.engine) return failure('DISABLED');
+    if (this.sharedAuthorityFault && this.publication.pendingHostRetirement && this.notifying)
+      return failure('INTERNAL_FAILURE');
+    const engine = this.engine,
+      revision = this.revision + 1;
+    try {
+      this.invalidateState(true, false, retireHost, true);
+    } catch {
+      return failure('INTERNAL_FAILURE');
+    }
+    // The initial shared invalidation is synchronous. Do not execute a stale
+    // control command after an observer supersedes its revision or detaches.
+    if (!this.controlCurrent(engine, revision)) return failure('SUPERSEDED');
+    if (this.sharedAuthorityFault) return failure('INTERNAL_FAILURE');
+    try {
+      const pause = action === 'pause' || action === 'cancel';
+      const cancelled = pause ? engine.cancel() : (engine[action](), null);
+      if (!this.controlCurrent(engine, revision)) return failure('SUPERSEDED');
+      this.paused = pause;
+      this.emit();
+      if (!this.controlCurrent(engine, revision)) return failure('SUPERSEDED');
+      return { apiVersion: 1, ok: true, value: { cancelled } };
+    } catch {
+      return failure('INTERNAL_FAILURE');
+    }
+  }
+  private recoverControlRetirement(
+    action: 'pause' | 'cancel' | 'resume' | 'rebuild',
+  ): string | undefined {
+    if (
+      this.explicitRetirementPending ||
+      (action === 'rebuild' && this.sharedOptionalRetirementPending)
+    ) {
       // Rebuild is the explicit source-freshness recovery action; ordinary
       // search, settings changes and observer publication cannot retry it.
       if (
@@ -2009,32 +2009,17 @@ export class SearchController {
         this.source.hasDrainFailure ||
         this.retirement.overflow
       )
-        return failure('INTERNAL_FAILURE');
+        return 'INTERNAL_FAILURE';
       const revision = this.revision + 1;
       this.transitionSourceRetirement(true);
-      if (this.disposed || this.revision !== revision) return failure('SUPERSEDED');
-      if (this.sharedAuthorityFault || this.sharedOptionalRetirementPending) return failure('INTERNAL_FAILURE');
+      if (this.disposed || this.revision !== revision) return 'SUPERSEDED';
+      if (this.sharedAuthorityFault || this.sharedOptionalRetirementPending)
+        return 'INTERNAL_FAILURE';
     }
-    if (this.runtimeSettingsChanging) return failure('SUPERSEDED');
-    if (!this.enabled || !this.engine) return failure('DISABLED');
-    if (this.sharedAuthorityFault && this.publication.pendingHostRetirement && this.notifying)
-      return failure('INTERNAL_FAILURE');
-    const engine = this.engine, revision = this.revision + 1;
-    try { this.invalidateState(true, false, retireHost, true); }
-    catch { return failure('INTERNAL_FAILURE'); }
-    // The initial shared invalidation is synchronous. Do not execute a stale
-    // control command after an observer supersedes its revision or detaches.
-    if (this.disposed || this.revision !== revision || this.engine !== engine) return failure('SUPERSEDED');
-    if (this.sharedAuthorityFault) return failure('INTERNAL_FAILURE');
-    try {
-      const pause = action === 'pause' || action === 'cancel';
-      const cancelled = pause ? engine.cancel() : (engine[action](), null);
-      if (this.disposed || this.revision !== revision || this.engine !== engine) return failure('SUPERSEDED');
-      this.paused = pause;
-      this.emit();
-      if (this.disposed || this.revision !== revision || this.engine !== engine) return failure('SUPERSEDED');
-      return { apiVersion: 1, ok: true, value: { cancelled } };
-    } catch { return failure('INTERNAL_FAILURE'); }
+    return undefined;
+  }
+  private controlCurrent(engine: Engine, revision: number): boolean {
+    return !this.disposed && this.revision === revision && this.engine === engine;
   }
   /** Commit the terminal snapshot without calling host teardown or observers.
    * The plugin seals all sibling authorities before any cancellation callback. */

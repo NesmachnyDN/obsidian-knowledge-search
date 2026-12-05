@@ -20,6 +20,30 @@ type LedgerPin<Role extends string> = RetirementPin<Role> & {
   inspection: RetirementPinInspection<Role>;
 };
 
+type RetirementWavePort<Role extends string> = Readonly<{
+  sourceBudget: number;
+  concreteOwnerLimit: number;
+  concreteOwnerCount(): number;
+  disposed(): boolean;
+  terminalRetired(): boolean;
+  reportFailure(pin: RetirementPinInspection<Role>): void;
+  notifyRole(): void;
+  settled(): void;
+}>;
+
+// A failed detached Graph/scoped pin retains physical ownership, but does not
+// itself invalidate the current immutable Basic read.
+function independentBasicPin(item: RetirementPinInspection): boolean {
+  return (
+    item.kind === 'evidence' &&
+    !item.role &&
+    !!item.owner &&
+    item.attempted &&
+    !!item.failed &&
+    !item.running
+  );
+}
+
 /**
  * Controller-local transaction ledger for retirement pins. It owns mutation of
  * pin membership, attempts, terminal retry preparation and the two drain-wave
@@ -108,6 +132,24 @@ export class RetirementPinLedger<Role extends string = string> {
   some(predicate: (pin: RetirementPinInspection<Role>) => boolean): boolean {
     return this.pins.some((pin) => predicate(pin.inspection));
   }
+  pending(forBasic = false): boolean {
+    return this.some(
+      (item) =>
+        item.kind !== 'source' &&
+        !item.role &&
+        (item.failed || !this.running) &&
+        (!forBasic || !independentBasicPin(item)),
+    );
+  }
+
+  get sharedOptionalPending(): boolean {
+    return this.some((item) => item.kind === 'evidence' && !!item.role && !!item.failed);
+  }
+
+  get blockingBasicPins(): boolean {
+    return this.some((item) => !item.role && !independentBasicPin(item));
+  }
+
   find(
     predicate: (pin: RetirementPinInspection<Role>) => boolean,
   ): RetirementPinInspection<Role> | undefined {
@@ -156,6 +198,46 @@ export class RetirementPinLedger<Role extends string = string> {
     if (!prepare(pin.inspection)) return { pin: pin.inspection };
     return { pin: pin.inspection, succeeded: this.#execute(pin) };
   }
+  /** The existing ledger owns the bounded synchronous wave and its markers.
+   * Reentrant calls join the active wave; publication occurs only after its cut. */
+  drainWave(host: RetirementWavePort<Role>): void {
+    if (!this.startDrain()) return;
+    const sourceRunningAtEntry = this.sourceRunning;
+    try {
+      this.executeWave(host);
+    } finally {
+      this.finishDrain(sourceRunningAtEntry);
+      host.settled();
+    }
+  }
+
+  private executeWave(host: RetirementWavePort<Role>): void {
+    let sourceAttempts = 0,
+      concreteAttempts = 0;
+    // The closed entry owner set allows one initial attempt and one terminal retry.
+    const concreteBudget = 2 * Math.max(host.concreteOwnerLimit, host.concreteOwnerCount());
+    for (let count = 0; count < host.sourceBudget + concreteBudget; count++) {
+      if (host.disposed() && !host.terminalRetired()) break;
+      const next = this.executeNext(
+        host.sourceBudget,
+        sourceAttempts,
+        concreteAttempts,
+        concreteBudget,
+        (obligation) => {
+          if (obligation.kind === 'source') {
+            sourceAttempts++;
+            return !host.disposed();
+          }
+          concreteAttempts++;
+          return true;
+        },
+      );
+      if (!next) break;
+      if (next.succeeded === false) host.reportFailure(next.pin);
+      if (next.pin.kind === 'role' && !host.disposed()) host.notifyRole();
+    }
+  }
+
   executeRole(role: Role): { pin: RetirementPinInspection<Role>; succeeded: boolean } | undefined {
     const pin = this.pins.find((item) => item.role === role);
     if (!pin) return undefined;

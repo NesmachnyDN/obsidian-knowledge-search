@@ -77,3 +77,73 @@ test('GC-01(b): source overflow is latched without discarding an existing pin', 
   assert.equal(ledger.obligations[0]?.kind, pin.kind);
   assert.equal(ledger.obligations[0]?.revision, pin.revision);
 });
+
+test('bounded retirement wave joins nested drains, restores source promotion and retries only eligible terminal pins', () => {
+  const ledger = new RetirementPinLedger();
+  const events: string[] = [];
+  const first = new AbortController();
+  const terminalOwner = new AbortController();
+  let disposed = false;
+  let terminal = false;
+  let attempts = 0;
+  const host = {
+    sourceBudget: 1,
+    concreteOwnerLimit: 2,
+    concreteOwnerCount: () => ledger.ownerPins().length,
+    disposed: () => disposed,
+    terminalRetired: () => terminal,
+    reportFailure: (pin: Readonly<Omit<RetirementPin, 'run'>>) => {
+      assert.equal(pin.owner, first);
+      assert.equal(ledger.pending(), true);
+      assert.equal(ledger.pending(true), false);
+      assert.equal(ledger.blockingBasicPins, true);
+      events.push('failed');
+    },
+    notifyRole: () => assert.fail('no role pin'),
+    settled: () => {
+      assert.equal(ledger.running, false);
+      assert.equal(ledger.sourceRunning, false);
+      events.push('settled');
+    },
+  };
+  ledger.enqueue({
+    kind: 'source',
+    revision: 1,
+    attempted: false,
+    run: () => {
+      events.push('source');
+      assert.equal(ledger.startSourceDrain(), true);
+      ledger.drainWave(host);
+      assert.equal(ledger.running, true);
+    },
+  });
+  ledger.enqueue({
+    kind: 'evidence',
+    revision: 1,
+    owner: first,
+    attempted: false,
+    run: () => {
+      events.push('first:' + ++attempts);
+      if (attempts === 1) throw Error('synthetic failure');
+      first.abort();
+    },
+  });
+  ledger.enqueue({
+    kind: 'evidence',
+    revision: 1,
+    owner: terminalOwner,
+    attempted: false,
+    run: () => {
+      events.push('terminal');
+      disposed = terminal = true;
+      ledger.prepareTerminal();
+      ledger.drainWave(host);
+      terminalOwner.abort();
+    },
+  });
+  ledger.drainWave(host);
+  assert.deepEqual(events, ['source', 'first:1', 'failed', 'terminal', 'first:2', 'settled']);
+  assert.equal(first.signal.aborted, true);
+  assert.equal(terminalOwner.signal.aborted, true);
+  assert.deepEqual(ledger.obligations, []);
+});
