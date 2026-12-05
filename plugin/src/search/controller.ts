@@ -1,3 +1,9 @@
+import {
+  ControllerRetirementExecutor,
+  MAX_SOURCE_RETIREMENT_OBLIGATIONS,
+} from './controller-retirement-executor';
+import { SharedRetirementTransaction } from './shared-retirement-transaction';
+import { SourceRetirementWorkflow } from './source-retirement-workflow';
 import { BasicSearchWorkflow } from './basic-search-workflow';
 import { GraphPresentationWorkflow, type GraphAdmission } from './graph-presentation-workflow';
 import { RetainedSessionWorkflow } from './retained-session-workflow';
@@ -60,7 +66,6 @@ import {
 } from './retirement-ledger';
 import {
   RetirementPublication,
-  RetirementPublicationUnavailable,
   type RetirementTarget,
 } from './retirement-publication';
 import { OptionalEvidencePreviewOwner } from './optional-evidence-preview-owner';
@@ -86,13 +91,6 @@ import { parseSearch } from './search-input';
 export { parseSearch, propertyInput } from './search-input';
 type RetirementObligation = RetirementPin<EvidenceRole>;
 type RetirementPinState = RetirementPinInspection<EvidenceRole>;
-// One shared controller owns admission; obligations do not confer authority.
-// A bounded overflow is terminal-only: never silently discard freshness work.
-const MAX_SOURCE_RETIREMENT_OBLIGATIONS = 4096;
-// An admission budget, not a guessed maximum of reachable slot combinations.
-// Count distinct concrete owners in existing slots and retirement pins before
-// admitting a new one. Source events never consume concrete reservations.
-const MAX_CONCRETE_RETIREMENT_OWNERS = 8;
 export type { SourceRevisionSeal } from './source-authority';
 import {
   type EvidenceRole,
@@ -130,8 +128,12 @@ export class SearchController {
   private enabled = true;
   private paused = false;
   private error: string | null = null;
-  private disposed = false;
-  private terminalRetired = false;
+  private get disposed(): boolean {
+    return this.sharedRetirement.disposed;
+  }
+  private get terminalRetired(): boolean {
+    return this.sharedRetirement.terminalRetired;
+  }
   private readonly basic = new BasicRequestOwner();
   private readonly basicSearch = new BasicSearchWorkflow(this.basic, {
     admit: () => this.admitBasicSearch(),
@@ -413,7 +415,9 @@ export class SearchController {
   private get notifying(): boolean {
     return this.observers.notifying;
   }
-  private runtimeSettingsChanging = false;
+  private get runtimeSettingsChanging(): boolean {
+    return this.sharedRetirement.runtimeSettingsChanging;
+  }
   private readonly retirement = new RetirementPinLedger<EvidenceRole>();
   /** One shared synchronous owner retains the host callback and publication cut. */
   private readonly publication = new RetirementPublication({
@@ -473,6 +477,69 @@ export class SearchController {
     },
     MAX_SOURCE_RETIREMENT_OBLIGATIONS,
   );
+  private readonly retirementExecutor = new ControllerRetirementExecutor(this.retirement, {
+    collectConcreteOwners: (owners) => {
+      this.graph.addCurrentAbortOwner(owners);
+      for (const owner of [
+        this.scopedRetrieval?.abort,
+        this.localPolicyPreview?.abort,
+        this.generationPolicyPreparation?.abort,
+        this.prepared.generation?.policyAbort,
+        this.prepared.reranking?.policyAbort,
+      ])
+        if (owner) owners.add(owner);
+      this.activeEvidence.addAbortOwners(owners);
+    },
+    disposed: () => this.disposed,
+    terminalRetired: () => this.terminalRetired,
+    notifying: () => this.notifying,
+    revokingSharedAuthority: () => this.publication.revokingSharedAuthority,
+    markOverflow: () => this.source.markOverflow(),
+    notifyRole: () => this.emitEvidence(),
+    settled: () => this.sharedRetirement.afterWave(),
+    completePublication: () => this.publication.complete(),
+  });
+  private readonly sharedRetirement = new SharedRetirementTransaction(
+    this.basic,
+    this.source,
+    this.retirement,
+    this.publication,
+    {
+      deliveringLifecycle: () => this.deliveringLifecycle,
+      hasLifecyclePending: () => this.observers.hasLifecyclePending,
+      notifying: () => this.notifying,
+      clearHistory: () => this.clearAllRetainedHistory(),
+      revokeLocalPreview: () => this.revokeLocalPolicyPreview(),
+      publishState: (state) => {
+        this.state = state;
+      },
+      revokeGraph: () => this.graphPresentation.revokeGraphOperation(),
+      revokeScoped: () => this.revokeScopedRetrieval(),
+      cutEvidence: () => this.evidenceRevocation.cutShared(),
+      drain: () => this.drainRetirements(),
+      releaseRetiredScoped: () => this.releaseRetiredScopedRetrieval(),
+      revokeProfile: () => this.rerankProfiles.revoke(),
+      clearSessions: () => this.retainedSessions.clear(),
+      sealCredential: () => this.generationCredential.seal(),
+      detachEngine: () => {
+        this.engine = undefined;
+      },
+      clearPreviews: () => {
+        this.evidencePreviews.clear('reranking', false, true);
+        this.evidencePreviews.clear('generation', false, true);
+      },
+      clearEvidenceObservers: () => this.observers.clearEvidence(),
+    },
+  );
+  private readonly sourceRetirement = new SourceRetirementWorkflow(
+    this.source,
+    this.retirement,
+    this.sharedRetirement,
+    this.publication,
+    this.retirementExecutor,
+    () => this.revision,
+    () => this.notifying,
+  );
   /** One local preview owner; the engine retains the existing physical parser slot. */
   private get localPolicyPreview() {
     return this.optionalPolicyOperations.currentLocalPreview();
@@ -482,9 +549,6 @@ export class SearchController {
   trackSourceDrain(work:Promise<void>):void {
     this.source.trackDrain(work);
   }
-  private get sourceRetirementPending(): boolean {
-    return this.source.retirementPending;
-  }
   private get sourceRevision(): number {
     return this.source.currentRevision;
   }
@@ -492,20 +556,16 @@ export class SearchController {
     return this.source.scopeCurrent();
   }
   private get explicitRetirementPending(): boolean {
-    return this.sourceRetirementPending || this.retirement.pending();
+    return this.sharedRetirement.explicitRetirementPending;
   }
   private get basicRetirementPending(): boolean {
-    return this.sourceRetirementPending || this.retirement.pending(true);
-  }
-  // Shared-wave origin determines explicit recovery, not failure domain.
-  private get sharedOptionalRetirementPending(): boolean {
-    return this.retirement.sharedOptionalPending;
+    return this.sharedRetirement.basicRetirementPending;
   }
   private get sharedAuthorityFault(): boolean {
-    return this.retirement.sharedHookFault || this.explicitRetirementPending;
+    return this.sharedRetirement.sharedAuthorityFault;
   }
   private get basicAuthorityFault(): boolean {
-    return this.retirement.sharedHookFault || this.basicRetirementPending;
+    return this.sharedRetirement.basicAuthorityFault;
   }
   /** Runtime application cannot hand over source owners while concrete
    * retirement work remains unresolved. Generic hook recovery is separate. */
@@ -597,12 +657,6 @@ export class SearchController {
     if(!this.localPolicyPreview)return;
     this.revokeLocalPolicyPreview();
     this.drainRetirements();
-  }
-  private advanceSourceAuthority():number {
-    return this.source.advance();
-  }
-  private markRetirementOverflow():void {
-    this.source.markOverflow();
   }
   private get deliveringLifecycle(): boolean {
     return this.observers.deliveringLifecycleNotification;
@@ -736,45 +790,19 @@ export class SearchController {
     this.observers.queueLifecycle();
   }
   private terminalRetirementBusy(): boolean {
-    return (
-      this.publication.sharedResetDepth > 0 ||
-      this.retirement.running ||
-      this.retirement.sourceRunning ||
-      this.retirement.some((item) => !!item.running)
-    );
+    return this.sharedRetirement.terminalRetirementBusy();
   }
   private sharedPublicationPending(): boolean {
     return this.publication.pending;
   }
   private terminalPublicationBlocked(): boolean {
-    return (
-      this.disposed &&
-      (!this.terminalRetired || !this.publication.hookOwned || this.terminalRetirementBusy())
-    );
+    return this.sharedRetirement.terminalPublicationBlocked();
   }
-  /** Reserve publication without executing callbacks. Every deferred shared
-   * transition owns the same hook reservation, including ordinary resets. */
   private reserveRetirementPublication(): void {
     this.publication.reserve();
   }
   private emit(final = false, retireHost?: RetirementTarget, requireRetirement = false): void {
-    if (this.disposed && !final) return;
-    if (!this.disposed && this.basicRetirementPending && !this.retirement.running && !this.retirement.sourceRunning)
-      this.failRetirement();
-    try {
-      this.publication.request(retireHost, requireRetirement);
-    } catch (error) {
-      if (error instanceof RetirementPublicationUnavailable)
-        throw new StandaloneError('INTERNAL_FAILURE');
-      throw error;
-    }
-  }
-  /** Single synchronous completion boundary. A reservation is consumed by
-   * its hook, never by an observer or a caller-specific source-promotion bit.
-   * Role-local retirement can independently notify; terminal delivery waits
-   * for every running concrete owner. A logical seal alone cannot publish. */
-  private completeRetirementPublication(retireHost?: RetirementTarget, requireRetirement = false): void {
-    this.publication.complete(retireHost, requireRetirement);
+    this.sharedRetirement.emit(final, retireHost, requireRetirement);
   }
   /** Host admission stays closed through shared revocation and lifecycle delivery,
    * never through independent evidence-only notifications. */
@@ -796,203 +824,65 @@ export class SearchController {
     );
   }
   private sharedRetirementTransition(fault = this.sharedAuthorityFault): boolean {
-    return (
-      this.disposed ||
-      fault ||
-      this.publication.sharedResetDepth > 0 ||
-      this.publication.revokingSharedAuthority ||
-      this.deliveringLifecycle ||
-      this.observers.hasLifecyclePending
-    );
+    return this.sharedRetirement.sharedRetirementTransition(fault);
   }
   sharedAuthorityTransition(): boolean {
-    return this.runtimeSettingsChanging || this.retirement.running || this.sharedRetirementTransition();
+    return this.sharedRetirement.sharedAuthorityTransition();
   }
-  /** Only the ordinary lexical result route may ignore a detached optional pin. */
   basicNavigationTransition(): boolean {
-    return this.runtimeSettingsChanging || this.retirement.running || this.sharedRetirementTransition(this.basicAuthorityFault);
+    return this.sharedRetirement.basicNavigationTransition();
   }
-  /** Fence admission before observers or persistence can yield. Failed retirement
-   * remains latched independently of the settings transaction's lifetime. */
-  beginRuntimeSettingsChange(retire: RetirementTarget | undefined, revokeRerankProfile: boolean): void {
-    if (
-      this.disposed ||
-      this.explicitRetirementPending ||
-      this.retirement.running ||
-      this.publication.revokingSharedAuthority ||
-      (this.sharedAuthorityFault && this.notifying)
-    )
-      throw new StandaloneError('INTERNAL_FAILURE');
-    this.runtimeSettingsChanging = true;
-    this.advanceSourceAuthority();
-    this.resetSharedState({phase:'idle',message:'Results cleared; search to verify current sources.',response:null},undefined,true);
-    if (this.disposed) return;
-    if (revokeRerankProfile) this.rerankProfiles.revoke();
-    this.emit(false, retire, true);
-    if (this.explicitRetirementPending) throw new StandaloneError('INTERNAL_FAILURE');
+  beginRuntimeSettingsChange(
+    retire: RetirementTarget | undefined,
+    revokeRerankProfile: boolean,
+  ): void {
+    this.sharedRetirement.beginRuntimeSettingsChange(retire, revokeRerankProfile);
   }
-  endRuntimeSettingsChange(): void { this.runtimeSettingsChanging = false; }
-  invalidate(): void { if (!this.disposed) this.invalidateState(true); }
-  /** Source-event retirement can itself synchronously call abort listeners.
-   * Run it only after the same logical shared reset as lexical search. */
+  endRuntimeSettingsChange(): void {
+    this.sharedRetirement.endRuntimeSettingsChange();
+  }
+  invalidate(): void {
+    this.sharedRetirement.invalidate();
+  }
   invalidateSource(obligations: readonly (() => void)[]): void {
-    if (this.disposed) return;
-    const revision = this.advanceSourceAuthority();
-    for (const run of obligations) {
-      // Capacity cannot recover before this synchronous enqueue completes.
-      // Overflow is already latched; do not scan the full ledger again for
-      // every remaining source callback in an oversized batch.
-      if (!this.enqueueRetirement({kind:'source',revision,run,attempted:false})) break;
-    }
-    // Nested source work joins the running wave. If the wave belongs to an
-    // ordinary shared reset, revoke any lexical reservation made in its callbacks.
-    if (this.retirement.sourceRunning) return;
-    if (this.retirement.running) {
-      // Promote the existing wave to source retirement even if there is no
-      // concrete obligation. Its outer drain owns release of this barrier.
-      this.retirement.startSourceDrain();
-      this.resetSharedState({phase:'idle',message:'Results cleared; search to verify current sources.',response:null},undefined,true);
-      if (!this.disposed) this.reserveRetirementPublication();
-      return;
-    }
-    this.transitionSourceRetirement(false);
+    this.sourceRetirement.invalidateSource(obligations);
   }
-  /** Derive the reservation set from the existing slots and ledger. No
-   * parallel lifetime registry: an owner transferred to a detached pin is
-   * still counted, and a slot alias or a prepared policy owner counts once. */
+  /** Existing focused owner-count probes observe the exact derived set. */
   private concreteOwners(): Set<AbortController> {
-    const owners = new Set<AbortController>();
-    this.graph.addCurrentAbortOwner(owners);
-    for (const owner of [
-      this.scopedRetrieval?.abort,
-      this.localPolicyPreview?.abort,
-      this.generationPolicyPreparation?.abort,
-      this.prepared.generation?.policyAbort,
-      this.prepared.reranking?.policyAbort,
-    ])
-      if (owner) owners.add(owner);
-    this.activeEvidence.addAbortOwners(owners);
-    for (const owner of this.retirement.ownerPins()) owners.add(owner);
-    return owners;
+    return this.retirementExecutor.concreteOwners();
   }
   private concreteAdmissionAvailable(candidate?: AbortController): boolean {
-    const owners = this.concreteOwners();
-    return !this.disposed && !this.retirement.overflow &&
-      (owners.size < MAX_CONCRETE_RETIREMENT_OWNERS ||
-        owners.size === MAX_CONCRETE_RETIREMENT_OWNERS && !!candidate && owners.has(candidate));
+    return this.retirementExecutor.concreteAdmissionAvailable(candidate);
   }
   private enqueueRetirement(obligation: RetirementObligation): boolean {
-    if (!this.retirement.acceptsOwner(obligation.owner)) return false;
-    if (
-      obligation.kind === 'source' &&
-      this.retirement.sourceCapacityReached(MAX_SOURCE_RETIREMENT_OBLIGATIONS)
-    ) {
-      this.markRetirementOverflow();
-      return false;
-    }
-    if (obligation.kind !== 'source') {
-      // Admission reserves the concrete owner before callbacks. Even an
-      // inconsistent internal transfer must never discard an owned abort:
-      // latch terminal-only overflow and retain the already owned obligation.
-      const owners = this.concreteOwners();
-      if (obligation.owner) owners.add(obligation.owner);
-      if (owners.size > MAX_CONCRETE_RETIREMENT_OWNERS) this.markRetirementOverflow();
-    }
-    return this.retirement.enqueue(obligation);
+    return this.retirementExecutor.enqueueRetirement(obligation);
   }
   private drainRetirements(): void {
-    this.retirement.drainWave({
-      sourceBudget: MAX_SOURCE_RETIREMENT_OBLIGATIONS,
-      concreteOwnerLimit: MAX_CONCRETE_RETIREMENT_OWNERS,
-      concreteOwnerCount: () => this.concreteOwners().size,
-      disposed: () => this.disposed,
-      terminalRetired: () => this.terminalRetired,
-      reportFailure: (pin) => this.reportRetirementFailure(pin),
-      notifyRole: () => this.emitEvidence(),
-      settled: () => {
-        this.releaseRetiredScopedRetrieval();
-        if (
-          !this.disposed &&
-          !this.publication.sharedResetDepth &&
-          !this.retirement.sourceRunning &&
-          this.explicitRetirementPending &&
-          !this.sharedPublicationPending()
-        )
-          this.reserveRetirementPublication();
-        this.completeRetirementPublication();
-      },
-    });
-  }
-  private transitionSourceRetirement(retry: boolean): void {
-    if (this.disposed || this.retirement.running || this.retirement.sourceRunning) return;
-    // An evidence-only recovery can enter the source retirement barrier
-    // without an earlier source event. Seal before that temporary loss.
-    if(retry&&!this.sourceRetirementPending)this.advanceSourceAuthority();
-    if (!this.retirement.startSourceDrain()) return;
-    try {
-      if (retry) this.retirement.retryNonRunningNonRole();
-      this.resetSharedState({phase:'idle',message:'Results cleared; search to verify current sources.',response:null},undefined,true);
-    } finally {
-      this.retirement.finishSourceDrain();
-      if (!this.disposed) this.emit();
-      else this.completeRetirementPublication();
-    }
+    this.retirementExecutor.drainRetirements();
   }
   private resetSharedState(
     state: UiState,
     reserve?: (revision: number) => void,
     invalidateHistory = false,
   ): number {
-    const revision = this.basic.reset(failure('SUPERSEDED'));
-    this.publication.beginReset();
-    try {
-      // Commit ownership and reserve the new job before synchronous abort
-      // callbacks. A nested reset or terminal seal can then settle that job,
-      // never be overwritten by the interrupted caller, and own publication.
-      // Ordinary Basic Search is not a chat authority transition.  Source,
-      // runtime, provider or host revocation must clear history before any
-      // cancellation callback can reenter.
-      if (invalidateHistory) {
-        this.clearAllRetainedHistory();
-        this.revokeLocalPolicyPreview();
-      }
-      this.state = state;
-      this.graphPresentation.revokeGraphOperation();
-      reserve?.(revision);
-      this.revokeScopedRetrieval();
-      this.revokeEvidence();
-      if (
-        !this.disposed &&
-        !this.retirement.running &&
-        (this.retirement.blockingBasicPins || this.retirement.overflow)
-      )
-        this.failRetirement();
-      return revision;
-    } finally {
-      this.publication.endReset();
-      // A nested search may already have published, but dispatch must wait
-      // for the outermost abort wave to finish.
-      // Only a superseding transition owns a deferred reservation here.
-      // The surviving caller still owns its ordinary explicit publication.
-      if (this.revision !== revision) this.completeRetirementPublication();
-    }
+    return this.sharedRetirement.resetSharedState(state, reserve, invalidateHistory);
   }
   private failRetirement(): void {
-    this.basic.rejectPending(failure('INTERNAL_FAILURE'));
-    this.state = {phase:'error',message:'INTERNAL_FAILURE',response:null};
+    this.sharedRetirement.failRetirement();
   }
   private ownsRevision(revision: number): boolean {
-    return !this.disposed && this.revision === revision;
+    return this.sharedRetirement.ownsRevision(revision);
   }
-  private invalidateState(invalidateHistory = false, final = false, retireHost?: RetirementTarget, requireRetirement = false): void {
-    const revision = this.resetSharedState({phase:'idle',message:'Results cleared; search to verify current sources.',response:null},undefined,invalidateHistory);
-    if (this.ownsRevision(revision)) this.emit(final, retireHost, requireRetirement);
+  private invalidateState(
+    invalidateHistory = false,
+    final = false,
+    retireHost?: RetirementTarget,
+    requireRetirement = false,
+  ): void {
+    this.sharedRetirement.invalidateState(invalidateHistory, final, retireHost, requireRetirement);
   }
   message(error: string): void {
-    if (this.disposed) return;
-    // Publish only the committed transition; no continuation after observers.
-    const revision = this.resetSharedState({phase:'error',message:safeCode(error)!,response:null});
-    if (this.ownsRevision(revision)) this.emit();
+    this.sharedRetirement.message(error);
   }
   search(input: unknown): Promise<ApiResult<SearchResponse>> {
     return this.basicSearch.search(input);
@@ -1302,57 +1192,15 @@ export class SearchController {
     const key = role === 'reranking' ? 'rerank' : 'generation';
     this.state = { ...this.state, [key]: state };
   }
-  private revokeEvidence(): void {
-    this.evidenceRevocation.cutShared();
-    // Logical cuts precede physical callbacks through the shared ledger.
-    this.drainRetirements();
-  }
   private roleRetirement(role: EvidenceRole): RetirementPinState | undefined {
-    return this.retirement.find((item) => item.role === role);
+    return this.retirementExecutor.roleRetirement(role);
   }
-  private retireRoleAbort(role: EvidenceRole, active: ActiveEvidenceOperation | undefined, explicit: boolean): void {
-    let item = this.roleRetirement(role);
-    if (!item && active) {
-      // A shared transition already owns this abort; do not retry it from a role callback.
-      if (this.retirement.some((obligation) => obligation.owner === active.abort)) return;
-      const owner = active.abort;
-      const obligation: RetirementObligation = {
-        kind: 'role',
-        role,
-        revision: active.revision,
-        owner,
-        run: () => owner.abort(),
-        attempted: false,
-      };
-      // Only a ledger-owned callback may execute: terminal publication
-      // observes that exact owner until its synchronous callback returns.
-      if (!this.enqueueRetirement(obligation)) return;
-      item = this.roleRetirement(role);
-    }
-    if (
-      !item ||
-      item.kind !== 'role' ||
-      this.disposed ||
-      item.running ||
-      this.retirement.running ||
-      (item.attempted && (!explicit || this.notifying || this.publication.revokingSharedAuthority))
-    )
-      return;
-    const result = this.retirement.executeRole(role);
-    this.reportRetirementResult(result);
-    if (this.disposed) this.completeRetirementPublication();
-  }
-  /** All concrete callbacks use the same registered running ownership. */
-  private reportRetirementResult(
-    result: ReturnType<RetirementPinLedger<EvidenceRole>['executeRole']>,
+  private retireRoleAbort(
+    role: EvidenceRole,
+    active: ActiveEvidenceOperation | undefined,
+    explicit: boolean,
   ): void {
-    if (result?.succeeded === false) this.reportRetirementFailure(result.pin);
-  }
-  private reportRetirementFailure(item: RetirementPinState): void {
-    console.warn('SEARCH_RETIREMENT_OBLIGATION_FAILED', item.kind);
-    // Actual disposal fixes retry eligibility. A callback already running
-    // at that cut is final on failure, as is any terminal attempt.
-    if (this.terminalRetired && item.owner) console.warn('SEARCH_TERMINAL_RETIREMENT_FAILED');
+    this.retirementExecutor.retireRoleAbort(role, active, explicit);
   }
   private cancelEvidence(role: EvidenceRole): void {
     if (this.evidenceRevocation.cancel(role, true)) this.emitEvidence();
@@ -1437,62 +1285,17 @@ export class SearchController {
   private recoverControlRetirement(
     action: 'pause' | 'cancel' | 'resume' | 'rebuild',
   ): string | undefined {
-    if (
-      this.explicitRetirementPending ||
-      (action === 'rebuild' && this.sharedOptionalRetirementPending)
-    ) {
-      // Rebuild is the explicit source-freshness recovery action; ordinary
-      // search, settings changes and observer publication cannot retry it.
-      if (
-        action !== 'rebuild' ||
-        this.notifying ||
-        this.retirement.sourceRunning ||
-        this.source.hasActiveDrains ||
-        this.source.hasDrainFailure ||
-        this.retirement.overflow
-      )
-        return 'INTERNAL_FAILURE';
-      const revision = this.revision + 1;
-      this.transitionSourceRetirement(true);
-      if (this.disposed || this.revision !== revision) return 'SUPERSEDED';
-      if (this.sharedAuthorityFault || this.sharedOptionalRetirementPending)
-        return 'INTERNAL_FAILURE';
-    }
-    return undefined;
+    return this.sourceRetirement.recoverControlRetirement(action);
   }
   private controlCurrent(engine: Engine, revision: number): boolean {
     return !this.disposed && this.revision === revision && this.engine === engine;
   }
-  /** Commit the terminal snapshot without calling host teardown or observers.
-   * The plugin seals all sibling authorities before any cancellation callback. */
+  /** Commit terminal logical authority before any physical teardown. */
   sealTerminal(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.source.retireSeal();
-    this.retainedSessions.clear();
-    this.generationCredential.seal();
-    this.graphPresentation.revokeGraphOperation();
-    this.revokeScopedRetrieval();
-    this.engine = undefined;
-    this.basic.reset(failure('SUPERSEDED'));
-    this.state = {phase:'idle',message:'Results cleared; search to verify current sources.',response:null};
-    this.evidencePreviews.clear('reranking', false, true);
-    this.evidencePreviews.clear('generation', false, true);
-    this.observers.clearEvidence();
-    this.rerankProfiles.revoke();
+    this.sharedRetirement.sealTerminal();
   }
   dispose(): void {
-    this.sealTerminal();
-    if (this.terminalRetired) return;
-    this.terminalRetired = true;
-    // Abort can synchronously invoke listeners; every old publication right
-    // and both consent capabilities have already been revoked.
-    // Terminal disposal stops source-owner processing but must still attempt
-    // both pinned evidence aborts, even if unload reenters an active wave.
-    this.retirement.prepareTerminal();
-    this.reserveRetirementPublication();
-    try { this.revokeEvidence(); }
-    finally { this.completeRetirementPublication(); }
+    this.sharedRetirement.dispose();
   }
 }
 /** Stable in-process API. No listener, IPC transport, or external runtime. */
