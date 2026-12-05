@@ -1,4 +1,7 @@
 import type { BigIntStats } from 'node:fs';
+import { BOUNDS, StandaloneError } from './shared';
+import { validPath } from './source-contracts';
+import { attachmentSourceByteLimit } from './document-formats';
 
 export function regularOriginal(info: BigIntStats): boolean {
   return info.isFile() && !info.isSymbolicLink() && info.nlink === 1n;
@@ -30,4 +33,19 @@ export function sameDirectory(a: BigIntStats, b: BigIntStats): boolean {
     a.ctimeNs === b.ctimeNs &&
     a.birthtimeNs === b.birthtimeNs
   );
+}
+
+export function requireOriginalSize(
+  relative: string,
+  opened: BigIntStats,
+  attachments: boolean,
+): number {
+  const maximum = validPath(relative)
+    ? BOUNDS.fileBytes
+    : attachments
+      ? (attachmentSourceByteLimit(relative) ?? 0)
+      : 0;
+  if (!maximum || !regularOriginal(opened) || opened.size > BigInt(maximum) || opened.size < 0n)
+    throw new StandaloneError('SOURCE_REJECTED');
+  return maximum;
 }

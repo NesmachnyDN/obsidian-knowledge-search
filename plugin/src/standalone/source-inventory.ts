@@ -1,7 +1,7 @@
 import { constants, type BigIntStats } from 'node:fs';
 import { lstat, open, opendir, readlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { BOUNDS, StandaloneError, validPath } from './contracts';
+import { BOUNDS, StandaloneError, validPath, validDocumentPath } from './contracts';
 import {
   originalVersionId,
   sameLifecycleProof,
@@ -233,4 +233,15 @@ async function walkChild(
   } finally {
     await child.close();
   }
+}
+
+/** Validate native search enumeration without granting scope or original access. */
+export function validateSearchEnumeration(files: string[], attachments: boolean): void {
+  if (!Array.isArray(files) || files.length > BOUNDS.practicalSources)
+    throw new StandaloneError('SOURCE_LIMIT');
+  if (
+    !files.every(attachments ? validDocumentPath : validPath) ||
+    new Set(files).size !== files.length
+  )
+    throw new StandaloneError('SOURCE_REJECTED');
 }
