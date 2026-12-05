@@ -2,15 +2,9 @@ import { getLanguage, ItemView, type WorkspaceLeaf } from 'obsidian';
 import { ProviderFailure } from '../ai/contracts';
 import { StandaloneError } from '../standalone/contracts';
 import type { ScopeSelector } from '../standalone/chat-scope';
-import { ChatViewSession, type ChatPhase, type ChatTurnView } from './chat-view-session';
+import { ChatViewSession, type ChatPhase } from './chat-view-session';
 import { appliedChatScope, manualChatScope } from './chat-native-scope';
-import {
-  uiRequest,
-  type RetainedChatSessionOwner,
-  type RetainedChatTurnOwner,
-  type RetainedChatClassificationDraft,
-  type SearchController,
-} from './controller';
+import { uiRequest, type RetainedChatSessionOwner, type SearchController } from './controller';
 import { settingsLocale } from './settings-i18n';
 import type { SearchSettings } from './settings';
 import {
@@ -23,19 +17,9 @@ import {
   ChatDom,
   type ScopeFormValues,
 } from './chat-layout';
-import {
-  chatError,
-  scopeDescription,
-  coverageDescription,
-  type Translate,
-} from './chat-presentation';
+import { chatError, scopeDescription, type Translate } from './chat-presentation';
 
-import {
-  renderDraft,
-  renderPreview,
-  renderRetrievedSources,
-  renderCredentialPrompt,
-} from './chat-turn-render';
+import { ChatTurnPresentation } from './chat-turn-presentation';
 
 import { renderChatHistory } from './chat-history-render';
 
@@ -46,6 +30,7 @@ const code = (error: unknown): string =>
 
 export class ChatView extends ItemView {
   private readonly chat: ChatViewSession;
+  private readonly turnPresentation: ChatTurnPresentation;
   private unsubscribe?: () => void;
   private disposed = true;
   private t: Translate = (en, ru) => (settingsLocale(getLanguage()) === 'ru' ? ru : en);
@@ -77,6 +62,20 @@ export class ChatView extends ItemView {
       () => this.settings().enabled,
       () => this.settings().paused,
     );
+    this.turnPresentation = new ChatTurnPresentation(controller, this.chat, this.ui, this.t, {
+      work: () => this.work!,
+      coverage: () => this.coverage,
+      generationSettings: () => this.settings().ai.generation,
+      presentation: () => this.presentation(),
+      live: (generation, session) => this.live(generation, session),
+      retireTurn: () => this.retireTurn(),
+      tell: (text) => this.tell(text),
+      error: (code) => this.tellError(code),
+      failure: (error) => this.failure(error),
+      refreshHistory: (generation, session, coverage, priorIds) =>
+        this.refreshHistory(generation, session, coverage, priorIds),
+      focusQuestion: () => this.question?.focus(),
+    });
   }
   private get session(): RetainedChatSessionOwner | undefined {
     return this.chat.currentSession;
@@ -233,6 +232,15 @@ export class ChatView extends ItemView {
     this.transcript = stream.transcript;
     this.work = stream.work;
     this.coverage = stream.coverage;
+    this.mountComposer(layout, ui, t, current);
+    this.unsubscribe = this.controller.subscribe(() => this.observeController());
+  }
+  private mountComposer(
+    layout: HTMLElement,
+    ui: ChatDom,
+    t: Translate,
+    current: (node: Node) => boolean,
+  ): void {
     const composer = buildComposer(
       layout,
       ui,
@@ -255,7 +263,6 @@ export class ChatView extends ItemView {
     this.message = composer.message;
     this.send = composer.send;
     this.cancel = composer.cancel;
-    this.unsubscribe = this.controller.subscribe(() => this.observeController());
   }
   private observeController(): void {
     if (this.disposed) return;
@@ -303,191 +310,10 @@ export class ChatView extends ItemView {
       },
       searching: () => this.tell(this.t('Searching sources…', 'Поиск по источникам…')),
       retrieved: (view, question, limit, generation, session, owner) =>
-        this.showRetrieved(view, question, limit, generation, session, owner),
+        this.turnPresentation.showRetrieved(view, question, limit, generation, session, owner),
       error: (code) => this.tellError(code),
       failure: (error) => this.failure(error),
     });
-  }
-  private showRetrieved(
-    view: ChatTurnView,
-    question: string,
-    limit: number,
-    generation: number,
-    session: RetainedChatSessionOwner,
-    owner: RetainedChatTurnOwner,
-  ): void {
-    const coverage = view.scope.coverage;
-    if (!view.response.hits.length) {
-      this.retireTurn();
-      if (this.coverage)
-        this.coverage.textContent = coverageDescription(coverage, 0, limit, this.t);
-      this.tellError('INSUFFICIENT_EVIDENCE');
-      return;
-    }
-    if (this.coverage)
-      this.coverage.textContent = coverageDescription(
-        coverage,
-        view.response.hits.length,
-        limit,
-        this.t,
-      );
-    this.tell('');
-    const work = this.work!;
-    work.replaceChildren();
-    renderRetrievedSources(work, view.response.hits, question, this.ui, this.t);
-    this.chat.setPhase('retrieved', this.presentation());
-    const pref = this.settings().ai.generation;
-    if (pref.state !== 'configured' || pref.transport !== 'local') {
-      this.ui.add(
-        work,
-        'p',
-        this.t(
-          'AI answers are unavailable with the current settings. You can use the excerpts above.',
-          'Ответы ИИ недоступны при текущих настройках. Найденные фрагменты доступны выше.',
-        ),
-      );
-      return;
-    }
-    const password = renderCredentialPrompt(work, this.ui, this.t);
-    this.ui
-      .button(
-        work,
-        this.t('Review data for AI answer', 'Проверить данные для ответа ИИ'),
-        () => {
-          if (this.chat.currentPhase !== 'retrieved' || !this.live(generation, session)) return;
-          const token = password.value;
-          password.value = '';
-          this.chat.setPhase('working', this.presentation());
-          work.replaceChildren();
-          this.tell(this.t('Preparing data for review…', 'Подготовка данных к проверке…'));
-          void this.classify(generation, session, owner, token);
-        },
-        () => this.live(generation, session),
-      )
-      .addClass('oks-chat-primary');
-  }
-  private async classify(
-    generation: number,
-    session: RetainedChatSessionOwner,
-    owner: RetainedChatTurnOwner,
-    token: string,
-  ): Promise<void> {
-    try {
-      const stamp = await this.controller.bindRetainedGenerationCredential(session, owner, token);
-      if (!this.live(generation, session)) return;
-      const draft = this.controller.createRetainedChatClassificationDraft(session, owner, stamp);
-      if (!this.live(generation, session)) return;
-      this.showDraft(generation, session, owner, draft);
-    } catch (error) {
-      if (this.live(generation, session)) this.failure(error);
-    }
-  }
-  private showDraft(
-    generation: number,
-    session: RetainedChatSessionOwner,
-    owner: RetainedChatTurnOwner,
-    draft: RetainedChatClassificationDraft,
-  ): void {
-    const work = this.work!,
-      t = this.t;
-    work.replaceChildren();
-    this.chat.setPhase('classifying', this.presentation());
-    this.tell('');
-    const controls = renderDraft(work, draft, this.ui, t);
-    this.ui
-      .button(
-        work,
-        t('Review request', 'Просмотреть запрос'),
-        () => {
-          if (this.chat.currentPhase !== 'classifying' || !this.live(generation, session)) return;
-          if (controls.some((c) => !c.select.value)) {
-            this.tell(t('Choose a category for each item.', 'Укажите категорию каждого элемента.'));
-            return;
-          }
-          this.chat.setPhase('working', this.presentation());
-          let next = draft;
-          try {
-            for (const c of controls)
-              next = this.controller.attestRetainedChatClassification(
-                session,
-                owner,
-                next,
-                c.id,
-                c.select.value as 'synthetic' | 'public' | 'blocked',
-              );
-          } catch (error) {
-            if (this.live(generation, session)) this.failure(error);
-            return;
-          }
-          work.replaceChildren();
-          this.tell(t('Preparing request for review…', 'Подготовка запроса к просмотру…'));
-          void this.prepare(generation, session, owner, next);
-        },
-        () => this.live(generation, session),
-      )
-      .addClass('oks-chat-primary');
-  }
-  private async prepare(
-    generation: number,
-    session: RetainedChatSessionOwner,
-    owner: RetainedChatTurnOwner,
-    draft: RetainedChatClassificationDraft,
-  ): Promise<void> {
-    try {
-      const preview = await this.controller.prepareRetainedChatGeneration(session, owner, draft);
-      if (!this.live(generation, session)) return;
-      const work = this.work!,
-        t = this.t;
-      work.replaceChildren();
-      this.chat.setPhase('preview', this.presentation());
-      this.tell('');
-      renderPreview(work, preview, this.ui, t);
-      this.ui
-        .button(
-          work,
-          t('Send once', 'Отправить один раз'),
-          () => {
-            if (this.chat.currentPhase !== 'preview' || !this.live(generation, session)) return;
-            const priorIds = new Set(this.chat.projectedHistory.map((turn) => turn.id));
-            this.chat.setPhase('working', this.presentation());
-            work.replaceChildren();
-            this.tell(t('Generating…', 'Генерация…'));
-            void (async () => {
-              try {
-                const result = await this.controller.confirmRetainedChatGeneration(
-                  session,
-                  owner,
-                  preview,
-                );
-                if (!this.live(generation, session)) return;
-                if (!result.ok) {
-                  this.retireTurn();
-                  this.tellError(result.error);
-                  return;
-                }
-                this.chat.setOwner(undefined);
-                await this.refreshHistory(
-                  generation,
-                  session,
-                  this.coverage?.textContent ?? '',
-                  priorIds,
-                );
-                if (this.live(generation, session)) {
-                  this.retireTurn();
-                  this.tell(t('Answer ready.', 'Ответ готов.'));
-                  this.question?.focus();
-                }
-              } catch (error) {
-                if (this.live(generation, session)) this.failure(error);
-              }
-            })();
-          },
-          () => this.live(generation, session),
-        )
-        .addClass('oks-chat-primary');
-    } catch (error) {
-      if (this.live(generation, session)) this.failure(error);
-    }
   }
   private async refreshHistory(
     generation: number,
