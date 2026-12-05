@@ -4,6 +4,8 @@ import type { GenerationPolicyPort } from '../plugin/src/ai/generation-policy';
 import { configDigest } from '../plugin/src/ai/disclosure';
 import { hash, type SearchResponse } from '../plugin/src/standalone/contracts';
 import type { ScopeSnapshot } from '../plugin/src/standalone/chat-scope';
+import { GenerationCredentialAuthority } from '../plugin/src/ai/generation-credential';
+import { RetainedGenerationWorkflow } from '../plugin/src/search/retained-generation-workflow';
 import { RetainedGenerationChecks } from '../plugin/src/search/retained-generation-checks';
 import { RetainedChatSessionStore } from '../plugin/src/search/retained-chat-session-owner';
 import { RetainedGenerationLifecycle } from '../plugin/src/search/retained-generation-lifecycle';
@@ -80,6 +82,18 @@ function historyFixture(onRevision: () => void) {
   return { sessions, session, entry, policy };
 }
 
+function retainedOperation(retained: RetainedScopedTurn) {
+  const abort = new AbortController();
+  return new ScopedOperationLifecycle<ApiResult<SearchResponse>, RetainedScopedTurn>({
+    abort,
+    context: { signal: abort.signal, deadlineUnixMs: 1 },
+    revision: 1,
+    sourceRevision: 7,
+    resolve: () => {},
+    retained,
+  });
+}
+
 test('retained checks reject replacement of the selected history policy inside its revision callback', () => {
   let replace = false;
   const { sessions, entry, policy } = historyFixture(() => {
@@ -132,15 +146,7 @@ test('retained currentness fails closed when policy callback replaces the exact 
       },
     },
   };
-  const abort = new AbortController();
-  const operation = new ScopedOperationLifecycle<ApiResult<SearchResponse>, RetainedScopedTurn>({
-    abort,
-    context: { signal: abort.signal, deadlineUnixMs: 1 },
-    revision: 1,
-    sourceRevision: 7,
-    resolve: () => {},
-    retained,
-  });
+  const operation = retainedOperation(retained);
   const calls: string[] = [];
   const checks = new RetainedGenerationChecks({
     sessions,
@@ -180,4 +186,53 @@ test('scoped request validation retains lexical-only input and error precedence'
     selection: scope.selector,
     request: { ...input, matchMode: undefined },
   });
+});
+
+test('retained workflow clears only the exact owned turn and its credential and history', () => {
+  const { sessions, session, entry, policy } = historyFixture(() => {});
+  const owner = Object.freeze({});
+  const credential = new GenerationCredentialAuthority();
+  const stamp = credential.complete(credential.begin(owner, binding), 'synthetic-token');
+  const retained: RetainedScopedTurn = {
+    session,
+    owner,
+    generation: new RetainedGenerationLifecycle(),
+    prior: [prior],
+  };
+  const operation = retainedOperation(retained);
+  const retired: string[] = [];
+  const unexpected = () => {
+    throw Error('UNEXPECTED_CAPABILITY');
+  };
+  const workflow = new RetainedGenerationWorkflow({
+    sessions,
+    selectedPolicy: () => policy,
+    policyGate: unexpected,
+    credential: () => credential,
+    generator: unexpected,
+    resolver: unexpected,
+    engine: unexpected,
+    generationPort: unexpected,
+    revision: () => 1,
+    sourceRevision: () => 7,
+    disposed: () => false,
+    ownedTurn: (candidateSession, candidateOwner) =>
+      candidateSession === session && candidateOwner === owner ? operation : undefined,
+    retire: (candidate, code) => {
+      assert.equal(candidate, operation);
+      retired.push(code);
+    },
+    releaseRetired: unexpected,
+    nextSequence: unexpected,
+  });
+  const history = entry.history;
+  workflow.clearRetainedGenerationCredential({}, owner);
+  workflow.clearRetainedGenerationCredential(session, {});
+  assert.equal(credential.current(owner, binding, stamp), true);
+  assert.equal(entry.history, history);
+  assert.deepEqual(retired, []);
+  workflow.clearRetainedGenerationCredential(session, owner);
+  assert.equal(credential.current(owner, binding, stamp), false);
+  assert.deepEqual(entry.history, []);
+  assert.deepEqual(retired, ['CANCELLED']);
 });

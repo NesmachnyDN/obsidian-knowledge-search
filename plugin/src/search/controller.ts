@@ -1,17 +1,4 @@
-import { retainedPolicyInput } from './retained-generation-projection';
-import { RetainedGenerationChecks } from './retained-generation-checks';
-import {
-  createRetainedDraft,
-  attestRetainedDraft,
-  type RetainedDraftPort,
-} from './retained-generation-draft';
-import {
-  prepareRetainedGeneration,
-  type RetainedPreparationPort,
-} from './retained-generation-prepare';
-import { confirmRetainedGeneration } from './retained-generation-confirm';
-import { bindRetainedCredential } from './retained-credential-workflow';
-import { prepareCompletedTurn } from './retained-history-publication';
+import { RetainedGenerationWorkflow } from './retained-generation-workflow';
 import { EvidenceGenerator, type GeneratedEvidenceClaim } from '../ai/generation-evidence';
 import { EvidenceReranker } from '../ai/rerank-evidence';
 import { remainingOperationMs, cancelActiveDeadline } from '../ai/active-deadline';
@@ -50,7 +37,6 @@ import {
 } from '../standalone/contracts';
 import type { LocalGraphResult } from '../standalone/graph-retrieval';
 import { parseGraphQuery } from '../standalone/graph-expansion';
-import type { ScopeSnapshot } from '../standalone/chat-scope';
 import type { NavigationAuthority } from './navigation';
 import {
   diagnostics,
@@ -215,31 +201,38 @@ export class SearchController {
   private readonly graph = new GraphOperationOwner<Engine>();
   // Object identity is host-local: a cloned or foreign session never matches.
   private readonly retainedSessions = new RetainedChatSessionStore();
-  private readonly retainedChecks = new RetainedGenerationChecks({
+  // Both workflows use the same session store, dynamic configuration and exact retirement port.
+  private readonly scopedLifecyclePort = {
     sessions: this.retainedSessions,
-    selectedPolicy: () => this.selectedGenerationPolicy(),
     sourceRevision: () => this.sourceRevision,
     generationPort: () => this.generationPort,
+    retire: (operation: ActiveScopedRetrieval, code: string) =>
+      this.retireScopedRetrieval(operation, code),
+    releaseRetired: () => this.releaseRetiredScopedRetrieval(),
+  };
+  private readonly retainedGeneration = new RetainedGenerationWorkflow({
+    ...this.scopedLifecyclePort,
+    selectedPolicy: () => this.selectedGenerationPolicy(),
+    policyGate: () => this.generationPolicyGate,
+    credential: () => this.generationCredential,
+    generator: () => this.generator,
+    resolver: () => this.credentialResolver,
+    engine: () => this.engine,
+    revision: () => this.revision,
+    disposed: () => this.disposed,
     ownedTurn: (session, owner) => this.ownedRetainedTurn(session, owner),
-    credentialCurrent: (owner, binding, stamp) =>
-      this.generationCredential.current(owner, binding, stamp),
-    clearHistory: (session) => this.clearRetainedHistory(session),
-    retire: (operation, code) => this.retireScopedRetrieval(operation, code),
+    nextSequence: () => ++this.sequence,
   });
   private readonly scopedChat = new ScopedChatOwner({
-    sessions: this.retainedSessions,
+    ...this.scopedLifecyclePort,
     compatible: (entry, scope, config) =>
-      this.retainedChecks.historyCompatible(entry, scope, config),
+      this.retainedGeneration.historyCompatible(entry, scope, config),
     revisions: () => ({ revision: this.revision, sourceRevision: this.sourceRevision }),
-    sourceRevision: () => this.sourceRevision,
-    generationPort: () => this.generationPort,
     admit: (retained) => this.admitScopedTurn(retained),
     turnCurrent: (operation, engine, retained) =>
       this.scopedTurnCurrent(operation, engine, retained),
     historyCurrent: (operation, engine, port) => this.scopedHistoryCurrent(operation, engine, port),
     revokeCredential: (owner) => this.generationCredential.revoke(owner),
-    retire: (operation, code) => this.retireScopedRetrieval(operation, code),
-    releaseRetired: () => this.releaseRetiredScopedRetrieval(),
     enqueueAbort: (operation) => {
       this.enqueueRetirement({
         kind: 'evidence',
@@ -1112,14 +1105,8 @@ export class SearchController {
       this.sourceRevision === operation.sourceRevision
     );
   }
-  private clearRetainedHistory(session: RetainedChatSessionOwner | undefined): void {
-    this.retainedSessions.clearHistory(session);
-  }
   private clearAllRetainedHistory(): void {
     this.retainedSessions.clearAllHistory();
-  }
-  private clearRetainedGeneration(retained: RetainedScopedTurn): void {
-    retained.generation.clear();
   }
   private selectedGenerationPolicy():GenerationPolicyPort|undefined {
     const port=this.generationPolicyPort;
@@ -1128,61 +1115,12 @@ export class SearchController {
   private selectedRerankPolicy():RerankPolicyPort|undefined {
     const port=this.rerankPolicyPort;return port&&(port.selected?.()??true)?port:undefined;
   }
-  private async evaluateRetainedGenerationPolicy(
-    preview: Pick<
-      RetainedChatGenerationPreview,
-      'config' | 'scopeId' | 'scopeDigest' | 'composedQuestion'
-    >,
-    scope: ScopeSnapshot,
-    hits: readonly EvidenceHit[],
-    stamp: GenerationCredentialStamp,
-    context: CallContext,
-    current: () => boolean,
-  ): Promise<GenerationPolicyBinding> {
-    const port = this.selectedGenerationPolicy();
-    if (!port) throw new ProviderFailure('DISCLOSURE_DENIED');
-    const input = retainedPolicyInput(preview, scope, hits, stamp, context);
-    return this.generationPolicyGate.evaluate(
-      port,
-      input,
-      context,
-      () => current() && this.selectedGenerationPolicy() === port && current(),
-    );
-  }
-  private prepareCompletedTurn(
-    session: RetainedChatSessionOwner,
-    retained: RetainedScopedTurn,
-    preview: RetainedChatGenerationPreview,
-    claims: readonly GeneratedEvidenceClaim[],
-    policyPort: GenerationPolicyPort | undefined,
-    historyRevision: string | null,
-  ): () => boolean {
-    return prepareCompletedTurn(session, retained, preview, claims, policyPort, historyRevision, {
-      sessions: this.retainedSessions,
-      engine: () => this.engine,
-      generationPort: () => this.generationPort,
-      revision: () => this.revision,
-      sourceRevision: () => this.sourceRevision,
-      disposed: () => this.disposed,
-      compatible: (entry, scope, config) =>
-        this.retainedChecks.historyCompatible(entry, scope, config),
-      selectedPolicy: () => this.selectedGenerationPolicy(),
-      historyRevision: (scope, config, policy) =>
-        this.retainedChecks.historyRevision(scope, config, policy),
-      clearHistory: (session) => this.clearRetainedHistory(session),
-    });
-  }
-  /** Classifications are explicit, per detached item attestations. */
   createRetainedChatClassificationDraft(
     session: RetainedChatSessionOwner,
     owner: RetainedChatTurnOwner,
     stamp: GenerationCredentialStamp,
   ): RetainedChatClassificationDraft {
-    return createRetainedDraft(
-      this.ownedRetainedTurn(session, owner),
-      stamp,
-      this.retainedDraftPort(),
-    );
+    return this.retainedGeneration.createRetainedChatClassificationDraft(session, owner, stamp);
   }
   attestRetainedChatClassification(
     session: RetainedChatSessionOwner,
@@ -1191,106 +1129,46 @@ export class SearchController {
     itemId: string,
     classification: Classification | 'blocked',
   ): RetainedChatClassificationDraft {
-    return attestRetainedDraft(
-      this.ownedRetainedTurn(session, owner),
+    return this.retainedGeneration.attestRetainedChatClassification(
+      session,
+      owner,
       draft,
       itemId,
       classification,
-      this.retainedDraftPort(),
     );
-  }
-  private retainedDraftPort(): RetainedDraftPort {
-    return {
-      current: (operation, retained, stamp) =>
-        this.retainedChecks.current(operation, retained, stamp),
-      retire: (operation, code) => this.retireScopedRetrieval(operation, code),
-      releaseRetired: () => this.releaseRetiredScopedRetrieval(),
-      clearHistory: (session) => this.clearRetainedHistory(session),
-      selectedPolicy: () => this.selectedGenerationPolicy(),
-      nextSequence: () => ++this.sequence,
-    };
   }
   prepareRetainedChatGeneration(
     session: RetainedChatSessionOwner,
     owner: RetainedChatTurnOwner,
     draft: RetainedChatClassificationDraft,
   ): Promise<RetainedChatGenerationPreview> {
-    return prepareRetainedGeneration(
-      this.ownedRetainedTurn(session, owner),
-      draft,
-      this.retainedPreparationPort(),
-    );
+    return this.retainedGeneration.prepareRetainedChatGeneration(session, owner, draft);
   }
-  private retainedPreparationPort(): RetainedPreparationPort {
-    return {
-      current: (operation, retained, stamp) =>
-        this.retainedChecks.current(operation, retained, stamp),
-      selectedPolicy: () => this.selectedGenerationPolicy(),
-      historyRevision: (scope, config, policy) =>
-        this.retainedChecks.historyRevision(scope, config, policy),
-      evaluatePolicy: (...args) => this.evaluateRetainedGenerationPolicy(...args),
-      retire: (operation, code) => this.retireScopedRetrieval(operation, code),
-      releaseRetired: () => this.releaseRetiredScopedRetrieval(),
-    };
-  }
-  /** One-shot trusted-host consent. The response is detached verified claims. */
   confirmRetainedChatGeneration(
     session: RetainedChatSessionOwner,
     owner: RetainedChatTurnOwner,
     preview: RetainedChatGenerationPreview,
   ): Promise<ApiResult<readonly GeneratedEvidenceClaim[]>> {
-    return confirmRetainedGeneration(this.ownedRetainedTurn(session, owner), owner, preview, {
-      ...this.retainedPreparationPort(),
-      generator: this.generator,
-      credential: this.generationCredential,
-      preparePublication: (retained, preview, claims, policy, revision) =>
-        this.prepareCompletedTurn(session, retained, preview, claims, policy, revision),
-      publicationCurrent: (operation) =>
-        !this.disposed &&
-        this.revision === operation.revision &&
-        this.sourceRevision === operation.sourceRevision &&
-        this.retainedSessions.has(session),
-    });
+    return this.retainedGeneration.confirmRetainedChatGeneration(session, owner, preview);
   }
-  /** Trusted host input boundary. No provider I/O, grant, or secret is returned.
-   * A resolver is injected by the host, never selected by a turn caller. */
-  bindRetainedGenerationCredential(session:RetainedChatSessionOwner,owner:RetainedChatTurnOwner,
-    token:string):Promise<GenerationCredentialStamp> {
-    return this.bindRetainedCredential(session,owner,{token});
+  bindRetainedGenerationCredential(
+    session: RetainedChatSessionOwner,
+    owner: RetainedChatTurnOwner,
+    token: string,
+  ): Promise<GenerationCredentialStamp> {
+    return this.retainedGeneration.bindRetainedGenerationCredential(session, owner, token);
   }
-  resolveRetainedGenerationCredential(session:RetainedChatSessionOwner,owner:RetainedChatTurnOwner):Promise<GenerationCredentialStamp> {
-    return this.bindRetainedCredential(session,owner);
+  resolveRetainedGenerationCredential(
+    session: RetainedChatSessionOwner,
+    owner: RetainedChatTurnOwner,
+  ): Promise<GenerationCredentialStamp> {
+    return this.retainedGeneration.resolveRetainedGenerationCredential(session, owner);
   }
   clearRetainedGenerationCredential(
     session: RetainedChatSessionOwner,
     owner: RetainedChatTurnOwner,
   ): void {
-    const operation = this.ownedRetainedTurn(session, owner);
-    if (!operation) return;
-    this.generationCredential.revoke(owner);
-    this.clearRetainedHistory(session);
-    this.clearRetainedGeneration(operation.retained!);
-    // An outstanding resolver may not be replaced until physically settled.
-    if (
-      operation.retained?.rejectCredential ||
-      operation.retained?.generation.busy ||
-      operation.retained?.prior?.length
-    )
-      this.retireScopedRetrieval(operation, 'CANCELLED');
-  }
-  private bindRetainedCredential(
-    session: RetainedChatSessionOwner,
-    owner: RetainedChatTurnOwner,
-    input?: { token: string },
-  ): Promise<GenerationCredentialStamp> {
-    return bindRetainedCredential(this.ownedRetainedTurn(session, owner), session, owner, input, {
-      credential: this.generationCredential,
-      generationPort: () => this.generationPort,
-      resolver: () => this.credentialResolver,
-      clearHistory: (session) => this.clearRetainedHistory(session),
-      retire: (operation, code) => this.retireScopedRetrieval(operation, code),
-      releaseRetired: () => this.releaseRetiredScopedRetrieval(),
-    });
+    this.retainedGeneration.clearRetainedGenerationCredential(session, owner);
   }
   /** Local-only read. A non-cancellable verification occupies the same physical
    * slot until it settles; cancellation settles the caller without transferring
