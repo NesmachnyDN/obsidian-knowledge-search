@@ -1,3 +1,4 @@
+import type { GenerationState, RerankState } from './status';
 import { ProviderFailure, type CallContext, type ProviderConfig } from '../ai/contracts';
 import { bindActiveDeadline, remainingOperationMs, deadlineFailure } from '../ai/active-deadline';
 import type { RerankAdmission } from '../ai/rerank-profile';
@@ -13,7 +14,6 @@ import type {
   GenerationTransitionOwner,
 } from './generation-transition-owner';
 import type { ActiveEvidenceOperationOwner } from './active-evidence-operation-owner';
-import type { GenerationState, RerankState } from './status';
 import {
   dispatchConfirmedEvidence,
   type ConfirmedEvidenceRunners,
@@ -24,6 +24,7 @@ import type {
   PendingEvidencePreview,
   ActiveEvidenceOperation,
   BoundGenerationCredential,
+  OptionalEvidenceState,
 } from './optional-evidence-contracts';
 
 type ConfirmationPort = Readonly<{
@@ -50,9 +51,7 @@ type ConfirmationPort = Readonly<{
   ): boolean;
   rerankAdmission(config: ProviderConfig, scope: string): RerankAdmission;
   admitOperation(approved: RerankPreview, abort: AbortController): void;
-  publish(
-    state: Omit<RerankState, 'hits'> & { hits: RerankState['hits'] | GenerationState['hits'] },
-  ): void;
+  publish(state: OptionalEvidenceState): void;
   emit(): void;
   evaluate(
     preview: RerankPreview,

@@ -1,3 +1,4 @@
+import type { GenerationState, RerankState } from './status';
 import type { CallContext, ProviderConfig } from '../ai/contracts';
 import type { GenerationCredentialStamp } from '../ai/generation-credential';
 import type {
@@ -44,4 +45,8 @@ export type PendingEvidencePreview = {
   policyContext?: CallContext;
   policyAbort?: AbortController;
   policyPort?: GenerationPolicyPort | RerankPolicyPort;
+};
+
+export type OptionalEvidenceState = Omit<RerankState, 'hits'> & {
+  hits: RerankState['hits'] | GenerationState['hits'];
 };
