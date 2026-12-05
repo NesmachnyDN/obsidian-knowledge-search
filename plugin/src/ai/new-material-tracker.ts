@@ -1,7 +1,15 @@
-import { collectLifecycleRestoreCandidate } from './lifecycle-restore-projection';
+import {
+  executeLifecycleRestore,
+  type LifecycleRestoreAuthority,
+} from './lifecycle-restore-projection';
+import { planBaselinePreview, confirmBaselinePlan } from './lifecycle-baseline-plan';
+import { lifecycleReaderMatches, lifecycleHostValid } from './lifecycle-host-validation';
 import { executeInitialBaseline } from './lifecycle-baseline-execution';
 import { executeLiveTransition, type LiveAdmissionAuthority } from './lifecycle-live-execution';
-import { collectLifecycleObservationCandidate } from './lifecycle-observation';
+import {
+  executeCommittedLifecycleObservation,
+  type CommittedObservationAuthority,
+} from './lifecycle-observation';
 import { LegacyCreationEvidence } from './legacy-creation-evidence';
 import { BOUNDS, isDigest, validPath } from '../standalone/contracts';
 import { BoundedVaultReader, type DescriptorLifecycleProof } from '../standalone/source';
@@ -16,9 +24,6 @@ import {
   copyProof,
   sameProof,
   admitted,
-  sameLedgerAnchor,
-  captureLifecycleObservationRequests,
-  captureBaselineInventory,
   baselineAdmissionEntry,
   projectLifecycleEvidence,
   type LifecycleState,
@@ -82,6 +87,33 @@ export class NewMaterialTracker<T extends object> {
   private durableEpoch = false;
   private durableAnchor?: LedgerAnchor;
   private durableSignal?: AbortSignal;
+  private legacyUntouched(): boolean {
+    return !this.legacyTouched && this.legacy.pristine();
+  }
+  /** Shared exact binding fence; callers retain their distinct reservation
+   * and ledger-check order. Observation does not require an event sequence. */
+  private durableBindingCurrent(
+    context: LifecycleContext,
+    revision: number,
+    expectedAnchor: LedgerAnchor,
+    signal: AbortSignal,
+    sequence?: number,
+  ): boolean {
+    return (
+      !signal.aborted &&
+      this.current(context) &&
+      this.lifecycleRevision === revision &&
+      (sequence === undefined || this.eventSequence === sequence) &&
+      this.durableAnchor === expectedAnchor &&
+      this.durableSignal === signal &&
+      this.legacyUntouched()
+    );
+  }
+  private bindEpochSignal(signal: AbortSignal): void {
+    const abort = () => this.sealLifecycle();
+    signal.addEventListener('abort', abort, { once: true });
+    this.admissionSignalCleanup = () => signal.removeEventListener('abort', abort);
+  }
   private noteLegacyMutation(): boolean {
     this.legacyTouched = true;
     // The pilot path cannot supply exact-version transition evidence.
@@ -304,13 +336,20 @@ export class NewMaterialTracker<T extends object> {
    * owner's exclusive operation. This intentionally does not install state,
    * advance an epoch, or make any future-use assertion.
    */
-  async observeCommittedLifecycle(
+  observeCommittedLifecycle(
     context: LifecycleContext,
     ledger: DurableLifecycleLedger,
     reader: BoundedVaultReader,
     host: LifecycleRestoreHost<T>,
     requests: readonly LifecycleObservationRequest[],
   ): Promise<readonly LifecycleObservation[] | null> {
+    return executeCommittedLifecycleObservation(context, ledger, reader, host, requests, () =>
+      this.captureObservationAuthority(ledger),
+    );
+  }
+  private captureObservationAuthority(
+    ledger: DurableLifecycleLedger,
+  ): CommittedObservationAuthority<T> | null {
     const capturedContext = this.context,
       expectedAnchor = this.durableAnchor,
       signal = this.durableSignal;
@@ -321,74 +360,24 @@ export class NewMaterialTracker<T extends object> {
       !signal ||
       this.restorePending ||
       this.admissionPending ||
-      !this.baselineDone ||
-      !(ledger instanceof DurableLifecycleLedger) ||
-      !(reader instanceof BoundedVaultReader) ||
-      reader.rootId !== capturedContext.rootId ||
-      !host ||
-      host.signal !== signal ||
-      !(signal instanceof AbortSignal) ||
-      typeof host.current !== 'function' ||
-      typeof host.resolveNativeOwner !== 'function' ||
-      !sameContext(context, capturedContext)
+      !this.baselineDone
     )
       return null;
-    const copied = captureLifecycleObservationRequests(requests);
-    if (!copied) return null;
-    const revision = this.lifecycleRevision;
-    const intact = () =>
-      this.durableEpoch &&
-      !this.restorePending &&
-      !this.admissionPending &&
-      !signal.aborted &&
-      this.current(capturedContext) &&
-      this.lifecycleRevision === revision &&
-      this.durableAnchor === expectedAnchor &&
-      this.durableSignal === signal &&
-      !this.legacyTouched &&
-      this.legacy.pristine() &&
-      ledger.rootAvailable(capturedContext.rootId);
-    const current = (): boolean => {
-      if (!intact()) return false;
-      try {
-        return host.current() === true && intact();
-      } catch {
-        return false;
-      }
+    return {
+      capturedContext,
+      expectedAnchor,
+      signal,
+      exact: this.exact,
+      captureFence: () => {
+        const revision = this.lifecycleRevision;
+        return () =>
+          this.durableEpoch &&
+          !this.restorePending &&
+          !this.admissionPending &&
+          this.durableBindingCurrent(capturedContext, revision, expectedAnchor, signal) &&
+          ledger.rootAvailable(capturedContext.rootId);
+      },
     };
-    try {
-      const observed = await collectLifecycleObservationCandidate({
-        ledger,
-        reader,
-        host,
-        requests: copied,
-        exact: this.exact,
-        expectedAnchor,
-        rootId: capturedContext.rootId,
-        current,
-      });
-      if (
-        !observed ||
-        !observed.anchor ||
-        !sameLedgerAnchor(observed.anchor.anchor, expectedAnchor) ||
-        !current()
-      )
-        return null;
-      // The anchor read is asynchronous, so resolve every native owner once
-      // more before publishing the point-in-time result.
-      for (const request of copied) {
-        const entry = this.exact.get(request.sourceId);
-        if (
-          !admitted(entry) ||
-          host.resolveNativeOwner(request.sourceId) !== entry.owner ||
-          !current()
-        )
-          return null;
-      }
-      return intact() && ledger.committedAnchorCurrent(expectedAnchor) ? observed.final : null;
-    } catch {
-      return null;
-    }
   }
   /** Readiness is not a classification or permission; no startup initialization. */
   initialBaselineAvailable(context: LifecycleContext): boolean {
@@ -401,8 +390,7 @@ export class NewMaterialTracker<T extends object> {
       !this.baselineDone &&
       this.lifecycleRevision === 0 &&
       this.eventSequence === 0 &&
-      !this.legacyTouched &&
-      this.legacy.pristine() &&
+      this.legacyUntouched() &&
       this.exact.size === 0
     );
   }
@@ -440,29 +428,17 @@ export class NewMaterialTracker<T extends object> {
     if (this.durableEpoch || this.restorePending || !this.current(context) || this.baselineDone)
       return null;
     this.pending = undefined;
-    if (
-      !Number.isSafeInteger(now) ||
-      now < 0 ||
-      !Number.isSafeInteger(ttlMs) ||
-      ttlMs <= 0 ||
-      ttlMs > 300000 ||
-      !Number.isSafeInteger(now + ttlMs)
-    )
-      return null;
-    const candidates = captureBaselineInventory(
+    const preview = planBaselinePreview(
       context,
       input,
+      now,
+      ttlMs,
       this.exact,
       this.legacy,
       allowEmpty,
+      () => this.context!,
     );
-    if (!candidates) return null;
-    const preview = Object.freeze({
-      context: this.context!,
-      startedAt: now,
-      expiresAt: now + ttlMs,
-      candidates,
-    });
+    if (!preview) return null;
     this.lifecycleRevision++;
     this.pending = preview;
     return preview;
@@ -481,26 +457,9 @@ export class NewMaterialTracker<T extends object> {
     // serialized data. Every matching confirmation consumes it, even denial.
     if (this.durableEpoch || !preview || preview !== this.pending) return false;
     this.pending = undefined;
-    if (
-      !this.current(context) ||
-      this.baselineDone ||
-      !sameContext(preview.context, context) ||
-      !Number.isSafeInteger(now) ||
-      now < preview.startedAt ||
-      now >= preview.expiresAt
-    )
-      return false;
-    const fresh = captureBaselineInventory(context, input, this.exact, this.legacy);
-    if (
-      !fresh ||
-      fresh.length !== preview.candidates.length ||
-      !fresh.every(
-        (c, i) =>
-          c.owner === preview.candidates[i]!.owner &&
-          sameProof(c.proof, preview.candidates[i]!.proof),
-      )
-    )
-      return false;
+    if (!this.current(context) || this.baselineDone) return false;
+    const fresh = confirmBaselinePlan(context, preview, input, now, this.exact, this.legacy);
+    if (!fresh) return false;
     // All bounds and candidates verified before synchronous all-or-nothing admission.
     for (const c of fresh) this.exact.set(c.proof.version.sourceId, baselineAdmissionEntry(c));
     this.baselineDone = true;
@@ -529,26 +488,7 @@ export class NewMaterialTracker<T extends object> {
     }
     if (!preview || preview !== this.pending) return 'denied';
     this.pending = undefined;
-    if (
-      this.restorePending ||
-      !this.current(context) ||
-      this.baselineDone ||
-      this.exact.size !== 0 ||
-      this.eventSequence !== 0 ||
-      this.lifecycleRevision !== 1 ||
-      this.legacyTouched ||
-      !this.legacy.pristine() ||
-      !(ledger instanceof DurableLifecycleLedger) ||
-      !(reader instanceof BoundedVaultReader) ||
-      reader.rootId !== context.rootId ||
-      !ledger.rootAvailable(context.rootId) ||
-      !host ||
-      !(host.signal instanceof AbortSignal) ||
-      typeof host.current !== 'function' ||
-      typeof host.monotonicNow !== 'function' ||
-      typeof host.resolveNativeOwner !== 'function' ||
-      !sameContext(preview.context, context)
-    ) {
+    if (!this.baselineAdmissionValid(context, preview, ledger, reader, host)) {
       this.sealLifecycle();
       return 'denied';
     }
@@ -559,9 +499,7 @@ export class NewMaterialTracker<T extends object> {
       revision = this.lifecycleRevision,
       sequence = this.eventSequence;
     const { signal, current: hostCurrent, monotonicNow, resolveNativeOwner } = host;
-    const abort = () => this.sealLifecycle();
-    signal.addEventListener('abort', abort, { once: true });
-    this.admissionSignalCleanup = () => signal.removeEventListener('abort', abort);
+    this.bindEpochSignal(signal);
     const intact = (): boolean =>
       this.admissionPending &&
       !this.restorePending &&
@@ -569,8 +507,7 @@ export class NewMaterialTracker<T extends object> {
       this.current(capturedContext) &&
       this.lifecycleRevision === revision &&
       this.eventSequence === sequence &&
-      !this.legacyTouched &&
-      this.legacy.pristine() &&
+      this.legacyUntouched() &&
       this.exact.size === 0 &&
       !this.baselineDone &&
       ledger.rootAvailable(capturedContext.rootId);
@@ -599,6 +536,28 @@ export class NewMaterialTracker<T extends object> {
     });
   }
 
+  private baselineAdmissionValid(
+    context: LifecycleContext,
+    preview: BaselinePreview<T>,
+    ledger: DurableLifecycleLedger,
+    reader: BoundedVaultReader,
+    host: InitialBaselineAdmissionHost<T>,
+  ): boolean {
+    return !(
+      this.restorePending ||
+      !this.current(context) ||
+      this.baselineDone ||
+      this.exact.size !== 0 ||
+      this.eventSequence !== 0 ||
+      this.lifecycleRevision !== 1 ||
+      !this.legacyUntouched() ||
+      !lifecycleReaderMatches(ledger, reader, context) ||
+      !ledger.rootAvailable(context.rootId) ||
+      !lifecycleHostValid(host, true) ||
+      !sameContext(preview.context, context)
+    );
+  }
+
   /**
    * One explicit, host-serialized recovery attempt for a pristine opened
    * tracker. It never accepts caller-supplied snapshots or source proofs.
@@ -606,17 +565,27 @@ export class NewMaterialTracker<T extends object> {
    * authority loss, serialize ledger writes/close, and revalidate source proofs
    * again at every later policy-use boundary.
    */
-  async restoreCommittedLifecycle(
+  restoreCommittedLifecycle(
     context: LifecycleContext,
     ledger: DurableLifecycleLedger,
     reader: BoundedVaultReader,
     host: LifecycleRestoreHost<T>,
   ): Promise<boolean> {
+    return executeLifecycleRestore(ledger, reader, host, () =>
+      this.reserveRestore(context, ledger, reader, host),
+    );
+  }
+  private reserveRestore(
+    context: LifecycleContext,
+    ledger: DurableLifecycleLedger,
+    reader: BoundedVaultReader,
+    host: LifecycleRestoreHost<T>,
+  ): LifecycleRestoreAuthority<T> | null {
     if (this.admissionPending) {
       this.sealLifecycle();
-      return false;
+      return null;
     }
-    if (this.restoreUsed || this.restorePending || !this.current(context)) return false;
+    if (this.restoreUsed || this.restorePending || !this.current(context)) return null;
     this.restoreUsed = true;
     if (
       this.exact.size !== 0 ||
@@ -624,65 +593,38 @@ export class NewMaterialTracker<T extends object> {
       this.lifecycleRevision !== 0 ||
       this.pending ||
       this.baselineDone ||
-      this.legacyTouched ||
-      !this.legacy.pristine() ||
-      !(ledger instanceof DurableLifecycleLedger) ||
-      !(reader instanceof BoundedVaultReader) ||
-      reader.rootId !== context.rootId ||
-      !host ||
-      !(host.signal instanceof AbortSignal) ||
-      typeof host.current !== 'function' ||
-      typeof host.resolveNativeOwner !== 'function'
+      !this.legacyUntouched() ||
+      !lifecycleReaderMatches(ledger, reader, context) ||
+      !lifecycleHostValid(host)
     ) {
       this.sealLifecycle();
-      return false;
+      return null;
     }
     this.restorePending = true;
     const capturedContext = this.context!,
       signal = host.signal;
-    const intact = () =>
-      this.restorePending &&
-      this.current(capturedContext) &&
-      this.lifecycleRevision === 0 &&
-      !this.legacyTouched &&
-      host.signal === signal &&
-      !signal.aborted;
-    const current = () => intact() && host.current() === true && intact();
-    let published = false;
-    try {
-      const candidate = await collectLifecycleRestoreCandidate({
-        ledger,
-        reader,
-        host,
-        rootId: capturedContext.rootId,
-        current,
-      });
-      if (!candidate) return false;
-      const { draft, loaded, committed } = candidate;
-      const restored = draft.entries;
-      if (!committed || !sameLedgerAnchor(committed.anchor, loaded.anchor) || !current())
-        return false;
-      // All native owners are resolved again after the last await. Detect
-      // late substitution and duplicate ownership, including denied records.
-      if (!draft.reauthenticate(loaded.snapshot.entries, host, intact)) return false;
-      if (!current()) return false;
-      // No callback/await between final fence and publication.
-      for (const [path, entry] of restored) this.exact.set(path, entry);
-      this.baselineDone = loaded.snapshot.baselineAdmitted;
-      this.durableEpoch = true;
-      this.durableAnchor = loaded.anchor;
-      this.durableSignal = signal;
-      const abort = () => this.sealLifecycle();
-      signal.addEventListener('abort', abort, { once: true });
-      this.admissionSignalCleanup = () => signal.removeEventListener('abort', abort);
-      published = true;
-      return true;
-    } catch {
-      return false;
-    } finally {
-      if (!published) this.sealLifecycle();
-      this.restorePending = false;
-    }
+    return {
+      rootId: capturedContext.rootId,
+      intact: () =>
+        this.restorePending &&
+        this.current(capturedContext) &&
+        this.lifecycleRevision === 0 &&
+        !this.legacyTouched &&
+        host.signal === signal &&
+        !signal.aborted,
+      publish: (restored, loaded) => {
+        for (const [path, entry] of restored) this.exact.set(path, entry);
+        this.baselineDone = loaded.snapshot.baselineAdmitted;
+        this.durableEpoch = true;
+        this.durableAnchor = loaded.anchor;
+        this.durableSignal = signal;
+        this.bindEpochSignal(signal);
+      },
+      finish: (published) => {
+        if (!published) this.sealLifecycle();
+        this.restorePending = false;
+      },
+    };
   }
 
   /**
@@ -744,8 +686,7 @@ export class NewMaterialTracker<T extends object> {
       !this.current(capturedContext) ||
       !this.baselineDone ||
       this.pending ||
-      this.legacyTouched ||
-      !this.legacy.pristine() ||
+      !this.legacyUntouched() ||
       !(ledger instanceof DurableLifecycleLedger) ||
       !(reader instanceof BoundedVaultReader)
     )
@@ -754,14 +695,7 @@ export class NewMaterialTracker<T extends object> {
       ledger.rootAvailable(capturedContext.rootId) &&
       this.admissionPending &&
       !this.restorePending &&
-      !signal.aborted &&
-      this.current(capturedContext) &&
-      this.lifecycleRevision === revision &&
-      this.eventSequence === sequence &&
-      this.durableAnchor === expectedAnchor &&
-      this.durableSignal === signal &&
-      !this.legacyTouched &&
-      this.legacy.pristine();
+      this.durableBindingCurrent(capturedContext, revision, expectedAnchor, signal, sequence);
     return {
       capturedContext,
       sequence,
