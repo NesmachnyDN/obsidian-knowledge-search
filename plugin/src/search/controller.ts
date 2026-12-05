@@ -1,4 +1,5 @@
 import { retainedPolicyInput } from './retained-generation-projection';
+import { RetainedGenerationChecks } from './retained-generation-checks';
 import {
   createRetainedDraft,
   attestRetainedDraft,
@@ -13,7 +14,6 @@ import { bindRetainedCredential } from './retained-credential-workflow';
 import { prepareCompletedTurn } from './retained-history-publication';
 import { EvidenceGenerator, type GeneratedEvidenceClaim } from '../ai/generation-evidence';
 import { EvidenceReranker } from '../ai/rerank-evidence';
-import { pilotConfig } from '../ai/loopback-rerank';
 import { remainingOperationMs, cancelActiveDeadline } from '../ai/active-deadline';
 import { RerankRuntimeProfiles, type RerankAdmission } from '../ai/rerank-profile';
 import { configDigest, type Classification } from '../ai/disclosure';
@@ -24,7 +24,6 @@ import {
 import {
   GenerationPolicyGate,
   type GenerationPolicyBinding,
-  type GenerationHistoryScope,
   type GenerationPolicyPort,
   type RerankPolicyPort,
 } from '../ai/generation-policy';
@@ -36,15 +35,22 @@ import {
   type CallContext,
   type CredentialResolver,
 } from '../ai/contracts';
-import { hash, isDigest } from '../standalone/contracts';
+import { isDigest } from '../standalone/contracts';
 import type { AdvancedHealth } from '../advanced/health';
 import type { IngestionStatus } from '../advanced/manager';
-import { isRecord, StandaloneError, validateRequest, validProperty, BOUNDS,
-  type SearchRequest, type SearchResponse, type Predicate, type EvidenceHit, type SearchMetadata } from '../standalone/contracts';
+import {
+  isRecord,
+  StandaloneError,
+  BOUNDS,
+  type SearchRequest,
+  type SearchResponse,
+  type Predicate,
+  type EvidenceHit,
+  type SearchMetadata,
+} from '../standalone/contracts';
 import type { LocalGraphResult } from '../standalone/graph-retrieval';
 import { parseGraphQuery } from '../standalone/graph-expansion';
 import {
-  parseScopeSelector,
   type ScopeSelector,
   type ScopedSearch,
   type ScopeSnapshot,
@@ -63,7 +69,7 @@ import { assistantResponse, parseAssistantOutput, type AssistantSearchResponse }
 import { ObserverDispatcher, type ObserverChannel } from './observer-dispatcher';
 import { BasicRequestOwner } from './basic-request-owner';
 import { GraphOperationOwner, type GraphOperation } from './graph-operation-owner';
-import { RetainedChatSessionStore, type RetainedChatSession } from './retained-chat-session-owner';
+import { RetainedChatSessionStore } from './retained-chat-session-owner';
 import { readRetainedTurn } from './retained-read-execution';
 import { bindRetainedRetrieval } from './scoped-turn-execution';
 import { admitScopedRetrieval } from './scoped-admission-workflow';
@@ -109,42 +115,8 @@ export type {
 
 import { failure, chatFailure, type ApiResult } from './controller-result';
 export type { ApiError, ApiResult } from './controller-result';
-export function parseSearch(value: unknown): SearchRequest {
-  validateRequest(value);
-  // Nested predicates also reject unknown keys and oversized serialized values.
-  let bytes = Buffer.byteLength(value.query);
-  const count = (v: unknown): void => {
-    bytes += typeof v === 'string' ? Buffer.byteLength(v) : 32;
-    if (bytes > 16384) throw new StandaloneError('INVALID_REQUEST');
-  };
-  for (const path of value.scope ?? []) count(path);
-  for (const folder of value.folders ?? []) count(folder);
-  for (const format of value.formats ?? []) count(format);
-  if (value.range) {
-    count(value.range.sourceId); count(value.range.sourceSha256);
-    for (const offset of [value.range.byteStart,value.range.byteEnd,value.range.charStart,value.range.charEnd]) count(offset);
-  }
-  if (value.metadata?.tag !== undefined) count(value.metadata.tag);
-  if (value.metadata?.linkTarget !== undefined) count(value.metadata.linkTarget);
-  if (typeof value.requestedMode !== 'string' || value.predicates?.some(p =>
-    typeof p.valueType !== 'string' || typeof p.operator !== 'string'
-    || Object.keys(p).some(k => !['key','valueType','value','operator'].includes(k))))
-    throw new StandaloneError('INVALID_REQUEST');
-  for (const p of value.predicates ?? []) {
-    count(p.key);
-    if (Array.isArray(p.value)) p.value.forEach(count); else count(p.value);
-  }
-  return structuredClone(value);
-}
-export function propertyInput(key: string, valueType: string, operator: string, raw: string): Predicate {
-  if (Buffer.byteLength(raw) > 4096) throw new StandaloneError('INVALID_REQUEST');
-  let value: unknown;
-  try { value = valueType === 'string' || valueType === 'date' ? raw : JSON.parse(raw); }
-  catch { throw new StandaloneError('INVALID_REQUEST'); }
-  const predicate = { key, valueType, operator, value };
-  if (!validProperty(predicate, true)) throw new StandaloneError('INVALID_REQUEST');
-  return predicate as Predicate;
-}
+import { parseSearch, parseScopedRequest } from './search-input';
+export { parseSearch, propertyInput } from './search-input';
 type RetirementObligation = RetirementPin<EvidenceRole>;
 type RetirementPinState = RetirementPinInspection<EvidenceRole>;
 // One shared controller owns admission; obligations do not confer authority.
@@ -251,6 +223,17 @@ export class SearchController {
   private readonly graph = new GraphOperationOwner<Engine>();
   // Object identity is host-local: a cloned or foreign session never matches.
   private readonly retainedSessions = new RetainedChatSessionStore();
+  private readonly retainedChecks = new RetainedGenerationChecks({
+    sessions: this.retainedSessions,
+    selectedPolicy: () => this.selectedGenerationPolicy(),
+    sourceRevision: () => this.sourceRevision,
+    generationPort: () => this.generationPort,
+    ownedTurn: (session, owner) => this.ownedRetainedTurn(session, owner),
+    credentialCurrent: (owner, binding, stamp) =>
+      this.generationCredential.current(owner, binding, stamp),
+    clearHistory: (session) => this.clearRetainedHistory(session),
+    retire: (operation, code) => this.retireScopedRetrieval(operation, code),
+  });
   private generationAdmissionDepth = 0;
   private readonly generationTransitions = new GenerationTransitionOwner();
   private get generationTransition(): GenerationTransition | undefined {
@@ -1055,7 +1038,7 @@ export class SearchController {
     const owner = this.retainedSessions.issueTurn(session) ?? Object.freeze({});
     let priorIds: readonly string[];
     try {
-      priorIds = this.selectedPriorIds(session, priorQuestionIds);
+      priorIds = this.retainedSessions.selectedPriorIds(session, priorQuestionIds);
     } catch {
       return Object.freeze({ owner, result: Promise.resolve(chatFailure('DISCLOSURE_DENIED')) });
     }
@@ -1090,28 +1073,6 @@ export class SearchController {
     if (!entry || this.disposed) throw new ProviderFailure('CANCELLED');
     this.retainedSessions.touch(session, entry.history, Date.now());
     return entry.history.map(({id,questionDigest,completedAt})=>({id,questionDigest,completedAt}));
-  }
-  private historyPolicyScope(scope:ScopeSnapshot,config:ProviderConfig):GenerationHistoryScope {
-    return {role:'generation',config,scopeId:scope.rootId,scopeBinding:hash(JSON.stringify(scope)),
-      scopeSources:scope.sources,sources:[]};
-  }
-  private historyPolicyRevision(scope:ScopeSnapshot,config:ProviderConfig,port:GenerationPolicyPort|undefined):string|null {
-    if(this.selectedGenerationPolicy()!==port)throw new ProviderFailure('CANCELLED');
-    if(!port)return null;
-    const revision=port.historyRevision?.(this.historyPolicyScope(scope,config));
-    if(!isDigest(revision)||this.selectedGenerationPolicy()!==port)throw new ProviderFailure('CANCELLED');
-    return revision;
-  }
-  private historyCompatible(entry:RetainedChatSession,scope:ScopeSnapshot,config:ProviderConfig):boolean {
-    if(!entry.history.length)return true;
-    try{
-      const policy=this.selectedGenerationPolicy(),scopeDigest=hash(JSON.stringify(scope));
-      const configuration=JSON.stringify([configDigest('generation',config),scope.rootId]);
-      if(entry.policyPort!==policy||!entry.history.every(turn=>turn.scopeDigest===scopeDigest
-        &&turn.sourceRevision===this.sourceRevision&&turn.generationId===scope.generationId&&turn.configuration===configuration))return false;
-      const revision=this.historyPolicyRevision(scope,config,policy);
-      return entry.history.every(turn=>turn.lineage.policyRevision===revision);
-    }catch{return false;}
   }
   /** Same physical slot as retained retrieval. A historical proof is not a
    * grant; local display reauthenticates exact membership, originals and spans. */
@@ -1181,7 +1142,8 @@ export class SearchController {
         if (this.retainedSessions.get(session) === entry && entry.history === history)
           this.clearRetainedHistory(session);
       },
-      compatible: (entry, scope, config) => this.historyCompatible(entry, scope, config),
+      compatible: (entry, scope, config) =>
+        this.retainedChecks.historyCompatible(entry, scope, config),
       touch: () => {
         this.retainedSessions.touch(session, history, Date.now());
       },
@@ -1189,13 +1151,6 @@ export class SearchController {
       retire: (operation, code) => this.retireScopedRetrieval(operation, code),
       releaseRetired: () => this.releaseRetiredScopedRetrieval(),
     });
-  }
-  private selectedPriorIds(session:RetainedChatSessionOwner,value:unknown):readonly string[] {
-    if (!Array.isArray(value) || value.length>2 || value.some(id=>typeof id!=='string')) throw new ProviderFailure('DISCLOSURE_DENIED');
-    const entry=this.retainedSessions.get(session);
-    if (new Set(value).size!==value.length || !value.every(id=>entry?.history.some(turn=>turn.id===id)))
-      throw new ProviderFailure('DISCLOSURE_DENIED');
-    return Object.freeze([...value]);
   }
   private clearRetainedHistory(session: RetainedChatSessionOwner | undefined): void {
     this.retainedSessions.clearHistory(session);
@@ -1205,35 +1160,6 @@ export class SearchController {
   }
   private clearRetainedGeneration(retained: RetainedScopedTurn): void {
     retained.generation.clear();
-  }
-  private retainedGenerationCurrent(operation:ActiveScopedRetrieval, retained:RetainedScopedTurn,
-    stamp:GenerationCredentialStamp): {config:ProviderConfig;binding:string;scopeId:string;port:RerankPort} {
-    try {
-      const check=retained.check, lease=retained.lease, pinned=retained.configuration;
-      if (!check || !lease || !pinned || !operation.inFlight) throw new ProviderFailure('CANCELLED');
-      check();
-      const port=this.generationPort, preference=port?.config();
-      if (!port || preference?.state!=='configured') throw new ProviderFailure('NOT_READY');
-      const config=structuredClone(pilotConfig(preference)), binding=configDigest('generation',config);
-      const scopeId=port.scopeId();
-      if (!isDigest(scopeId) || scopeId!==lease.snapshot.rootId || JSON.stringify([binding,scopeId])!==pinned)
-        throw new ProviderFailure('CANCELLED');
-      check();
-      if (this.ownedRetainedTurn(retained.session,retained.owner)!==operation || retained.check!==check
-        || retained.lease!==lease || retained.configuration!==pinned
-        || !this.generationCredential.current(retained.owner,binding,stamp)) throw new ProviderFailure('CANCELLED');
-      const entry=this.retainedSessions.get(retained.session),history=entry?.history;
-      if(retained.prior?.length&&(!entry||!this.historyCompatible(entry,lease.snapshot,config)||entry.history!==history))
-        throw new ProviderFailure('CANCELLED');
-      check();
-      if (retained.prior?.some(item=>!history?.some(turn=>turn.id===item.id && turn.questionDigest===item.questionDigest && turn.question===item.question)))
-        throw new ProviderFailure('CANCELLED');
-      return {config,binding,scopeId,port};
-    } catch(error) {
-      this.clearRetainedHistory(retained.session);
-      this.retireScopedRetrieval(operation,error instanceof ProviderFailure || error instanceof StandaloneError ? error.code : 'CANCELLED');
-      throw error instanceof ProviderFailure ? error : new ProviderFailure('CANCELLED');
-    }
   }
   private selectedGenerationPolicy():GenerationPolicyPort|undefined {
     const port=this.generationPolicyPort;
@@ -1278,9 +1204,11 @@ export class SearchController {
       revision: () => this.revision,
       sourceRevision: () => this.sourceRevision,
       disposed: () => this.disposed,
-      compatible: (entry, scope, config) => this.historyCompatible(entry, scope, config),
+      compatible: (entry, scope, config) =>
+        this.retainedChecks.historyCompatible(entry, scope, config),
       selectedPolicy: () => this.selectedGenerationPolicy(),
-      historyRevision: (scope, config, policy) => this.historyPolicyRevision(scope, config, policy),
+      historyRevision: (scope, config, policy) =>
+        this.retainedChecks.historyRevision(scope, config, policy),
       clearHistory: (session) => this.clearRetainedHistory(session),
     });
   }
@@ -1314,7 +1242,7 @@ export class SearchController {
   private retainedDraftPort(): RetainedDraftPort {
     return {
       current: (operation, retained, stamp) =>
-        this.retainedGenerationCurrent(operation, retained, stamp),
+        this.retainedChecks.current(operation, retained, stamp),
       retire: (operation, code) => this.retireScopedRetrieval(operation, code),
       releaseRetired: () => this.releaseRetiredScopedRetrieval(),
       clearHistory: (session) => this.clearRetainedHistory(session),
@@ -1336,9 +1264,10 @@ export class SearchController {
   private retainedPreparationPort(): RetainedPreparationPort {
     return {
       current: (operation, retained, stamp) =>
-        this.retainedGenerationCurrent(operation, retained, stamp),
+        this.retainedChecks.current(operation, retained, stamp),
       selectedPolicy: () => this.selectedGenerationPolicy(),
-      historyRevision: (scope, config, policy) => this.historyPolicyRevision(scope, config, policy),
+      historyRevision: (scope, config, policy) =>
+        this.retainedChecks.historyRevision(scope, config, policy),
       evaluatePolicy: (...args) => this.evaluateRetainedGenerationPolicy(...args),
       retire: (operation, code) => this.retireScopedRetrieval(operation, code),
       releaseRetired: () => this.releaseRetiredScopedRetrieval(),
@@ -1424,28 +1353,7 @@ export class SearchController {
       Object.freeze({ result: Promise.resolve(failure(code)), cancel: () => {} });
     let request: ScopedSearch, selection: ScopeSelector;
     try {
-      if (
-        !isRecord(input) ||
-        Object.keys(input).some(
-          (key) => !['requestId', 'query', 'limit', 'matchMode'].includes(key),
-        )
-      )
-        throw new StandaloneError('INVALID_REQUEST');
-      const parsed = parseSearch({
-        protocolVersion: 2,
-        requestId: input.requestId,
-        query: input.query,
-        requestedMode: 'lexical',
-        limit: input.limit,
-        ...(input.matchMode === undefined ? {} : { matchMode: input.matchMode }),
-      });
-      request = {
-        requestId: parsed.requestId,
-        query: parsed.query,
-        limit: parsed.limit,
-        matchMode: parsed.matchMode,
-      };
-      selection = parseScopeSelector(selector);
+      ({ request, selection } = parseScopedRequest(selector, input));
     } catch (error) {
       return rejected(error instanceof StandaloneError ? error.code : 'INVALID_REQUEST');
     }
@@ -1510,7 +1418,8 @@ export class SearchController {
           {
             sessions: this.retainedSessions,
             preference: () => this.generationPort?.config(),
-            compatible: (entry, scope, config) => this.historyCompatible(entry, scope, config),
+            compatible: (entry, scope, config) =>
+              this.retainedChecks.historyCompatible(entry, scope, config),
             clearHistory: (session) => this.clearRetainedHistory(session),
             sourceRevision: () => this.sourceRevision,
           },
