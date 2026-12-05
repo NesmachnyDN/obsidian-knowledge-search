@@ -1,19 +1,22 @@
 import { constants, type BigIntStats } from 'node:fs';
-import { homedir } from 'node:os';
-import { lstat, open, readlink, realpath } from 'node:fs/promises';
-import { isAbsolute, join, resolve, sep } from 'node:path';
-import { BOUNDS, StandaloneError, hash, isDigest, validPath, validDocumentPath } from './contracts';
-import { attachmentSourceByteLimit } from './document-formats';
+import { lstat, open, readlink, realpath, type FileHandle } from 'node:fs/promises';
+import { isAbsolute, join, resolve } from 'node:path';
+import { StandaloneError, hash, validPath, validDocumentPath } from './contracts';
 import {
   versionProof,
   verifiedOriginalRead,
+  type DescriptorObservation,
   type OriginalVersionProof,
   type DescriptorLifecycleProof,
   type VerifiedOriginalRead,
 } from './source-proof';
-import { observeMarkdownInventory, type CompleteMarkdownInventory } from './source-inventory';
+import {
+  observeMarkdownInventory,
+  validateSearchEnumeration,
+  type CompleteMarkdownInventory,
+} from './source-inventory';
 import { observeVersionHints } from './source-version-hints';
-import { regularOriginal, sameVersion, versionFields } from './source-stat';
+import { requireOriginalSize, sameVersion, versionFields } from './source-stat';
 export type {
   OriginalVersionProof,
   DescriptorLifecycleProof,
@@ -37,36 +40,22 @@ export interface SourceProvider {
   /** Optional stronger descriptor-bound read; consumers requiring it fail closed if absent. */
   readVerifiedOriginal?(path: string): Promise<VerifiedOriginalRead>;
 }
-/** Shared validation of descriptor-bound bytes before policy interpretation. */
-export function verifiedOriginalDigest(
-  observed: VerifiedOriginalRead,
-  rootId: string,
-  sourceId: string,
-  expectedSha256?: string,
-): string {
-  const { bytes, proof } = observed,
-    v = proof?.version;
-  const maximum = attachmentSourceByteLimit(sourceId) ?? BOUNDS.fileBytes;
-  if (
-    !(bytes instanceof Uint8Array) ||
-    bytes.byteLength > maximum ||
-    !v ||
-    v.rootId !== rootId ||
-    v.sourceId !== sourceId ||
-    (expectedSha256 !== undefined && v.sha256 !== expectedSha256) ||
-    !isDigest(v.versionId) ||
-    !isDigest(proof.stableIdentity) ||
-    hash(bytes) !== v.sha256
-  )
-    throw new StandaloneError('SOURCE_CHANGED');
-  return hash(JSON.stringify([v.rootId, v.sourceId, v.sha256, v.versionId, proof.stableIdentity]));
-}
+export { verifiedOriginalDigest } from './source-proof';
 /**
  * A bounded, fail-closed observation for future lifecycle baseline work.
  * This is intentionally not SourceProvider.list(): Basic indexing keeps its
  * native enumeration contract and does not claim this stronger observation.
  */
 export type { CompleteMarkdownInventory } from './source-inventory';
+// Only the reader can acquire, use or release these exact per-read resources.
+type ReadDescriptors = {
+  root?: FileHandle;
+  parent?: FileHandle;
+  file?: FileHandle;
+  recheckedParent?: FileHandle;
+};
+const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+
 // FileSystemAdapter.getBasePath() supplies the trusted authoritative root.
 // Node descriptor reads are deliberately not Vault.cachedRead: the cache may be stale
 // and that API does not permit a byte bound prior to allocation.
@@ -74,7 +63,11 @@ export class BoundedVaultReader implements SourceProvider {
   readonly rootId: string;
   // Exact reader-local physical I/O, not another scope authority. A scope
   // abort cannot recall a submitted descriptor operation or metadata batch.
-  private physical?: { count: number; drain: Promise<void>; finish: () => void };
+  private physical?: {
+    count: number;
+    drain: Promise<void>;
+    finish: () => void;
+  };
   private constructor(
     private readonly root: string,
     private readonly device: number,
@@ -194,6 +187,7 @@ export class BoundedVaultReader implements SourceProvider {
   private async rootCheck(): Promise<void> {
     try {
       const info = await lstat(this.root);
+      this.checkScope();
       if (
         !info.isDirectory() ||
         info.isSymbolicLink() ||
@@ -202,7 +196,9 @@ export class BoundedVaultReader implements SourceProvider {
         (await realpath(this.root)) !== this.root
       )
         throw new StandaloneError('VAULT_IDENTITY_CHANGED');
+      this.checkScope();
     } catch {
+      this.checkScope();
       throw new StandaloneError('VAULT_IDENTITY_CHANGED');
     }
   }
@@ -216,13 +212,7 @@ export class BoundedVaultReader implements SourceProvider {
       this.checkScope();
       const files = this.enumeration();
       this.checkScope();
-      if (!Array.isArray(files) || files.length > BOUNDS.practicalSources)
-        throw new StandaloneError('SOURCE_LIMIT');
-      if (
-        !files.every(this.attachments ? validDocumentPath : validPath) ||
-        new Set(files).size !== files.length
-      )
-        throw new StandaloneError('SOURCE_REJECTED');
+      validateSearchEnumeration(files, this.attachments);
       if (
         (this.liveScope || this.searchScope?.hasExclusions) &&
         ![...files].every(validHardScopePath)
@@ -303,7 +293,7 @@ export class BoundedVaultReader implements SourceProvider {
   }
   private async projectOriginal<T>(
     relative: string,
-    project: (observed: { bytes: Uint8Array; version: string[]; info: BigIntStats }) => T,
+    project: (observed: DescriptorObservation) => T,
   ): Promise<T> {
     try {
       const observed = await this.readOriginal(relative);
@@ -313,14 +303,10 @@ export class BoundedVaultReader implements SourceProvider {
       this.checkScope();
     }
   }
-  private readOriginal(
-    relative: string,
-  ): Promise<{ bytes: Uint8Array; version: string[]; info: BigIntStats }> {
+  private readOriginal(relative: string): Promise<DescriptorObservation> {
     return this.trackScopeIO(() => this.readScopedOriginal(relative));
   }
-  private async readScopedOriginal(
-    relative: string,
-  ): Promise<{ bytes: Uint8Array; version: string[]; info: BigIntStats }> {
+  private async readScopedOriginal(relative: string): Promise<DescriptorObservation> {
     try {
       this.checkScope();
       if (!(this.attachments ? validDocumentPath(relative) : validPath(relative)))
@@ -333,140 +319,178 @@ export class BoundedVaultReader implements SourceProvider {
       this.checkScope();
     }
   }
-  private requireOriginalSize(relative: string, opened: BigIntStats): number {
-    const maximum = validPath(relative)
-      ? BOUNDS.fileBytes
-      : this.attachments
-        ? (attachmentSourceByteLimit(relative) ?? 0)
-        : 0;
-    if (!maximum || !regularOriginal(opened) || opened.size > BigInt(maximum) || opened.size < 0n)
-      throw new StandaloneError('SOURCE_REJECTED');
-    return maximum;
+  private readDescriptor(relative: string): Promise<DescriptorObservation> {
+    return readDescriptorTransaction(
+      {
+        root: this.root,
+        device: this.device,
+        inode: this.inode,
+        attachments: this.attachments,
+        checkScope: () => this.checkScope(),
+        requireScope: (path) => this.requireScope(path),
+        rootCheck: () => this.rootCheck(),
+      },
+      relative,
+    );
   }
+}
 
-  private async readBoundedBytes(
-    handle: Awaited<ReturnType<typeof open>>,
-    relative: string,
-    opened: BigIntStats,
-  ): Promise<{ bytes: Buffer; count: number }> {
-    const bytes = Buffer.allocUnsafe(Number(opened.size) + 1);
-    let count = 0;
-    while (count < bytes.length) {
-      this.requireScope(relative);
-      const { bytesRead } = await handle.read(bytes, count, bytes.length - count, count);
-      if (!bytesRead) break;
-      count += bytesRead;
-    }
-    return { bytes, count };
+/** Private capability supplied only inside BoundedVaultReader's physical I/O lease. */
+type DescriptorReadAuthority = Readonly<{
+  root: string;
+  device: number;
+  inode: number;
+  attachments: boolean;
+  checkScope(): void;
+  requireScope(relative: string): void;
+  rootCheck(): Promise<void>;
+}>;
+
+async function readBoundedBytes(
+  authority: DescriptorReadAuthority,
+  handle: Awaited<ReturnType<typeof open>>,
+  relative: string,
+  opened: BigIntStats,
+): Promise<{ bytes: Buffer; count: number }> {
+  const bytes = Buffer.allocUnsafe(Number(opened.size) + 1);
+  let count = 0;
+  while (count < bytes.length) {
+    authority.requireScope(relative);
+    const { bytesRead } = await handle.read(bytes, count, bytes.length - count, count);
+    authority.checkScope();
+    if (!bytesRead) break;
+    count += bytesRead;
   }
+  return { bytes, count };
+}
 
-  private async readDescriptor(
-    relative: string,
-  ): Promise<{ bytes: Uint8Array; version: string[]; info: BigIntStats }> {
-    const parts = relative.split('/');
-    // Linux descriptor-anchored walk forbids redirecting an ancestor via symlink.
-    const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
-    let rootDirectory: Awaited<ReturnType<typeof open>> | undefined;
-    let directory: Awaited<ReturnType<typeof open>> | undefined;
-    let handle: Awaited<ReturnType<typeof open>> | undefined;
-    let finalDirectory: Awaited<ReturnType<typeof open>> | undefined;
+async function openAuthenticatedRoot(
+  authority: DescriptorReadAuthority,
+  descriptors: ReadDescriptors,
+): Promise<FileHandle> {
+  try {
+    const root = (descriptors.root = await open(authority.root, directoryFlags));
+    authority.checkScope();
+    const info = await root.stat();
+    authority.checkScope();
+    if (!info.isDirectory() || info.dev !== authority.device || info.ino !== authority.inode)
+      throw new StandaloneError('VAULT_IDENTITY_CHANGED');
+    await authority.rootCheck();
+    authority.checkScope();
+    return root;
+  } catch {
+    authority.checkScope();
+    throw new StandaloneError('VAULT_IDENTITY_CHANGED');
+  }
+}
+
+/** Both walks are anchored in the same authenticated root descriptor. */
+async function walkParents(
+  authority: DescriptorReadAuthority,
+  root: FileHandle,
+  parts: string[],
+  descriptors: ReadDescriptors,
+  phase: 'parent' | 'recheckedParent',
+): Promise<FileHandle> {
+  for (const part of parts.slice(0, -1)) {
+    authority.checkScope();
+    const previous = descriptors[phase];
+    const parent = previous ?? root;
+    // Record ownership before checking revocation or closing the prior parent.
+    descriptors[phase] = await open('/proc/self/fd/' + parent.fd + '/' + part, directoryFlags);
+    await previous?.close();
+    authority.checkScope();
+  }
+  return descriptors[phase] ?? root;
+}
+
+async function verifyDescriptor(
+  authority: DescriptorReadAuthority,
+  handle: FileHandle,
+  finalParent: FileHandle,
+  parts: string[],
+  opened: BigIntStats,
+  count: number,
+): Promise<void> {
+  const pathAfter = await lstat(
+    '/proc/self/fd/' + finalParent.fd + '/' + parts[parts.length - 1]!,
+    { bigint: true },
+  );
+  authority.checkScope();
+  await authority.rootCheck();
+  authority.checkScope();
+  const after = await handle.stat({ bigint: true });
+  authority.checkScope();
+  // Procfs reports the actual descriptor path, not the caller's alias.
+  if (
+    after.size !== BigInt(count) ||
+    !sameVersion(opened, after) ||
+    !sameVersion(opened, pathAfter) ||
+    (await readlink('/proc/self/fd/' + handle.fd)) !== join(authority.root, ...parts)
+  )
+    throw new StandaloneError('SOURCE_CHANGED');
+  authority.checkScope();
+}
+
+async function closeDescriptors(descriptors: ReadDescriptors): Promise<void> {
+  // Cleanup remains unconditional, including after scope revocation or a
+  // sibling close failure. The enclosing physical slot stays held.
+  try {
+    await descriptors.file?.close();
+  } finally {
     try {
-      try {
-        rootDirectory = await open(this.root, directoryFlags);
-        directory = rootDirectory;
-        this.checkScope();
-        const rootInfo = await rootDirectory.stat();
-        if (!rootInfo.isDirectory() || rootInfo.dev !== this.device || rootInfo.ino !== this.inode)
-          throw new StandaloneError('VAULT_IDENTITY_CHANGED');
-        this.checkScope();
-        await this.rootCheck();
-      } catch {
-        this.checkScope();
-        throw new StandaloneError('VAULT_IDENTITY_CHANGED');
-      }
-      for (const part of parts.slice(0, -1)) {
-        this.checkScope();
-        const child = await open('/proc/self/fd/' + directory.fd + '/' + part, directoryFlags);
-        const previous = directory;
-        directory = child;
-        if (previous !== rootDirectory) await previous.close();
-      }
-      this.requireScope(relative);
-      handle = await open(
-        '/proc/self/fd/' + directory.fd + '/' + parts[parts.length - 1]!,
-        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-      );
-      this.checkScope();
-      const opened = await handle.stat({ bigint: true });
-      const maximum = this.requireOriginalSize(relative, opened);
-      const { bytes, count } = await this.readBoundedBytes(handle, relative, opened);
-      this.requireScope(relative);
-      if (count > maximum) throw new StandaloneError('SOURCE_LIMIT');
-      const target = join(this.root, ...parts);
-      // The opened parent can be moved outside the root during the read.
-      // Rewalk nested ancestry without following any substituted symlink.
-      // For a root-level note the initial root descriptor is still anchored.
-      for (const part of parts.slice(0, -1)) {
-        const parent = finalDirectory ?? rootDirectory;
-        const child = await open('/proc/self/fd/' + parent.fd + '/' + part, directoryFlags);
-        const previous = finalDirectory;
-        finalDirectory = child;
-        await previous?.close();
-      }
-      const finalParent = finalDirectory ?? directory;
-      const pathAfter = await lstat(
-        '/proc/self/fd/' + finalParent.fd + '/' + parts[parts.length - 1]!,
-        { bigint: true },
-      );
-      await this.rootCheck();
-      const after = await handle.stat({ bigint: true });
-      // Linux procfs reports the actual descriptor path, not the caller's
-      // pathname alias. An observed escaped, removed or replaced path denies.
-      if (
-        after.size !== BigInt(count) ||
-        !sameVersion(opened, after) ||
-        !sameVersion(opened, pathAfter) ||
-        (await readlink('/proc/self/fd/' + handle.fd)) !== target
-      )
-        throw new StandaloneError('SOURCE_CHANGED');
-      return { bytes: bytes.subarray(0, count), version: versionFields(opened), info: opened };
-    } catch (cause) {
-      this.checkScope();
-      if (cause instanceof StandaloneError) throw cause;
-      // ENOTDIR/ELOOP from descriptor traversal is an explicit denied source,
-      // never an untyped filesystem error or a fallback to pathname reading.
-      await this.rootCheck();
-      throw new StandaloneError('SOURCE_REJECTED');
+      await descriptors.recheckedParent?.close();
     } finally {
       try {
-        await handle?.close();
+        await descriptors.parent?.close();
       } finally {
-        try {
-          await finalDirectory?.close();
-        } finally {
-          try {
-            if (directory !== rootDirectory) await directory?.close();
-          } finally {
-            await rootDirectory?.close();
-          }
-        }
+        await descriptors.root?.close();
       }
     }
   }
 }
-// Linux first: plugin-managed *host-local* durable storage, not .obsidian.
-// No independent service or install. Obsidian Sync normally tracks the Vault,
-// not XDG_DATA_HOME, so original excerpts are not copied by Vault settings sync.
-export function privateIndexPath(root: string, rootId: string, pluginId: string): string {
-  if (!isDigest(rootId) || !/^[a-z0-9-]+$/.test(pluginId) || !isAbsolute(root))
-    throw new StandaloneError('CACHE_PATH_INVALID');
-  const xdg = process.env.XDG_DATA_HOME;
-  const data = xdg && isAbsolute(xdg) ? resolve(xdg) : join(homedir(), '.local', 'share');
-  const path = resolve(
-    join(data, 'obsidian-knowledge-search', 'plugins', pluginId, rootId, 'index'),
-  );
-  const vault = resolve(root);
-  if (path === vault || path.startsWith(vault + sep))
-    throw new StandaloneError('CACHE_PATH_INVALID');
-  return path;
+
+async function readDescriptorTransaction(
+  authority: DescriptorReadAuthority,
+  relative: string,
+): Promise<DescriptorObservation> {
+  const parts = relative.split('/');
+  const descriptors: ReadDescriptors = {};
+  try {
+    const root = await openAuthenticatedRoot(authority, descriptors);
+    authority.checkScope();
+    const parent = await walkParents(authority, root, parts, descriptors, 'parent');
+    authority.requireScope(relative);
+    const handle = (descriptors.file = await open(
+      '/proc/self/fd/' + parent.fd + '/' + parts[parts.length - 1]!,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    ));
+    authority.checkScope();
+    const opened = await handle.stat({ bigint: true });
+    authority.checkScope();
+    const maximum = requireOriginalSize(relative, opened, authority.attachments);
+    const { bytes, count } = await readBoundedBytes(authority, handle, relative, opened);
+    authority.requireScope(relative);
+    if (count > maximum) throw new StandaloneError('SOURCE_LIMIT');
+    // The opened parent may have been moved. Rewalk from the original root
+    // without following substituted symlinks before accepting the bytes.
+    const finalParent = await walkParents(authority, root, parts, descriptors, 'recheckedParent');
+    authority.checkScope();
+    await verifyDescriptor(authority, handle, finalParent, parts, opened, count);
+    authority.checkScope();
+    return {
+      bytes: bytes.subarray(0, count),
+      version: versionFields(opened),
+      info: opened,
+    };
+  } catch (cause) {
+    authority.checkScope();
+    if (cause instanceof StandaloneError) throw cause;
+    // Traversal errors never fall back to pathname reading.
+    await authority.rootCheck();
+    throw new StandaloneError('SOURCE_REJECTED');
+  } finally {
+    await closeDescriptors(descriptors);
+  }
 }
+export { privateIndexPath } from './private-index-path';
