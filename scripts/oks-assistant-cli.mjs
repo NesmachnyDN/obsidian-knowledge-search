@@ -235,13 +235,14 @@ export function exitCode(result, request) {
   if (result.value.response.status === 'failed') return 5;
   return result.value.response.status === 'degraded' || result.value.output.omittedHits > 0 ? 6 : 0;
 }
-export async function invoke(values) {
+export async function invoke(values, timeoutMs = TIMEOUT_MS) {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) fail('INVALID_REQUEST');
   const request = requestFor(values);
   const executable = process.env.OBSIDIAN_CLI ?? 'obsidian';
   let stdout;
   try {
     ({ stdout } = await run(executable, cliArguments(values.vault, request), {
-      timeout: TIMEOUT_MS,
+      timeout: Math.min(timeoutMs, TIMEOUT_MS),
       maxBuffer: MAX_TRANSPORT_BYTES,
       encoding: 'utf8',
       killSignal: 'SIGKILL',

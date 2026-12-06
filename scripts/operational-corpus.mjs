@@ -193,28 +193,40 @@ const safeStatus = (value) => ({
     : {}),
 });
 export async function waitReady(vault, timeoutMs, pollMs) {
-  const started = Date.now();
+  const started = performance.now();
+  const deadline = started + timeoutMs;
+  const elapsed = () => Math.round(performance.now() - started);
+  const args = parseAssistantArgs(['status', '--vault', vault]);
   let last = null;
-  while (Date.now() - started <= timeoutMs) {
-    const { result } = await invoke(parseAssistantArgs(['status', '--vault', vault]));
-    if (!result.ok)
-      return { schema: SCHEMA, ok: false, error: result.error, elapsedMs: Date.now() - started };
+  while (performance.now() < deadline) {
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) break;
+    let result;
+    try {
+      ({ result } = await invoke(args, remaining));
+    } catch (error) {
+      if (error.message !== 'CLI_TIMEOUT' || performance.now() < deadline) throw error;
+      break;
+    }
+    if (performance.now() >= deadline) break;
+    if (!result.ok) return { schema: SCHEMA, ok: false, error: result.error, elapsedMs: elapsed() };
     last = safeStatus(result.value);
     if (!last.busy && ['ready', 'degraded', 'failed', 'unavailable'].includes(last.status))
       return {
         schema: SCHEMA,
         ok: ['ready', 'degraded'].includes(last.status),
         ...last,
-        elapsedMs: Date.now() - started,
+        elapsedMs: elapsed(),
       };
-    await sleep(pollMs);
+    const untilNext = Math.min(pollMs, Math.ceil(deadline - performance.now()));
+    if (untilNext > 0) await sleep(untilNext);
   }
   return {
     schema: SCHEMA,
     ok: false,
-    error: 'READINESS_TIMEOUT',
     ...(last ?? {}),
-    elapsedMs: Date.now() - started,
+    error: 'READINESS_TIMEOUT',
+    elapsedMs: elapsed(),
   };
 }
 
@@ -226,7 +238,7 @@ async function main() {
         ? await inventoryVault(args.vaultPath, args.excludes)
         : await waitReady(args.vault, args.timeoutMs, args.pollMs);
     process.stdout.write(JSON.stringify(result) + '\n');
-    process.exitCode = result.status === 'degraded' ? 6 : result.ok ? 0 : 4;
+    process.exitCode = !result.ok ? 4 : result.status === 'degraded' ? 6 : 0;
   } catch (error) {
     const code = /^[A-Z][A-Z0-9_]{2,63}$/u.test(error?.code ?? error?.message)
       ? (error.code ?? error.message)
