@@ -41,3 +41,5 @@ Use states Proposed, Accepted, Superseded or Rejected. Do not mark an experiment
 - [ADR-0027 — Practical document-search MVP first](0027-practical-mvp-first.md) — Maintainer-authorized 2026-11-30 sequencing; native-text checkpoint, measured scale, priority formats and local CLI before AI. Independent documentation acceptance required.
 
 - [ADR-0028 — Zero-setup practical search and configurable AI](0028-zero-setup-practical-search.md) — Owner-confirmed 2026-12-06 target refinement; standard-asset packaging and bundled practical native-text routes before optional model/provider portability; independent DOCS_ONLY acceptance required.
+
+- [ADR-0029 — Versioned text encoding and compatibility](0029-versioned-text-encoding.md) — Proposed TXT/CSV encoding-policy reconciliation, strict bundled default, explicit legacy declaration and staged compatibility; independent DOCS_ONLY acceptance required.
