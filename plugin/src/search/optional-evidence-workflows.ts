@@ -8,7 +8,6 @@ import type {
 import type { RerankRuntimeProfiles } from '../ai/rerank-profile';
 import { isDigest, type SearchResponse } from '../standalone/contracts';
 import type { SearchStatus } from './status';
-import type { RerankPort } from './controller';
 import type { OptionalEvidencePreviewOwner } from './optional-evidence-preview-owner';
 import type { ActiveEvidenceOperationOwner } from './active-evidence-operation-owner';
 import type { GenerationTransitionOwner } from './generation-transition-owner';
@@ -19,6 +18,7 @@ import type {
   BoundGenerationCredential,
   EvidenceRole,
   PendingEvidencePreview,
+  RerankPort,
   RerankPreview,
   OptionalEvidenceState,
 } from './optional-evidence-contracts';

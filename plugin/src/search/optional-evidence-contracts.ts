@@ -1,5 +1,5 @@
 import type { GenerationState, RerankState } from './status';
-import type { CallContext, ProviderConfig } from '../ai/contracts';
+import type { CallContext, ProviderConfig, ProviderPreference } from '../ai/contracts';
 import type { GenerationCredentialStamp } from '../ai/generation-credential';
 import type {
   GenerationPolicyBinding,
@@ -9,6 +9,11 @@ import type {
 import type { EvidenceHit } from '../standalone/contracts';
 import type { PreparedEvidenceRole } from './prepared-evidence-preview-owner';
 export type EvidenceRole = PreparedEvidenceRole;
+export type RerankPort = {
+  config(): ProviderPreference;
+  scopeId(): string | undefined;
+  verify(hit: EvidenceHit): Promise<void>;
+};
 export const EVIDENCE_PREVIEW_TTL_MS = 300_000;
 export type RerankPreview = {
   role: EvidenceRole;

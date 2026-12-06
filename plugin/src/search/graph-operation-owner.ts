@@ -1,6 +1,6 @@
 import type { LocalGraphLease, LocalGraphResult } from '../standalone/graph-retrieval';
 import { freezeScope } from '../standalone/chat-scope';
-import type { ApiResult } from './controller';
+import type { ApiResult } from './controller-result';
 
 declare const graphOperation: unique symbol;
 

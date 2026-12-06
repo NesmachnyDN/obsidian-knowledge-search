@@ -6,7 +6,7 @@ import type { GenerationHistoryScope, GenerationPolicyPort } from '../ai/generat
 import { hash, isDigest, StandaloneError } from '../standalone/contracts';
 import type { ScopeSnapshot } from '../standalone/chat-scope';
 import type { ChatScopeLease } from '../standalone/engine';
-import type { RerankPort } from './controller';
+import type { RerankPort } from './optional-evidence-contracts';
 import type {
   ActiveScopedRetrieval,
   RetainedChatSessionOwner,

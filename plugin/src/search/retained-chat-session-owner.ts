@@ -4,7 +4,7 @@ import type {
   CompletedChatTurn,
   RetainedChatSessionOwner,
   RetainedChatTurnOwner,
-} from './controller';
+} from './retained-chat-contracts';
 
 export type RetainedChatSession = {
   readonly owner: RetainedChatSessionOwner;

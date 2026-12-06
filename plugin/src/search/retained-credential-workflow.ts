@@ -7,7 +7,7 @@ import type {
   GenerationCredentialStamp,
 } from '../ai/generation-credential';
 import { StandaloneError } from '../standalone/contracts';
-import type { RerankPort } from './controller';
+import type { RerankPort } from './optional-evidence-contracts';
 import type {
   ActiveScopedRetrieval,
   RetainedChatSessionOwner,

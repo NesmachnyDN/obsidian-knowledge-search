@@ -1,7 +1,7 @@
 import { ProviderFailure } from '../ai/contracts';
 import { remainingOperationMs } from '../ai/active-deadline';
 import { StandaloneError, type EvidenceHit } from '../standalone/contracts';
-import type { RerankPort } from './controller';
+import type { RerankPort } from './optional-evidence-contracts';
 import { chatFailure, type ApiResult } from './controller-result';
 import type { NavigationAuthority } from './navigation';
 import {

@@ -5,7 +5,6 @@ import { pilotConfig } from '../ai/loopback-rerank';
 import type { RerankAdmission } from '../ai/rerank-profile';
 import type { GenerationCredentialAuthority } from '../ai/generation-credential';
 import type { SearchResponse } from '../standalone/contracts';
-import type { RerankPort } from './controller';
 import type {
   GenerationTransition,
   GenerationTransitionOwner,
@@ -13,6 +12,7 @@ import type {
 import {
   EVIDENCE_PREVIEW_TTL_MS,
   type EvidenceRole,
+  type RerankPort,
   type RerankPreview,
   type BoundGenerationCredential,
   type PendingEvidencePreview,

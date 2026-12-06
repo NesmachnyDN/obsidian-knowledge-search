@@ -3,7 +3,7 @@ import { ProviderFailure, type ProviderConfig } from '../ai/contracts';
 import { configDigest } from '../ai/disclosure';
 import { StandaloneError } from '../standalone/contracts';
 import type { ScopeSnapshot, ScopeSelector, ScopedSearch } from '../standalone/chat-scope';
-import type { RerankPort } from './controller';
+import type { RerankPort } from './optional-evidence-contracts';
 import { failure, type ApiResult } from './controller-result';
 import type {
   ActiveScopedRetrieval,
