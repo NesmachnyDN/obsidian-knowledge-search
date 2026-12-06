@@ -275,6 +275,7 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
   trap cleanup EXIT
   trap "exit 130" INT
   trap "exit 143" TERM
+  source "$repo/scripts/obsidian-host-phase.sh"
   # Settings checks exercise only a synthetic API on the isolated loopback.
   if [[ "${OKS_HOST_NO_ROUTE:-0}" == 1 && ( "${OKS_06UX_TEST:-0}" == 1 || "${OKS_06UX_L10N_RU_TEST:-0}" == 1 ) ]]; then
     ip link set lo up
@@ -308,13 +309,13 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
     { printf "HOST_SMOKE_FAILURE: native plugin not indexed; result=%s\n" "$initial" >&2; exit 1; }
   if [[ "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then
     python3 -I -B "$repo/scripts/obsidian-lifecycle-no-ip.py" --verify-inherited
-    p1="$(timeout 145s "$cli" eval "code=$(cat "$repo/scripts/obsidian-p1-native-smoke.js")(\"initial\")")"
+    p1="$(run_host_phase 145s obsidian-p1-native-smoke.js "initial")"
     [[ "$p1" == *"OBSIDIAN_P1_NATIVE_PASS: initial"* ]] ||
       { echo "HOST_SMOKE_FAILURE: P1 native candidate ($p1)" >&2; exit 1; }
     printf "%s\n" "$p1"
     timeout 8s "$cli" plugin:reload id=oks-synthetic-evidence >/dev/null
     sleep 3
-    p1="$(timeout 80s "$cli" eval "code=$(cat "$repo/scripts/obsidian-p1-native-smoke.js")(\"reload\")")"
+    p1="$(run_host_phase 80s obsidian-p1-native-smoke.js "reload")"
     [[ "$p1" == *"OBSIDIAN_P1_NATIVE_PASS: reload"* ]] ||
       { echo "HOST_SMOKE_FAILURE: P1 native reload ($p1)" >&2; exit 1; }
     printf "%s\n" "$p1"
@@ -326,13 +327,13 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
 " "$version"
     test "$(ip -o link show | wc -l)" -eq 1
     test -z "$(ip route show default)"
-    change="$(timeout 40s "$cli" eval "code=$(cat "$repo/scripts/obsidian-native-scope-smoke.js")(\"change\")")"
+    change="$(run_host_phase 40s obsidian-native-scope-smoke.js "change")"
     [[ "$change" == *"OBSIDIAN_NATIVE_SCOPE_CHANGE_PASS:"* ]] ||
       { echo "HOST_SMOKE_FAILURE: native scope change ($change)" >&2; exit 1; }
     printf "%s\n" "$change"
     timeout 8s "$cli" plugin:reload id=oks-synthetic-evidence >/dev/null
     sleep 3
-    reload="$(timeout 40s "$cli" eval "code=$(cat "$repo/scripts/obsidian-native-scope-smoke.js")(\"reload\")")"
+    reload="$(run_host_phase 40s obsidian-native-scope-smoke.js "reload")"
     [[ "$reload" == *"OBSIDIAN_NATIVE_SCOPE_RELOAD_PASS:"* ]] ||
       { echo "HOST_SMOKE_FAILURE: native scope reload ($reload)" >&2; exit 1; }
     printf "%s\n" "$reload"
@@ -350,7 +351,7 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
     sleep 13
     [[ "$p" != "$old_p" && "$(ps -p "$p" -o args=)" == *"--user-data-dir=$tmp/electron"* ]] ||
       { echo "HOST_SMOKE_FAILURE: restarted isolated host identity mismatch" >&2; exit 1; }
-    restart="$(timeout 40s "$cli" eval "code=$(cat "$repo/scripts/obsidian-native-scope-smoke.js")(\"restart\")")"
+    restart="$(run_host_phase 40s obsidian-native-scope-smoke.js "restart")"
     [[ "$restart" == *"OBSIDIAN_NATIVE_SCOPE_RESTART_PASS:"* ]] ||
       { echo "HOST_SMOKE_FAILURE: native scope restart ($restart)" >&2; exit 1; }
     printf "%s\n" "$restart"
@@ -365,14 +366,14 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
     fi
     if [[ "${OKS_POLICY_2E3D3B_TEST:-0}" == 1 ]]; then
       for phase in startup cancel cancel-inflight confirm; do
-        lifecycle="$(timeout 40s "$cli" eval "code=$(cat "$repo/scripts/obsidian-policy-2e3d3b-host-smoke.js")(\"$phase\")")"
+        lifecycle="$(run_host_phase 40s obsidian-policy-2e3d3b-host-smoke.js "$phase")"
         [[ "$lifecycle" == *"OBSIDIAN_POLICY_2E3D3B_PASS: $phase"* ]] ||
           { echo "HOST_SMOKE_FAILURE: POLICY.2e3d.3b ($lifecycle)" >&2; exit 1; }
         printf "%s\n" "$lifecycle"
         timeout 8s "$cli" plugin:reload id=oks-synthetic-evidence >/dev/null
         sleep 3
       done
-      lifecycle="$(timeout 40s "$cli" eval "code=$(cat "$repo/scripts/obsidian-policy-2e3d3b-host-smoke.js")(\"reopen-and-invalidate\")")"
+      lifecycle="$(run_host_phase 40s obsidian-policy-2e3d3b-host-smoke.js "reopen-and-invalidate")"
       [[ "$lifecycle" == *"OBSIDIAN_POLICY_2E3D3B_PASS: durableReopen=PASS"* ]] ||
         { echo "HOST_SMOKE_FAILURE: POLICY.2e3d.3b ($lifecycle)" >&2; exit 1; }
       printf "%s\n" "$lifecycle"
@@ -386,7 +387,7 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
       for phase in rules modify changed; do
         timeout 8s "$cli" plugin:reload id=oks-synthetic-evidence >/dev/null
         sleep 3
-        production="$(timeout 20s "$cli" eval "code=$(cat "$repo/scripts/obsidian-lifecycle-production-smoke.js")(\"$phase\")")"
+        production="$(run_host_phase 20s obsidian-lifecycle-production-smoke.js "$phase")"
         [[ "$production" == *"OBSIDIAN_POLICY_2E3C_PASS: $phase"* ]] ||
           { echo "HOST_SMOKE_FAILURE: production lifecycle ($production)" >&2; exit 1; }
         printf "%s\n" "$production"
