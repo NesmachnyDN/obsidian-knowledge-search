@@ -14,7 +14,11 @@ import {
   type GenerationReconciliationState,
   type ReconciliationWork,
 } from './generation-reconciliation-state';
-import { ReconciliationInventory, auditExistingSources } from './reconciliation-inventory';
+import {
+  ReconciliationInventory,
+  attachmentCompatibility,
+  auditExistingSources,
+} from './reconciliation-inventory';
 import { extractReconciliationTargets } from './reconciliation-extraction';
 import { planReconciliationPublication } from './reconciliation-publication';
 import type {
@@ -49,7 +53,10 @@ export type ReconciliationExecutionPorts = CandidatePorts &
     now(): number;
   }>;
 
-type VerifiedCandidate = { draft: ReconciliationInventory; afterHints: string[] };
+type VerifiedCandidate = {
+  draft: ReconciliationInventory;
+  afterHints: string[];
+};
 
 /** Reauthenticate staged sources and the bounded decision universe. The final
  * scope/revision guard is deliberately in the caller, after this async handoff. */
@@ -107,6 +114,35 @@ function requireSameCatalog(expected: readonly string[], actual: readonly string
     throw new StandaloneError('SOURCE_CHANGED');
 }
 
+type PreparedInventory = {
+  draft: ReconciliationInventory;
+  paths: readonly string[];
+  beforeHints: string[];
+};
+
+async function prepareInventory(
+  ports: CandidatePorts,
+  state: GenerationReconciliationState,
+  revision: number,
+  authority: AttachmentAuthority,
+  signal: AbortSignal | undefined,
+  unavailable: Set<string>,
+): Promise<PreparedInventory | null> {
+  ports.requireScope();
+  const paths = await ports.provider.list();
+  ports.requireScope();
+  if (ports.retired(revision)) return null;
+  const beforeHints = await ports.provider.versionHints(paths);
+  ports.requireScope();
+  if (ports.retired(revision)) return null;
+  const previous = state.generation?.documents ?? [];
+  const compatible = await attachmentCompatibility(previous, ports.attachments, authority, signal);
+  ports.requireScope();
+  if (ports.retired(revision)) return null;
+  const draft = new ReconciliationInventory(paths, previous, unavailable, compatible);
+  return { draft, paths, beforeHints };
+}
+
 async function prepareCandidate(
   ports: CandidatePorts,
   state: GenerationReconciliationState,
@@ -117,14 +153,17 @@ async function prepareCandidate(
   unavailable: Set<string>,
 ): Promise<VerifiedCandidate | null> {
   const { revision, full, changes } = work;
+  const prepared = await prepareInventory(
+    ports,
+    state,
+    revision,
+    authority,
+    run?.signal,
+    unavailable,
+  );
   ports.requireScope();
-  const paths = await ports.provider.list();
-  ports.requireScope();
-  if (ports.retired(revision)) return null;
-  const beforeHints = await ports.provider.versionHints(paths);
-  ports.requireScope();
-  if (ports.retired(revision)) return null;
-  const draft = new ReconciliationInventory(paths, state.generation?.documents ?? [], unavailable);
+  if (!prepared || ports.retired(revision)) return null;
+  const { draft, paths, beforeHints } = prepared;
   // A periodic full-content audit must still authenticate every source at
   // the accepted 30-second query-driven boundary.  Reading a multi-GiB real
   // corpus serially made that safety check occupy a large fraction of active

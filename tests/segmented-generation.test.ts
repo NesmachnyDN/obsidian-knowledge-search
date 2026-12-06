@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { asynchronousGate, search } from './helpers/standalone-fixture';
+import { asynchronousGate, atRenameOnce, search } from './helpers/standalone-fixture';
 import type { AttachmentPort } from '../plugin/src/standalone/attachment-port';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
@@ -7,7 +7,13 @@ const fsPromises = require('node:fs/promises') as typeof import('node:fs/promise
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { canonical, sha } from '../plugin/src/advanced/protocol';
-import { hash, SCHEMA, PROTOCOL, type Predicate } from '../plugin/src/standalone/contracts';
+import {
+  hash,
+  SCHEMA,
+  PROTOCOL,
+  StandaloneError,
+  type Predicate,
+} from '../plugin/src/standalone/contracts';
 import { MARKDOWN_PROFILE } from '../plugin/src/standalone/shared';
 import { BoundedVaultReader } from '../plugin/src/standalone/source';
 import { GenerationStore } from '../plugin/src/standalone/storage';
@@ -327,106 +333,95 @@ test('P1.5 segmented same-size evidence corruption is rejected by authenticated 
   });
 });
 
-test('P1.5 segmented rejected CURRENT rename preserves the authenticated publication', async () => {
+async function withCommittedAttachment(
+  action: (
+    store: SegmentedGenerationStore,
+    original: SegmentedAttachmentSource,
+    generationId: string,
+  ) => Promise<void>,
+): Promise<void> {
   await fixture(async (parent) => {
     const store = await SegmentedGenerationStore.open(parent, ROOT);
-    const a = await store.stageAttachment(document('a.txt', ['alpha']));
-    const first = await store.commit([a]);
+    const original = await store.stageAttachment(document('a.txt', ['alpha']));
+    const committed = await store.commit([original]);
     const rename = fsPromises.rename;
-    let injected = false;
     try {
-      (fsPromises as { rename: typeof rename }).rename = async (source, destination) => {
-        if (!injected && String(destination) === join(store.dir, 'CURRENT')) {
-          injected = true;
-          throw Object.assign(new Error('synthetic rejected rename'), { code: 'EACCES' });
-        }
-        return rename(source, destination);
-      };
-      const b = await store.stageAttachment(document('a.txt', ['bravo']));
-      await assert.rejects(store.commit([b]), /synthetic rejected rename/);
-      assert.equal(injected, true);
-      assert.equal(
-        JSON.parse(await readFile(join(store.dir, 'CURRENT'), 'utf8')).generationId,
-        first.generation.generationId,
-      );
-      assert.equal(store.isPublicationUncertain(), false);
+      await action(store, original, committed.generation.generationId);
     } finally {
-      (fsPromises as { rename: typeof rename }).rename = rename;
+      fsPromises.rename = rename;
     }
   });
-});
+}
 
-test('P1.5 segmented post-rename rejection authenticates publication and warns about durability', async () => {
-  await fixture(async (parent) => {
-    const store = await SegmentedGenerationStore.open(parent, ROOT);
-    const a = await store.stageAttachment(document('a.txt', ['alpha']));
-    const first = await store.commit([a]);
-    const rename = fsPromises.rename;
-    let injected = false;
-    try {
-      (fsPromises as { rename: typeof rename }).rename = async (source, destination) => {
-        await rename(source, destination);
-        if (!injected && String(destination) === join(store.dir, 'CURRENT')) {
+for (const boundary of ['before', 'after'] as const) {
+  test(`P1.5 segmented ${boundary}-rename rejection preserves authenticated publication semantics`, async () => {
+    await withCommittedAttachment(async (store, _original, generationId) => {
+      let injected = false;
+      fsPromises.rename = atRenameOnce(
+        fsPromises.rename,
+        join(store.dir, 'CURRENT'),
+        boundary,
+        () => {
           injected = true;
-          throw Object.assign(new Error('synthetic post-rename EIO'), { code: 'EIO' });
-        }
-      };
+          throw Object.assign(new Error('synthetic rejected rename'), {
+            code: boundary === 'before' ? 'EACCES' : 'EIO',
+          });
+        },
+      );
       const b = await store.stageAttachment(document('a.txt', ['bravo']));
-      const committed = await store.commit([b]);
+      if (boundary === 'before') {
+        await assert.rejects(store.commit([b]), /synthetic rejected rename/);
+        assert.equal(
+          JSON.parse(await readFile(join(store.dir, 'CURRENT'), 'utf8')).generationId,
+          generationId,
+        );
+        assert.equal(store.isPublicationUncertain(), false);
+      } else {
+        const committed = await store.commit([b]);
+        assert.equal(committed.publication, 'rename-authenticated-after-error');
+        assert.equal(committed.maintenanceWarning, 'INDEX_DURABILITY_UNCERTAIN');
+        assert.equal(
+          JSON.parse(await readFile(join(store.dir, 'PREVIOUS'), 'utf8')).generationId,
+          generationId,
+        );
+        assert.equal(
+          (await store.load()).generation?.generationId,
+          committed.generation.generationId,
+        );
+      }
       assert.equal(injected, true);
-      assert.equal(committed.publication, 'rename-authenticated-after-error');
-      assert.equal(committed.maintenanceWarning, 'INDEX_DURABILITY_UNCERTAIN');
-      assert.equal(
-        JSON.parse(await readFile(join(store.dir, 'PREVIOUS'), 'utf8')).generationId,
-        first.generation.generationId,
-      );
-      assert.equal(
-        (await store.load()).generation?.generationId,
-        committed.generation.generationId,
-      );
-    } finally {
-      (fsPromises as { rename: typeof rename }).rename = rename;
-    }
+    });
   });
-});
+}
 
 test('P1.5 segmented corrupt CURRENT falls back through INFLIGHT_PREVIOUS', async () => {
-  await fixture(async (parent) => {
-    const store = await SegmentedGenerationStore.open(parent, ROOT);
-    const a = await store.stageAttachment(document('a.txt', ['alpha']));
-    const first = await store.commit([a]);
+  await withCommittedAttachment(async (store, _original, generationId) => {
     const b = await store.stageAttachment(document('a.txt', ['bravo']));
     await store.commit([b]);
     await writeFile(join(store.dir, 'CURRENT'), '{corrupt-current');
-    const recovered = await (await SegmentedGenerationStore.open(parent, ROOT)).load();
+    const recovered = await (
+      await SegmentedGenerationStore.open(join(store.dir, '..'), ROOT)
+    ).load();
     assert.equal(recovered.recovered, true);
-    assert.equal(recovered.generation?.generationId, first.generation.generationId);
+    assert.equal(recovered.generation?.generationId, generationId);
   });
 });
 
 test('P1.5 segmented ambiguous CURRENT rejects further writes', async () => {
-  await fixture(async (parent) => {
-    const store = await SegmentedGenerationStore.open(parent, ROOT);
-    const a = await store.stageAttachment(document('a.txt', ['alpha']));
-    await store.commit([a]);
-    const rename = fsPromises.rename;
-    let injected = false;
-    try {
-      (fsPromises as { rename: typeof rename }).rename = async (source, destination) => {
-        await rename(source, destination);
-        if (!injected && String(destination) === join(store.dir, 'CURRENT')) {
-          injected = true;
-          await writeFile(String(destination), '{ambiguous');
-          throw Object.assign(new Error('synthetic ambiguous EIO'), { code: 'EIO' });
-        }
-      };
-      const b = await store.stageAttachment(document('a.txt', ['bravo']));
-      await assert.rejects(store.commit([b]), /INDEX_PUBLICATION_UNCERTAIN/);
-      assert.equal(store.isPublicationUncertain(), true);
-      await assert.rejects(store.commit([a]), /INDEX_PUBLICATION_UNCERTAIN/);
-    } finally {
-      (fsPromises as { rename: typeof rename }).rename = rename;
-    }
+  await withCommittedAttachment(async (store, original) => {
+    fsPromises.rename = atRenameOnce(
+      fsPromises.rename,
+      join(store.dir, 'CURRENT'),
+      'after',
+      async (destination) => {
+        await writeFile(destination, '{ambiguous');
+        throw Object.assign(new Error('synthetic ambiguous EIO'), { code: 'EIO' });
+      },
+    );
+    const b = await store.stageAttachment(document('a.txt', ['bravo']));
+    await assert.rejects(store.commit([b]), /INDEX_PUBLICATION_UNCERTAIN/);
+    assert.equal(store.isPublicationUncertain(), true);
+    await assert.rejects(store.commit([original]), /INDEX_PUBLICATION_UNCERTAIN/);
   });
 });
 
@@ -522,6 +517,7 @@ test(
               extracts++;
               throw Error('unexpected extraction');
             },
+            projectionCompatibility: async () => () => true,
             verify: async () => {},
             close: async () => {},
           },
@@ -610,26 +606,33 @@ async function nativeTextEngine(
   const reader = await BoundedVaultReader.openWithScope(
     vault,
     () => paths,
-    { ...fixed, current: () => !abort.signal.aborted, retirementSignal: abort.signal },
+    {
+      ...fixed,
+      current: () => !abort.signal.aborted,
+      retirementSignal: abort.signal,
+    },
     true,
   );
-  const engine = new StandaloneEngine(
-    reader,
-    await GenerationStore.open(join(parent, 'index'), reader.rootId),
-    { parse: async (path, raw, id) => parseMarkdown(path, raw, id), close: async () => {} },
-    undefined,
-    undefined,
-    {
-      parse: async (path, raw) => ({
-        ...document(path, Buffer.from(raw).toString('utf8').split('\n')),
-        scopeId: reader.rootId,
-      }),
-      verify,
-      close: async () => {},
-    },
-    withCard ? (_card, target) => target : undefined,
-  );
-  return { engine, vault, abort };
+  const defaultPort: AttachmentPort = {
+    parse: async (path, raw) => ({
+      ...document(path, Buffer.from(raw).toString('utf8').split('\n')),
+      scopeId: reader.rootId,
+    }),
+    projectionCompatibility: async () => () => true,
+    verify,
+    close: async () => {},
+  };
+  const open = async (overrides: Partial<AttachmentPort> = {}) =>
+    new StandaloneEngine(
+      reader,
+      await GenerationStore.open(join(parent, 'index'), reader.rootId),
+      { parse: async (path, raw, id) => parseMarkdown(path, raw, id), close: async () => {} },
+      undefined,
+      undefined,
+      { ...defaultPort, ...overrides },
+      withCard ? (_card, target) => target : undefined,
+    );
+  return { engine: await open(), vault, abort, open, defaultPort };
 }
 
 test('native evidence verification failure counts a source once across multiple candidates', async () => {
@@ -714,3 +717,67 @@ for (const route of ['attachment', 'related'] as const) {
     });
   });
 }
+
+test('persisted native projections migrate on runtime identity change and reuse on compatible restart', async () => {
+  await fixture(async (parent) => {
+    const { engine, vault, abort, open, defaultPort } = await nativeTextEngine(
+      parent,
+      ['migration needle'],
+      async () => {},
+      true,
+    );
+    let current = engine;
+    const updated = { ...IDENTITY, buildId: hash('new-build'), runtimeId: hash('new-runtime') };
+    let extracts = 0;
+    const next: Partial<AttachmentPort> = {
+      projectionCompatibility: async () => (doc) =>
+        canonical(doc.attachmentIdentity) === canonical(updated),
+      parse: async (...args) => {
+        extracts++;
+        return { ...(await defaultPort.parse(...args)), attachmentIdentity: updated };
+      },
+      verify: async (doc) => {
+        assert.deepEqual(doc.attachmentIdentity, updated);
+      },
+    };
+    const restart = async (overrides: Partial<AttachmentPort>) => {
+      await current.close();
+      current = await open(overrides);
+      await current.start();
+      await current.whenIdle();
+    };
+    try {
+      await current.start();
+      await current.whenIdle();
+      const old = current.status().generationId;
+      await restart(next);
+      assert.equal(extracts, 1);
+      const migrated = current.status().generationId;
+      assert.notEqual(migrated, old);
+      assert.equal(current.status().status, 'ready');
+      assert.equal((await current.search(search('migration needle'))).hits[0]?.sourceId, 'a.txt');
+      await restart(next);
+      assert.equal(extracts, 1);
+      assert.equal(current.status().generationId, migrated);
+      await restart({
+        projectionCompatibility: async () => {
+          throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
+        },
+        parse: async () => {
+          throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
+        },
+      });
+      assert.equal(current.status().error, 'ATTACHMENT_UNAVAILABLE');
+      assert.equal(current.status().attachmentCoverage?.txt.unavailable, 1);
+      assert.equal((await current.search(search('migration needle'))).hits.length, 0);
+      assert.equal((await current.search(search('a.txt'))).hits[0]?.sourceId, 'card.md');
+      await restart(next);
+      assert.equal(extracts, 2);
+      assert.equal((await current.search(search('migration needle'))).hits[0]?.sourceId, 'a.txt');
+      assert.equal(await readFile(join(vault, 'a.txt'), 'utf8'), 'migration needle');
+    } finally {
+      await current.close();
+      abort.abort();
+    }
+  });
+});

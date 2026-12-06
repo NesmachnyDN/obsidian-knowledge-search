@@ -28,7 +28,11 @@ export function planReconciliationPublication(
   segmented: boolean,
   scope: HardSearchScope | undefined,
   generationAllowed: (generation: IndexGeneration) => boolean,
-): { next: IndexGeneration | null; allowedDocuments: MixedInput[]; candidateId: string | null } {
+): {
+  next: IndexGeneration | null;
+  allowedDocuments: MixedInput[];
+  candidateId: string | null;
+} {
   const next = segmented ? null : makeGeneration(rootId, draft.documents() as SourceVersion[]);
   const allowedDocuments = draft.documents();
   if (scope && allowedDocuments.some((doc) => !scope.allows(doc.sourceId)))
@@ -56,7 +60,9 @@ export function admitLoadedGeneration(
   // scope. Never expose it or reuse its parsed documents while rebuilding.
   const excluded = result.generation !== null && !generationAllowed(result.generation);
   state.load(excluded ? null : result.generation, result.recovered || excluded);
-  const migration = state.generation?.documents.some((doc) => !currentProjection(doc));
+  const migration = state.generation?.documents.some(
+    (doc) => doc.sourceType !== 'markdown' || !currentProjection(doc),
+  );
   const loadError = result.error ?? (migration ? 'RECONCILING' : null);
   recordState(
     loadedStatus(excluded, !!result.generation, result.error, loadError, result.recovered),

@@ -14,7 +14,9 @@ import type { SearchSettings } from './settings';
 import type { SearchController } from './controller';
 import type { StandaloneHostLifecycleOwner } from '../standalone/host-lifecycle-owner';
 
-export type RootedNativeLease = NativeExclusionLease & { readonly rootPath: string };
+export type RootedNativeLease = NativeExclusionLease & {
+  readonly rootPath: string;
+};
 export type NativeStandaloneOwner = StandaloneHostLifecycleOwner<
   StandaloneEngine,
   BoundedVaultReader,
@@ -138,7 +140,12 @@ function unavailableAttachmentPort(): AttachmentPort {
   const unavailable = async () => {
     throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
   };
-  return { parse: unavailable, verify: unavailable, close: async () => {} };
+  return {
+    projectionCompatibility: unavailable,
+    parse: unavailable,
+    verify: unavailable,
+    close: async () => {},
+  };
 }
 function attachmentLinks(
   config: SearchSettings['attachments'],
