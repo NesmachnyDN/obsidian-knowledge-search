@@ -39,3 +39,5 @@ Use states Proposed, Accepted, Superseded or Rejected. Do not mark an experiment
 - [ADR-0026 — Minimum operation ownership and completion](0026-minimum-operation-ownership.md) — Proposed P0.1 design; B-07 evidence reconciliation and bounded P0.2 contract; independent acceptance pending.
 
 - [ADR-0027 — Practical document-search MVP first](0027-practical-mvp-first.md) — Maintainer-authorized 2026-11-30 sequencing; native-text checkpoint, measured scale, priority formats and local CLI before AI. Independent documentation acceptance required.
+
+- [ADR-0028 — Zero-setup practical search and configurable AI](0028-zero-setup-practical-search.md) — Owner-confirmed 2026-12-06 target refinement; standard-asset packaging and bundled practical native-text routes before optional model/provider portability; independent DOCS_ONLY acceptance required.

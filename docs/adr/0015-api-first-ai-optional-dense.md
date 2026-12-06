@@ -36,3 +36,5 @@ A separate scoped SDD implementation slice must establish provider contracts/con
 ## Prospective classification refinement
 
 [ADR-0019](0019-note-processing-policy.md) refines decision 6 for future accepted role/profile implementations: verified absent/exact external note Properties can establish eligibility, not authorization; unresolved or private sources deny external processing, explicit restrictive rules win, and free-text handling, exact consent and provider admission remain separate. Historical stricter runtime and acceptance evidence remain unchanged until independent implementation acceptance.
+
+**ADR-0028 refinement:** optional independently selectable model/provider adapters and editable presets are the target; legacy BGE-M3 remains experimental compatibility debt, not a mandatory product profile. Existing per-role gates and consent/index identity remain. See [ADR-0028](0028-zero-setup-practical-search.md).

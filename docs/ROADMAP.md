@@ -12,6 +12,8 @@ Dependency-order plan. Consult merged PRs for completion state; listed outcomes 
 
 **2026-11-30 practical MVP overlay (ADR-0027):** [Decision](adr/0027-practical-mvp-first.md). Maintainer authorizes bounded native-text delivery, separate OCR admission, practical scale, XLSX/PPTX/ArchiMate/CSV/TXT and shared local CLI before optional AI work. This changes scheduling and the practical MVP milestone, not historical gates or full-profile requirements.
 
+**2026-12-06 zero-setup practical MVP overlay (ADR-0028):** [Decision](adr/0028-zero-setup-practical-search.md). Within P1.5 and existing 06F.1/06G.1, deliver standard-asset autonomous core packaging, then benchmark and deliver bundled practical native-text parsers, then clean-install and operational qualification. No mandatory external runtime or provider; optional heavy OCR and full-profile gates preserved. After practical MVP, extend model/provider-independent adapters and plan legacy BGE migration/retirement within existing P2/P3 and #66/#57/#58/#70; retain per-role gates. Reconcile this DOCS_ONLY decision before implementation. No renumbering or closure of historical slices.
+
 | Priority | Deliverable and exit gate |
 |---|---|
 | P0.1 | Reconcile #155 review evidence; [minimum ownership design](prompts/OKS-06-P0-OWNERSHIP-DESIGN.md), independent DOCS_ONLY acceptance before code. |
@@ -22,7 +24,7 @@ Dependency-order plan. Consult merged PRs for completion state; listed outcomes 
 | P1.3a | Practical scale: measured safe document/page/cache/index envelope, incremental lifecycle and failure isolation; replace experimental caps only after evidence. |
 | P1.3b | XLSX/PPTX/ArchiMate/CSV/TXT local text/structure adapters (#113/#116), authentic locators and independent per-format acceptance. |
 | P1.4 | Local assistant CLI through the same authoritative retrieval API, bounded evidence, existing Properties/status/project filters and offline operation. |
-| P1.5 | Practical document MVP installation, realistic corpus and workflow measurements; real deployment separately authorized. |
+| P1.5 | Standard-asset autonomous core packaging, zero-setup practical native-text installation across all eight formats per ADR-0028, realistic corpus and workflow measurements; real deployment separately authorized. |
 | Deferred | OCR scans/images and remaining ADR-0017 format families; preserve their independent quality, security and full-profile gates. |
 | P2 | After practical MVP: scoped lexical RAG/chat (#70), applicable policy/corpus (#78/#79/#136–138), independently admitted actual generation and host. |
 | P3 | Optional dense/hybrid/rerank/graph extensions, remaining format/cache/runtime/portability and portable artifacts; independent per-claim gates, one active dense generation. Scale and incremental correctness are prerequisites wherever required by the claimed vertical. |
