@@ -318,6 +318,9 @@
     win.setBounds(originalBounds);
     await p.updateSettings(initial);
     await wait(() => p.standalone?.status().status === 'ready', 'RESTORE_READY');
+    // Restore the presentation state too: the next UX scenario shares this host.
+    for (const group of root().querySelectorAll('details[data-oks-group]')) group.open = false;
+    await sleep(80);
     app.setting.close();
   }
   return (
