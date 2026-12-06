@@ -1,0 +1,9 @@
+# Settings — task guidance and progressive disclosure
+
+Base 4a5a611d079c72928dab6ccbfbbab414c8458867. Maintainer feedback: the current form is difficult to configure, and explanations read like internal engineering notes. Authority: CAP-07/08/09/10, UX-AC01–10, ADR-0023/0024/0027, SDD.
+
+Keep the existing settings schema, role configuration, persistence, runtime admission, permissions, hard scope, index operations and Basic/Expert semantics. No new capability, provider, installer, secret storage or automatic download. Prefer the native Obsidian controls, existing editor/draft ownership and native disclosure for optional groups; no second settings model.
+
+Put everyday local search, document search and maintenance ahead of optional AI. Explain what each setting does, what to enter, when it is needed and what Save changes. Document the eight practical formats and limitations of image-only/OCR and AI coexistence. Keep older separate document processing, advanced index operations and JSON policies under clearly named disclosures, without hiding active configuration summaries or losing drafts. Explain provider purpose, actual supported connection address, model/revision alias, token usage, limits and steps. Distinguish real statuses/errors from static help. Remove engineering acceptance/gate/fixture vocabulary from user guidance; retain truthful unavailable states, actionable restrictions and destructive-operation warnings.
+
+Review EN and RU copy including validation, confirmation and connection check. Update focused unit and real synthetic host assertions; retain prior lifecycle, draft, role, access, focus, no-egress and destructive-action checks. Exact-base quality, full regression, package, native EN/RU verification and independent exact-HEAD review required before delivery. No change to production Vault without separate rollout authorization.

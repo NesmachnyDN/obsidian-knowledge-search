@@ -135,8 +135,18 @@ do not assume dense or hybrid execution from a configured connection.
 
 ## Documents and indexing
 
-**Documents** presents current local processing status, with an explicit
-**Configure documents** editor. When local ingestion is disabled, runtime
+The primary **Documents** section precedes AI settings. For native document
+text search, open **Configure native document search**, enable the draft, and
+enter the two paths for the already installed extraction runtime. Markdown,
+PDF, DOCX, XLSX, PPTX, ArchiMate, CSV and TXT are the practical formats; scanned
+pages and images are not recognized by the native-text mode. The normal
+search and AI/legacy processing coexistence restrictions remain unchanged.
+Paths are hidden when the native document draft is disabled. A complete
+zero-setup document distribution and configurable-model delivery are tracked
+in [the product feedback on #167](https://github.com/NesmachnyDN/obsidian-knowledge-search/issues/167#issuecomment-7452311377), not implemented by this UX change.
+
+The collapsed **Additional document tools (legacy mode)** group presents
+current local processing status, with an explicit **Configure documents** editor. When local ingestion is disabled, runtime
 paths are hidden. On enabling the draft, only the paths relevant to the
 selected PDF extraction mode are shown: native text, OCR, structured layout,
 or structured+OCR. Missing required trusted paths prevent Save. The same
@@ -144,7 +154,10 @@ section can ingest the active synthetic/authorized document manually; there
 is no automatic whole-Vault ingestion, model setup, or download.
 
 **Index & maintenance** displays the committed offline index state and
-two optional index paths separately. Source and record counts **do not
+two optional index paths separately. Legacy index operations are in a collapsed
+**Separate document index (legacy mode)** group; the actual fixed BGE-M3
+restriction is explained inside that group, not presented as a requirement
+for normal search. Source and record counts **do not
 measure total coverage** without an authoritative denominator. The last
 verified basic request shows requested and executed modes when available.
 
@@ -224,6 +237,11 @@ OKS_06UX_TEST=1 OKS_HOST_NO_ROUTE=1 \
   OKS_STANDALONE_PACKAGE_DIR="$PWD/build/standalone-package" \
   bash scripts/obsidian-host-smoke.sh
 ```
+
+The UX harness also checks collapsed optional groups and the native-document
+setup instructions and conditional path fields in EN/RU. The policy editor
+remains accessible under its collapsed group. Localized text is bundled as a
+static JSON catalog; tests check placeholder parity and typed state coverage.
 
 The UX harness validates real Obsidian Settings DOM, offline typed source
 search, configuration drafts/failure retention, role isolation, conditional

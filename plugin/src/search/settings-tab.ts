@@ -22,6 +22,7 @@ import {
   restoreSettingsFocus,
   t,
   heading,
+  settingsDetails,
   settingsAlert as alert,
 } from './settings-layout';
 import { renderOverview, type BasicResponse } from './settings-status-sections';
@@ -107,7 +108,7 @@ export class SearchSettingsTab extends PluginSettingTab {
       return true;
     } catch {
       // No full redraw after failure; preserve the exact draft, focus and committed state.
-      error.textContent = t('Could not save. The unsaved draft is retained; retry or cancel.');
+      error.textContent = t('Could not save. Your unsaved draft is retained; retry or cancel.');
       return false;
     }
   }
@@ -150,21 +151,26 @@ export class SearchSettingsTab extends PluginSettingTab {
 
   private showSearch(root: HTMLElement): void {
     const section = heading(root, 'Search & scope');
+    section.createEl('p', {
+      text: t(
+        'Search respects excluded files and folders in Obsidian. Change the scope in Obsidian settings, not here.',
+      ),
+    });
     for (const [key, name, explanation] of [
       [
         'enabled',
         'Enable offline search',
-        'Disable to stop indexing and clear results. Original notes remain untouched.',
+        'Keep enabled for local search. Turning it off stops indexing and clears search results; original files remain unchanged.',
       ],
       [
         'paused',
         'Pause indexing',
-        'Resume to reconcile source changes. Evidence is always verified.',
+        'Pause automatic index updates temporarily. Turn this off to catch up with changed files. Search still checks original files.',
       ],
       [
         'propertiesEnabled',
         'Enable typed Properties filters',
-        'Explicit typed filtering in the search view.',
+        'Use existing note properties, such as project, status or type, as search filters. Property values are not changed.',
       ],
     ] as const) {
       const status = alert(section);
@@ -189,7 +195,9 @@ export class SearchSettingsTab extends PluginSettingTab {
     const error = alert(section);
     new Setting(section)
       .setName(t('Results per search'))
-      .setDesc(t('Whole number between 1 and 50. Applied only when Save is selected.'))
+      .setDesc(
+        t('Limit the number of results shown per search (1–50). Save to apply the new limit.'),
+      )
       .addText((text) => {
         text.inputEl.type = 'number';
         text.inputEl.setAttribute('aria-label', t('Results per search'));
@@ -260,6 +268,7 @@ export class SearchSettingsTab extends PluginSettingTab {
       openAdvanced: this.openAdvanced ? () => this.openAdvanced?.() : undefined,
       redraw: () => this.display(),
       refreshReadOnly: () => this.refreshReadOnly(),
+      openEditors: this.openEditors,
     });
   }
 
@@ -303,7 +312,7 @@ export class SearchSettingsTab extends PluginSettingTab {
       .setName(t('Settings view'))
       .setDesc(
         t(
-          'Basic/Expert changes the presentation only, not providers, permissions or index activity.',
+          'Basic shows everyday settings. Expert also shows technical parameters and diagnostics. Switching views changes only what is displayed.',
         ),
       )
       .addDropdown((dropdown) => {
@@ -325,12 +334,20 @@ export class SearchSettingsTab extends PluginSettingTab {
       });
     this.showOverview(root);
     this.showSearch(root);
+    this.showDocuments(root);
+    this.showIndex(root);
     const ai = heading(root, 'AI capabilities (optional)');
     ai.createEl('p', {
       text: t(
-        'Configure each task independently. Preferences are not readiness or permission to disclose content. Connection-check credentials are temporary and never saved.',
+        'Use AI only if you need search by meaning, result ranking or answers. Configure each task separately: enter service address and model, check the connection where available, then save. Sending note content always requires permission.',
       ),
     });
+    if (this.current().attachments?.enabled)
+      ai.createEl('p', {
+        text: t(
+          'AI operations are unavailable while document search is enabled. To use AI with Markdown, turn off document search first. Saved AI connections are kept.',
+        ),
+      });
     this.releaseProviderChecks = renderProviderSettings(
       ai,
       this.app,
@@ -345,10 +362,15 @@ export class SearchSettingsTab extends PluginSettingTab {
       (focusKey) => this.display(focusKey),
       this.aiOperationStatus,
     );
-    this.policyEditor.showEffectivePolicy(root);
-    if (!this.current().effectivePolicy) this.policyEditor.showMarkingRules(root);
-    this.showDocuments(root);
-    this.showIndex(root);
+    const policy = settingsDetails(
+      root,
+      this.openEditors,
+      'processing-policy',
+      'AI access rules',
+      'These rules limit which notes can be used by AI. Change them only if you manage access policy.',
+    );
+    this.policyEditor.showEffectivePolicy(policy);
+    if (!this.current().effectivePolicy) this.policyEditor.showMarkingRules(policy);
     if (expert) {
       this.graphEditor.render(root);
       this.showExpert(root);

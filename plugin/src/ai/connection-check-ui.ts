@@ -12,7 +12,7 @@ const f = (source: string, values: Record<string, string | number>): string =>
 function failureText(error: ProviderFailureCode): string {
   const messages: Partial<Record<ProviderFailureCode, string>> = {
     CONFIG_INVALID: 'Check the connection settings and embedding dimension.',
-    ENDPOINT_DENIED: 'This endpoint is not supported by the local HTTP adapter.',
+    ENDPOINT_DENIED: 'For this check, enter an HTTP address in the form http://127.0.0.1:PORT.',
     UNAUTHENTICATED: 'Authentication failed. Check the bearer token.',
     FORBIDDEN: 'Access denied. Check provider permissions.',
     RATE_LIMITED: 'Provider rate limit reached.',
@@ -26,6 +26,31 @@ function failureText(error: ProviderFailureCode): string {
     CANCELLED: 'Connection check cancelled.',
   };
   return t(messages[error] ?? 'Connection check unavailable.');
+}
+
+function checkResultText(
+  result: NonNullable<Awaited<ReturnType<ConnectionCheckSession['run']>>>,
+): string {
+  return result.ok
+    ? result.dimension === undefined
+      ? f(
+          'Connection works ({ms} ms). Save the connection to keep these settings. Content requests require permission separately.',
+          {
+            ms: result.elapsedMs,
+          },
+        )
+      : f(
+          'Connection works ({ms} ms); vector length: {dimension}. Save the connection, then prepare the semantic index in Search.',
+          {
+            ms: result.elapsedMs,
+            dimension: result.dimension,
+          },
+        )
+    : f('Check failed ({ms} ms): {reason} ({code})', {
+        ms: result.elapsedMs,
+        reason: failureText(result.error),
+        code: result.error,
+      });
 }
 
 /** Transient UI only. No token or test outcome reaches the preference model. */
@@ -60,7 +85,11 @@ export function renderConnectionCheck(
       ? undefined
       : new Setting(form)
           .setName(t('Expected embedding dimension'))
-          .setDesc(t('Required by the local adapter (1–4096); this test value is not saved.'))
+          .setDesc(
+            t(
+              'Enter the number of values in one embedding vector (1–4096) from the model documentation. Used only for this check.',
+            ),
+          )
           .addText((text) => {
             dimension = text.inputEl;
             dimension.type = 'number';
@@ -77,7 +106,11 @@ export function renderConnectionCheck(
       ? undefined
       : new Setting(form)
           .setName(t('One-check bearer token'))
-          .setDesc(t('Used only for this test and never saved.'))
+          .setDesc(
+            t(
+              'Enter the API token required by the local service. It is cleared after the check and is not saved.',
+            ),
+          )
           .addText((text) => {
             token = text.inputEl;
             token.type = 'password';
@@ -125,23 +158,7 @@ export function renderConnectionCheck(
         status.textContent = failureText('CANCELLED');
         return;
       }
-      status.textContent = result.ok
-        ? result.dimension === undefined
-          ? f('Check passed ({ms} ms). No search or disclosure authorization granted.', {
-              ms: result.elapsedMs,
-            })
-          : f(
-              'Check passed ({ms} ms); vector dimension: {dimension}. No index compatibility verified.',
-              {
-                ms: result.elapsedMs,
-                dimension: result.dimension,
-              },
-            )
-        : f('Check failed ({ms} ms): {reason} ({code})', {
-            ms: result.elapsedMs,
-            reason: failureText(result.error),
-            code: result.error,
-          });
+      status.textContent = checkResultText(result);
     });
   });
   function reset(clearSecret = true): void {
@@ -156,12 +173,12 @@ export function renderConnectionCheck(
     row.setDesc(
       t(
         draft.transport === 'cloud'
-          ? 'Cloud connection checks require a supported cloud adapter.'
+          ? 'Cloud connection checks are unavailable. Use a local HTTP service to test a connection.'
           : role === 'reranking'
-            ? 'Reranker check unavailable until the actual runtime profile is accepted.'
+            ? 'Connection check is unavailable for result ranking.'
             : unsupportedOrigin()
-              ? 'This endpoint is not supported by the local HTTP adapter.'
-              : 'Runs one synthetic request using the draft. No Vault content, saving or indexing. Provider charges may apply.',
+              ? 'For this check, enter an HTTP address in the form http://127.0.0.1:PORT.'
+              : 'Send one test request using the entered settings. No notes are sent and nothing is saved or indexed. The service may charge for the request.',
       ),
     );
     button.setDisabled(!enabled);

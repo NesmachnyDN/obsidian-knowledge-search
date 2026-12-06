@@ -81,6 +81,9 @@ const layout = `
   visibility: hidden !important;
   pointer-events: none;
 }
+.oks-settings-layout details { margin-block: 0.75em; }
+.oks-settings-layout summary { cursor: pointer; font-weight: var(--font-medium); padding: 8px; overflow-wrap: anywhere; }
+.oks-settings-layout details > p { padding-inline: 8px; color: var(--text-muted); }
 .oks-settings-layout p, .oks-settings-layout h2,
 .oks-settings-layout h3 { overflow-wrap: anywhere; }
 `;
@@ -141,13 +144,37 @@ export function settingsDisclosure(
   };
 }
 
+/** Native keyboard-accessible disclosure; reuse the tab's presentation-only open state. */
+export function settingsDetails(
+  parent: HTMLElement,
+  openEditors: Set<string>,
+  key: string,
+  title: string,
+  help: string,
+): HTMLElement {
+  const details = parent.createEl('details');
+  details.dataset.oksGroup = key;
+  details.open = openEditors.has(key);
+  details.createEl('summary', { text: t(title) });
+  details.createEl('p', { text: t(help) });
+  details.addEventListener('toggle', () => {
+    if (!details.isConnected) return;
+    if (details.open) openEditors.add(key);
+    else openEditors.delete(key);
+  });
+  return details;
+}
+
 export function draftTextRow(
   form: HTMLElement,
   label: string,
   value: string,
   change: (value: string) => void,
+  help?: string,
 ): HTMLElement {
-  return new Setting(form).setName(t(label)).addText((text) => {
+  const row = new Setting(form).setName(t(label));
+  if (help) row.setDesc(t(help));
+  return row.addText((text) => {
     text.inputEl.setAttribute('aria-label', t(label));
     return text.setValue(value).onChange(change);
   }).settingEl;
@@ -163,11 +190,18 @@ export function draftPathRows(
   draft: { interpreter: string; entry: string },
   labels: readonly [string, string],
   changed: () => void,
+  help?: readonly [string, string],
 ): HTMLElement[] {
   return (['interpreter', 'entry'] as const).map((key, index) =>
-    draftTextRow(form, labels[index]!, draft[key], (value) => {
-      draft[key] = value;
-      changed();
-    }),
+    draftTextRow(
+      form,
+      labels[index]!,
+      draft[key],
+      (value) => {
+        draft[key] = value;
+        changed();
+      },
+      help?.[index],
+    ),
   );
 }

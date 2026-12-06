@@ -231,6 +231,8 @@
     }
     assert(row('Results per search').querySelector('input').value === '25', 'FAILED_SAVE_DRAFT');
     press(row('Results draft'), 'Cancel');
+    root().querySelector('[data-oks-group="extra-documents"] > summary').click();
+    await new Promise((r) => setTimeout(r, 80));
     press(row('Processing setup'), 'Configure documents');
     assert(
       !visible(row('PDF processing mode')) && !visible(row('Local OCR language assets')),
@@ -264,6 +266,8 @@
     await chooseMode('basic');
     theme(false);
     assert(p.standalone.status().generationId === before, 'MODE_GENERATION');
+    root().querySelector('[data-oks-group="extra-index"] > summary').click();
+    await new Promise((r) => setTimeout(r, 80));
     await capture('maintenance', row('Legacy document index operations'));
     result.maintenance = fit('MAINTENANCE');
     await capture('api-index-separate', row('API dense index (selected Markdown corpus)'));
@@ -285,7 +289,7 @@
     app.setting.activeTab.display();
     assert(p.advancedHealth.snapshot().status === 'failed', 'SYNTHETIC_HEALTH_FAILURE');
     assert(
-      row('Optional local capabilities').textContent.includes('transport state: failed') &&
+      row('Optional local capabilities').textContent.includes('service status: failed') &&
         row('Optional local capabilities').textContent.includes('enabled for manual use'),
       'MIGRATED_SUMMARY',
     );

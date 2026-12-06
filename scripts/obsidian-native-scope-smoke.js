@@ -365,7 +365,7 @@ async (phase) => {
         for (let i = 0; i < 80 && !section()?.textContent.includes(reason); i++) await delay(50);
         assert(section()?.textContent.includes(reason), 'POLICY_UI_' + reason);
       };
-      assert(section(), 'POLICY_UI_SECTION');
+      section().closest('details').open = true;
       edit('denied');
       await expectDecision('default-denied');
       edit('eligible');

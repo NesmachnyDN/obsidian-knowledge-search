@@ -121,7 +121,7 @@ export function providerDraft(input: ProviderDraft): DraftResult<ProviderConfig>
   if (candidate.state !== 'configured')
     return fail(
       'provider',
-      'Use a canonical loopback origin or approved HTTPS origin, model/revision IDs, and bounded limits.',
+      'Check the address, model ID, revision and limits. Use a local address with an explicit port or an HTTPS cloud address without a path.',
     );
   return { ok: true, value: candidate };
 }

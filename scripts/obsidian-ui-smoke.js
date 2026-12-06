@@ -229,13 +229,13 @@
     Configure: 'Настроить',
     'Model ID': 'Идентификатор модели',
     'Model revision': 'Ревизия модели',
-    'Draft preferences': 'Черновик параметров',
+    'Draft preferences': 'Параметры подключения',
     'Save connection': 'Сохранить подключение',
     'Disable role': 'Отключить роль',
     Disabled: 'Отключён',
-    'Delete derived offline index': 'Удалить производный автономный индекс',
-    'Confirm derived-index cleanup': 'Подтвердить очистку производного индекса',
-    'Delete derived files': 'Удалить производные файлы',
+    'Delete derived offline index': 'Удалить локальный индекс',
+    'Confirm derived-index cleanup': 'Подтвердить удаление индекса',
+    'Delete derived files': 'Удалить индекс',
     'API origin': 'Базовый адрес API',
   };
   const exactLabel = (actual, name) =>

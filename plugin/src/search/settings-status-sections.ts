@@ -21,7 +21,7 @@ type IndexStatusState = Pick<OverviewState, 'current' | 'searchStatus'> & {
 export function renderOverview(root: HTMLElement, state: OverviewState): void {
   const section = heading(root, 'Overview');
   const s = state.searchStatus?.();
-  new Setting(section).setName(t('Offline Markdown search')).setDesc(
+  new Setting(section).setName(t('Local search')).setDesc(
     s
       ? f('Status: {status}; {enabled}; {paused}; error: {error}.', {
           status: st(s.status),
@@ -29,7 +29,7 @@ export function renderOverview(root: HTMLElement, state: OverviewState): void {
           paused: t(s.paused ? 'paused' : 'not paused'),
           error: s.error ?? t('none'),
         })
-      : t('State not yet available. No AI service is required.'),
+      : t('Search status is not available yet. Use Refresh to check again.'),
   );
   const roles = state.current().ai;
   const active = (Object.keys(roles) as (keyof typeof roles)[]).filter(
@@ -50,18 +50,18 @@ export function renderOverview(root: HTMLElement, state: OverviewState): void {
           )
           .join('; ') +
           '. ' +
-          t('Configuration is not execution authorization.')
-      : t('All optional AI roles are disabled. Basic search works without an API.'),
+          t('Confirm each request before sending note content.')
+      : t('AI is off. Local search does not need an AI connection.'),
   );
   const settings = state.current();
   const health = state.health();
   const ingestion = state.ingestionStatus?.();
   new Setting(section).setName(t('Optional local capabilities')).setDesc(
     f(
-      'Health-only backend: {backend}; document ingestion: {ingestion}; legacy synthetic probe: {probe}. Health and processing state do not imply AI readiness. Backend and probe setup: Expert.',
+      'Diagnostic service: {backend}; additional document processing: {ingestion}; manual test: {probe}. Diagnostic tools are in Expert view.',
       {
         backend: settings.advanced.enabled
-          ? f('enabled; transport state: {status}', { status: st(health.status) }) +
+          ? f('enabled; service status: {status}', { status: st(health.status) }) +
             (health.error ? ' (' + health.error + ')' : '')
           : t('disabled'),
         ingestion: settings.ingestion.enabled
@@ -69,15 +69,13 @@ export function renderOverview(root: HTMLElement, state: OverviewState): void {
               status: st(ingestion?.status ?? 'unavailable'),
             })
           : t('disabled'),
-        probe: settings.probe.fixtureMode
-          ? t('enabled for manual use; not a running-state indicator')
-          : t('disabled'),
+        probe: settings.probe.fixtureMode ? t('enabled for manual use') : t('disabled'),
       },
     ),
   );
   section.createEl('p', {
     text: t(
-      'Basic search works offline with no Python, API key, model or download. Other formats and AI operations require their own independently accepted capability.',
+      'Search notes immediately without internet, Python or an AI account. For attachments, use Documents below.',
     ),
   });
 }
@@ -88,7 +86,7 @@ export function renderIndexStatus(root: HTMLElement, state: IndexStatusState): H
   new Setting(section).setName(t('Offline index')).setDesc(
     basic
       ? f(
-          'Status: {status}; indexed sources: {sources}; records: {records}; busy: {busy}; warning: {warning}; error: {error}. Counts are not an estimate of total Vault coverage.',
+          'Status: {status}; indexed sources: {sources}; records: {records}; busy: {busy}; warning: {warning}; error: {error}. Counts show indexed content only.',
           {
             status: st(basic.status),
             sources: basic.sources,
@@ -108,7 +106,7 @@ export function renderIndexStatus(root: HTMLElement, state: IndexStatusState): H
           executed: st(last.executedMode),
           result: st(last.status),
         })
-      : t('No current search response. Requested and executed modes appear in search results.'),
+      : t('Run a search to see its requested mode and actual result here.'),
   );
   const embedding = state.current().ai.embedding;
   const apiState =
@@ -117,17 +115,23 @@ export function renderIndexStatus(root: HTMLElement, state: IndexStatusState): H
       : embedding.state === 'invalid'
         ? 'Unavailable: invalid saved provider preferences.'
         : embedding.state === 'configured' && embedding.transport === 'cloud'
-          ? 'Unavailable: cloud execution is not supported by the current local API pilot.'
-          : 'Local provider configured; not verified by preferences.';
+          ? 'Cloud requests are unavailable. Use a supported local HTTP connection.'
+          : 'Local provider configured; check the connection before use.';
   new Setting(section)
     .setName(t('API dense index (selected Markdown corpus)'))
     .setDesc(
       t(apiState) +
-        ' ' +
-        t(
-          'Index readiness and coverage are not verified in Settings. Use Open Standalone search → Optional local API dense / hybrid search → Prepare explicit dense index rebuild. Select exact corpus paths and vector dimension, then authorize the operation. No automatic rebuild.',
-        ),
+        (embedding.state === 'configured' && embedding.transport === 'local'
+          ? ' ' +
+            t(
+              'To prepare the semantic index, open Open Standalone search → Optional local API dense / hybrid search → Prepare explicit dense index rebuild. Select the Markdown files and vector length, then confirm. The index is not rebuilt automatically.',
+            )
+          : ''),
     );
+  return section;
+}
+
+export function renderLegacyIndexStatus(section: HTMLElement, state: IndexStatusState): void {
   const retrieval = state.retrievalStatus?.();
   new Setting(section).setName(t('Legacy local BGE-M3 index (documents)')).setDesc(
     retrieval
@@ -142,7 +146,6 @@ export function renderIndexStatus(root: HTMLElement, state: IndexStatusState): H
             error: retrieval.error ?? t('none'),
           },
         )
-      : t('Unavailable / not verified. This is not the API dense index.'),
+      : t('Separate BGE-M3 index unavailable. Enable additional document processing to use it.'),
   );
-  return section;
 }

@@ -206,7 +206,7 @@
       [...role().querySelectorAll('button')].some((el) => el.textContent === cancel),
       'CANCEL_EDITOR_TRANSLATION',
     );
-    button(roleRow(ru ? 'Черновик параметров' : 'Draft preferences'), cancel).click();
+    button(roleRow(ru ? 'Параметры подключения' : 'Draft preferences'), cancel).click();
     const mode = name(selectName).querySelector('select');
     mode.value = 'expert';
     mode.dispatchEvent(new Event('change', { bubbles: true }));

@@ -53,13 +53,13 @@ export class PolicySettingsEditor {
     section.createEl('p', {
       text: t(
         saved
-          ? 'Read-only policy configured. Provider authorization is separate.'
-          : 'Read-only policy not configured.',
+          ? 'Access rules saved. Use Preview active note to check how they apply.'
+          : 'No custom access rules saved. Configure only if you need to change the default policy.',
       ),
     });
     section.createEl('p', {
       text: t(
-        'Saving replaces legacy marking rules. No automatic migration, note writes, lifecycle enrollment or provider authorization.',
+        'Save to replace the old marking rules with this policy. Existing notes and their properties will not change. Requests to AI still require permission.',
       ),
     });
     this.effectiveDraft ??= JSON.stringify(saved ?? defaultEffectivePolicyConfig(), null, 2);
@@ -88,7 +88,7 @@ export class PolicySettingsEditor {
       .setName(t('Effective policy (JSON)'))
       .setDesc(
         t(
-          'Verified absent is denied by default. Private and restrictive rules override eligible. Unknown origin denies origin-dependent rules.',
+          'Edit the JSON rules for deciding which notes may be sent to AI. By default, notes without a verified mark are excluded. Private and restrictive rules take priority.',
         ),
       )
       .addTextArea((text) => {
@@ -183,7 +183,7 @@ export class PolicySettingsEditor {
     const section = heading(root, 'New-material processing rules');
     section.createEl('p', {
       text: t(
-        'Local dry run only. No note writes or provider authorization. Unknown lifecycle or provenance blocks external processing.',
+        'Preview which processing mark the rules would assign to a new note. Preview does not modify the note or permit sending it to AI. Unknown origin or lifecycle excludes the note from external processing.',
       ),
     });
     const saved = this.ports.current().markingRules ?? defaultMarkingRules();
@@ -229,7 +229,7 @@ export class PolicySettingsEditor {
       .setName(t('Ordered rules (JSON)'))
       .setDesc(
         t(
-          'Conditions: folderSegments, importChannel, type, template, tags, properties. Private overrides external.',
+          'Define rules in JSON using folderSegments, importChannel, type, template, tags and properties. A private rule takes priority over an external rule.',
         ),
       )
       .addTextArea((text) => {
