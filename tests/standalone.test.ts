@@ -15,7 +15,6 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 const fsPromises = require('node:fs/promises') as typeof import('node:fs/promises');
 import { WorkerMarkdownParser, type WorkerPort } from '../plugin/src/standalone/worker';
-import { syntheticNodeWorkerPort } from './helpers/browser-worker-port';
 import {
   BOUNDS,
   hash,
@@ -764,15 +763,7 @@ test('event storm is coalesced into bounded full reconciliation', async () => {
   }
 });
 
-test('missing packaged Web Worker asset fails closed; no inline parser fallback', async () => {
-  assert.throws(
-    () =>
-      new WorkerMarkdownParser(
-        join(process.cwd(), '.test-build', 'does-not-exist.js'),
-        syntheticNodeWorkerPort,
-      ),
-    error('PARSER_ASSET_INVALID'),
-  );
+test('worker failure is closed; no inline parser fallback', async () => {
   const { root, reader, store, cleanup } = await setup();
   let fail: () => void = () => {};
   const broken: WorkerPort = {
@@ -783,10 +774,7 @@ test('missing packaged Web Worker asset fails closed; no inline parser fallback'
       fail = handler;
     },
   };
-  const parser = new WorkerMarkdownParser(
-    join(process.cwd(), '.test-build', 'standalone-worker.js'),
-    () => broken,
-  );
+  const parser = new WorkerMarkdownParser(() => broken);
   const engine = new StandaloneEngine(reader, store, parser);
   try {
     await writeFile(join(root, 'boreal.md'), FIXTURE.replace('SSD', 'GPU'));

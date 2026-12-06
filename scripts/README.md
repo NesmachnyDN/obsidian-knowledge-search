@@ -1,6 +1,6 @@
 # Development and packaging tools
 
-`build.mjs` emits `dist/main.js`, `dist/standalone-worker.js` and `dist/manifest.json`, externalizing Obsidian and Node built-ins and rejecting bundled third-party npm packages. `test.mjs` runs synthetic TypeScript tests with a 60-second suite timeout. `licenses.mjs` inventories locked packages and upstream notices (development inventory, not a security audit).
+`build.mjs` emits `dist/main.js` (including the static browser worker) and `dist/manifest.json`, externalizing Obsidian and Node built-ins and rejecting bundled third-party npm packages. `test.mjs` runs synthetic TypeScript tests with a 60-second suite timeout. `licenses.mjs` inventories locked packages and upstream notices (development inventory, not a security audit).
 
 `npm run package:standalone` creates a minimal, deterministic, unsigned local Standalone package under ignored `build/standalone-package/`, with SHA-256/byte ledger in the adjacent `build/standalone-package.sha256.json`. `npm run test:package` adds negative tampering/path/link tests; `node scripts/standalone-package.mjs verify` independently validates the generated package. The packer refuses to overwrite unknown or changed output; for a changed source build remove only the explicitly generated package and ledger. No model downloads, global dependencies, production Vault access or public release actions occur.
 

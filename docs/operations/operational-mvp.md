@@ -4,7 +4,7 @@ This runbook covers the Linux desktop operational profile for the accepted local
 
 ## Runtime boundary
 
-The installed Obsidian plugin ID is `oks-synthetic-evidence` (historical development ID). The release-shaped plugin package contains `main.js`, `manifest.json` and `standalone-worker.js`. The local index and extraction derivatives are host-private application data outside the Vault. Source notes and attachments remain authoritative and are never modified by indexing, search, rebuild, uninstall or rollback.
+The installed Obsidian plugin ID is `oks-synthetic-evidence` (historical development ID). The ADR-0028 standard-asset package candidate contains `main.js` (including the static browser worker) and `manifest.json`. Earlier verified packages contain an additional `standalone-worker.js`; keep all three original files when backing up or restoring those versions. The local index and extraction derivatives are host-private application data outside the Vault. Source notes and attachments remain authoritative and are never modified by indexing, search, rebuild, uninstall or rollback.
 
 Basic Markdown search requires no Python, model or network access. The practical document profile uses the separately admitted local extraction runtime configured for that workstation. It is local-only; it does not confer any AI-provider permission. Embedding, reranking and generation providers remain independently disabled unless a separate accepted profile explicitly enables them.
 
@@ -54,7 +54,7 @@ Do not overwrite an existing package to make the package guard pass. Verify the 
 
 1. Close or disable the old OKS instance before replacing package assets.
 2. Back up the existing OKS plugin directory and OKS host-private derived state only. Do not copy, modify or delete Vault sources, unrelated plugin settings or synchronization configuration.
-3. Install the three verified package assets under `.obsidian/plugins/oks-synthetic-evidence/` in the authorized Vault.
+3. Install all assets from the exact independently accepted package under `.obsidian/plugins/oks-synthetic-evidence/` in the authorized Vault.
 4. Enable the plugin in Obsidian and verify its status before enabling the optional document profile.
 5. Configure only the locally admitted document runtime required for the accepted profile. Do not download models or enable cloud AI as part of this procedure.
 6. Let reconciliation complete. A compatible generation is reused; an incompatible schema or extraction profile is rebuilt explicitly and reports that state rather than silently degrading.

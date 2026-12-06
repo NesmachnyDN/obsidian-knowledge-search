@@ -89,10 +89,7 @@ test(
           privateIndexPath(vault, reader.rootId, 'synthetic'),
           reader.rootId,
         );
-        const parser = new WorkerMarkdownParser(
-          resolve('.test-build/standalone-worker.js'),
-          syntheticNodeWorkerPort,
-        );
+        const parser = new WorkerMarkdownParser(syntheticNodeWorkerPort);
         const port = createVerifiedAttachmentPort(
           root,
           'synthetic',

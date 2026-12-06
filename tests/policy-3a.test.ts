@@ -156,14 +156,7 @@ async function fixture(
     }
     const reader = await BoundedVaultReader.open(root, () => Object.keys(notes));
     const store = await GenerationStore.open(join(root, 'index'), reader.rootId);
-    engine = new StandaloneEngine(
-      reader,
-      store,
-      new WorkerMarkdownParser(
-        join(process.cwd(), '.test-build', 'standalone-worker.js'),
-        syntheticNodeWorkerPort,
-      ),
-    );
+    engine = new StandaloneEngine(reader, store, new WorkerMarkdownParser(syntheticNodeWorkerPort));
     await engine.start();
     await engine.whenIdle();
     await new Promise<void>((resolve, reject) => {

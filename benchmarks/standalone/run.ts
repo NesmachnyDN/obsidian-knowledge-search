@@ -57,10 +57,7 @@ async function run() {
   const engine = new StandaloneEngine(
     reader,
     store,
-    new WorkerMarkdownParser(
-      join(process.cwd(), '.test-build', 'standalone-worker.js'),
-      syntheticNodeWorkerPort,
-    ),
+    new WorkerMarkdownParser(syntheticNodeWorkerPort),
   );
   const lag = monitorEventLoopDelay({ resolution: 10 });
   lag.enable();

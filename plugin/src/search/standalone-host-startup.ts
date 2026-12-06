@@ -1,4 +1,4 @@
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { FileSystemAdapter, type App, type TFile } from 'obsidian';
 import { trustedVaultRoot } from '../advanced/source';
 import { StandaloneEngine } from '../standalone/engine';
@@ -191,9 +191,7 @@ async function startWithStore(
         attachments = unavailableAttachmentPort();
       }
     }
-    const parser = new WorkerMarkdownParser(
-      join(root, host.app().vault.configDir, 'plugins', host.pluginId(), 'standalone-worker.js'),
-    );
+    const parser = new WorkerMarkdownParser();
     let engine: StandaloneEngine;
     try {
       engine = new StandaloneEngine(

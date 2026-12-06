@@ -200,14 +200,7 @@ try {
     reader.rootId,
   );
   const makeEngine = () =>
-    new StandaloneEngine(
-      provider,
-      store,
-      new WorkerMarkdownParser(
-        join(process.cwd(), '.test-build', 'standalone-worker.js'),
-        syntheticNodeWorkerPort,
-      ),
-    );
+    new StandaloneEngine(provider, store, new WorkerMarkdownParser(syntheticNodeWorkerPort));
   engine = makeEngine();
   let now = performance.now();
   await engine.start();

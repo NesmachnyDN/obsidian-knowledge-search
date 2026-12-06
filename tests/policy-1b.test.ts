@@ -285,11 +285,7 @@ test('POLICY.1b decision envelope immutable, binds exact scope, credential, payl
 test('POLICY.1b existing worker carries version-bound compact proof, lexical parse stays unchanged', async () => {
   const { WorkerMarkdownParser } = await import('../plugin/src/standalone/worker');
   const { syntheticNodeWorkerPort } = await import('./helpers/browser-worker-port');
-  const { join } = await import('node:path');
-  const worker = new WorkerMarkdownParser(
-    join(process.cwd(), '.test-build', 'standalone-worker.js'),
-    syntheticNodeWorkerPort,
-  );
+  const worker = new WorkerMarkdownParser(syntheticNodeWorkerPort);
   try {
     const raw = front('private'),
       bytes = Buffer.from(raw),
@@ -437,27 +433,23 @@ test('POLICY.1b bounded pending reads: abort/deadline retire logical result, phy
 test('POLICY.1b cancelled or timed-out worker proof cannot cross evaluation boundary', async () => {
   const { WorkerMarkdownParser } = await import('../plugin/src/standalone/worker');
   const { syntheticNodeWorkerPort } = await import('./helpers/browser-worker-port');
-  const { join } = await import('node:path');
   for (const mode of ['abort', 'deadline'] as const) {
     let deliver: (() => void) | undefined;
     const held = deferred<void>();
     let messages = 0;
-    const worker = new WorkerMarkdownParser(
-      join(process.cwd(), '.test-build', 'standalone-worker.js'),
-      (source) => {
-        const port = syntheticNodeWorkerPort(source);
-        return {
-          ...port,
-          onMessage: (handler) =>
-            port.onMessage((message) => {
-              if (++messages === 1) {
-                deliver = () => handler(message);
-                held.resolve();
-              } else handler(message);
-            }),
-        };
-      },
-    );
+    const worker = new WorkerMarkdownParser((source) => {
+      const port = syntheticNodeWorkerPort(source);
+      return {
+        ...port,
+        onMessage: (handler) =>
+          port.onMessage((message) => {
+            if (++messages === 1) {
+              deliver = () => handler(message);
+              held.resolve();
+            } else handler(message);
+          }),
+      };
+    });
     try {
       const raw = front('external'),
         reader = new MemoryReader(new Map([['note.md', raw]]));

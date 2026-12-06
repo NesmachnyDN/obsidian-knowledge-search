@@ -158,17 +158,21 @@ if [[ -n "$previous_package_dir" ]]; then
      "${OKS_AI_RERANK_TEST:-0}" == 0 && "${OKS_ADVANCED_HEALTH_TEST:-0}" == 0 &&
      "${OKS_ADVANCED_INGESTION_TEST:-0}" == 0 && "${OKS_ADVANCED_RETRIEVAL_TEST:-0}" == 0 ]] ||
     { echo "HOST_SMOKE_FAILURE: transition requires verified packages and isolated basic-only mode" >&2; exit 2; }
-  node "$repo/scripts/standalone-package.mjs" verify "$previous_package_dir" >/dev/null
+  node "${OKS_STANDALONE_PREVIOUS_VERIFIER:-$repo/scripts/standalone-package.mjs}" verify "$previous_package_dir" >/dev/null
   if cmp -s "$previous_package_dir/main.js" "$package_dir/main.js"; then
     echo "HOST_SMOKE_FAILURE: transition requires distinct bundles" >&2; exit 2
   fi
   install_dir="$previous_package_dir"
 fi
-for asset in main.js manifest.json standalone-worker.js; do
+for asset in main.js manifest.json; do
   test -f "$install_dir/$asset" ||
     { echo "HOST_SMOKE_FAILURE: required package asset missing: $asset" >&2; exit 1; }
   cp "$install_dir/$asset" "$tmp/vault/.obsidian/plugins/oks-synthetic-evidence/"
 done
+# Only a separately verified legacy transition fixture can supply the old asset.
+if [[ -n "$previous_package_dir" && -f "$install_dir/standalone-worker.js" ]]; then
+  cp "$install_dir/standalone-worker.js" "$tmp/vault/.obsidian/plugins/oks-synthetic-evidence/"
+fi
 printf '%s\n' '["oks-synthetic-evidence"]' > "$tmp/vault/.obsidian/community-plugins.json"
 printf '%s\n' '{"safeMode":false}' > "$tmp/vault/.obsidian/app.json"
 if [[ "${OKS_P1_NATIVE_TEST:-0}" == 1 ]]; then
@@ -483,10 +487,18 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
     transition() {
       local dir="$1" expected="$2" state asset
       timeout 8s "$cli" eval "code=(globalThis.__oksTransitionParser=app.plugins.plugins[\"oks-synthetic-evidence\"].standalone.parser,true)" >/dev/null
-      for asset in main.js manifest.json standalone-worker.js; do
+      for asset in main.js manifest.json; do
         cp "$dir/$asset" "$tmp/vault/.obsidian/plugins/oks-synthetic-evidence/$asset"
         cmp -s "$dir/$asset" "$tmp/vault/.obsidian/plugins/oks-synthetic-evidence/$asset"
       done
+      if [[ -f "$dir/standalone-worker.js" ]]; then
+        cp "$dir/standalone-worker.js" "$tmp/vault/.obsidian/plugins/oks-synthetic-evidence/"
+        cmp -s "$dir/standalone-worker.js" "$tmp/vault/.obsidian/plugins/oks-synthetic-evidence/standalone-worker.js"
+      elif [[ -f "$tmp/vault/.obsidian/plugins/oks-synthetic-evidence/standalone-worker.js" ]]; then
+        # A standard asset update may leave obsolete files. The new bundle must
+        # not execute this deliberately invalid legacy fixture.
+        printf "%s\n" "throw new Error(\"obsolete worker\");" > "$tmp/vault/.obsidian/plugins/oks-synthetic-evidence/standalone-worker.js"
+      fi
       timeout 8s "$cli" plugin:reload id=oks-synthetic-evidence >/dev/null
       sleep 3
       state="$(transition_state)"
@@ -507,6 +519,10 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
      "$searched" == *"\"line\":2"* && "$searched" == *"\"sha\":\"$first_sha\""* &&
      "$searched" == *"\"byteStart\":"* && "$searched" == *"REQ-OKS-SMOKE: local only."* ]] ||
     { echo "HOST_SMOKE_FAILURE: lexical original evidence" >&2; exit 1; }
+  # Exercise the existing external assistant adapter against the same indexed evidence.
+  assistant="$(OBSIDIAN_CLI="$cli" timeout 35s node "$repo/scripts/oks-assistant-cli.mjs" search --vault oks04a --query REQ-OKS-SMOKE --limit 5)"
+  printf "%s" "$assistant" | node -e "const a=JSON.parse(require(\"node:fs\").readFileSync(0,\"utf8\"));const r=a.value?.response;const h=r?.hits?.[0];if(!a.ok||r.status!==\"ok\"||r.executedMode!==\"lexical\"||r.hits.length!==1||h.sourceId!==\"first.md\"||h.sourceSha256!==process.env.first_sha||h.sourceLocators[0]?.lineStart!==2||!h.originalExcerpt.includes(\"REQ-OKS-SMOKE: local only.\"))process.exit(1)"
+  echo "OBSIDIAN_ASSISTANT_BASIC_PASS: same source, hash, locator and original excerpt"
   timeout 8s "$cli" append path=first.md content="REQ-OKS-UPDATE: synthetic only." >/dev/null
   sleep 2
   updated="$(timeout 8s "$cli" eval "code=(async()=>{const p=app.plugins.plugins[\"oks-synthetic-evidence\"];await p.standalone.whenIdle();const r=await p.standalone.search({protocolVersion:2,requestId:\"update\",query:\"REQ-OKS-UPDATE\",requestedMode:\"lexical\",limit:5});return JSON.stringify({status:r.status,hits:r.hits.length})})()")"

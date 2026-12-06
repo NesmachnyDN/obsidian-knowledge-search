@@ -4,7 +4,7 @@
 
 ## Runtime and installation
 
-The minimum Standalone installation is **Obsidian desktop + this plugin** (packaged `main.js`, `standalone-worker.js` and `manifest.json`). Native indexing starts automatically after the Obsidian workspace layout becomes ready. The installed plugin runs lexical-only Markdown search offline inside Obsidian's existing Electron/Node runtime: no Python interpreter, npm, Docker, Ollama, model, API key, service, SQLite binary, extra process or network required. Node 22, npm and Python are **developer/test tooling only**, not installation requirements.
+The minimum Standalone installation is **Obsidian desktop + this plugin** (packaged `main.js` and `manifest.json`). Native indexing starts automatically after the Obsidian workspace layout becomes ready. The installed plugin runs lexical-only Markdown search offline inside Obsidian's existing Electron/Node runtime: no Python interpreter, npm, Docker, Ollama, model, API key, service, SQLite binary, extra process or network required. Node 22, npm and Python are **developer/test tooling only**, not installation requirements.
 
 Do not deploy this candidate to a production or confidential Vault before independent review and release approval. Use a disposable synthetic Vault for development.
 
@@ -21,7 +21,7 @@ npm run build
 npm run test:package
 ```
 
-## Reproducible Standalone package (OKS-05A candidate)
+## Reproducible Standalone package (ADR-0028 standard-asset candidate)
 
 From a previously reviewed development checkout, run:
 
@@ -31,9 +31,9 @@ node scripts/standalone-package.mjs verify
 OKS_STANDALONE_PACKAGE_DIR="$PWD/build/standalone-package" bash scripts/obsidian-host-smoke.sh
 ```
 
-`npm run package:standalone` first builds the app, then creates `build/standalone-package/` with **exactly** `main.js`, `manifest.json` and `standalone-worker.js`. The separate `build/standalone-package.sha256.json` lists deterministic SHA-256 and byte sizes, without source text or machine paths. It is a local integrity ledger, **not a signature or proof of publisher authenticity**. Re-running a build with identical inputs checks identity and does not overwrite a foreign/different package. A different build requires removing only the known disposable `build/standalone-package/` and its adjacent ledger before repackaging. The package verifier rejects extra/missing/altered, symlinked or multiply-linked files and incorrect manifest identity. The installed package itself does not contain build tooling, test fixtures, model artifacts, OCR binaries or Python.
+`npm run package:standalone` first builds the app, then creates `build/standalone-package/` with **exactly** `main.js` and `manifest.json`. The separate `build/standalone-package.sha256.json` lists deterministic SHA-256 and byte sizes, without source text or machine paths. It is a local integrity ledger, **not a signature or proof of publisher authenticity**. Re-running a build with identical inputs checks identity and does not overwrite a foreign/different package. A different build requires removing only the known disposable `build/standalone-package/` and its adjacent ledger before repackaging. The package verifier rejects extra/missing/altered, symlinked or multiply-linked files and incorrect manifest identity. The installed package itself does not contain build tooling, test fixtures, model artifacts, OCR binaries or Python. The browser worker is compiled into main.js; a leftover worker from an older three-file install is not read. Keep the prior complete package for rollback.
 
-Copy **only the three files inside that package directory** to the corresponding subfolder of a **disposable synthetic** Vault, `.obsidian/plugins/oks-synthetic-evidence/`, and enable it in Obsidian Community Plugins. Do not copy the SHA-256 ledger into the installed plugin directory. No model/backend provisioning is necessary for lexical search. The plugin ID `oks-synthetic-evidence` remains stable for existing installations; the display name/description now identify the actual Standalone search capability. `minAppVersion` is conservatively pinned to tested Obsidian Desktop 1.15.1; support on earlier versions is not claimed. This candidate is not a signed archive or a Community Plugins submission. A verified isolated host test is distinct from the offline/no-egress security gate.
+Copy **only the two files inside that package directory** to the corresponding subfolder of a **disposable synthetic** Vault, `.obsidian/plugins/oks-synthetic-evidence/`, and enable it in Obsidian Community Plugins. Do not copy the SHA-256 ledger into the installed plugin directory. No model/backend provisioning is necessary for lexical search. The plugin ID `oks-synthetic-evidence` remains stable for existing installations; the display name/description now identify the actual Standalone search capability. `minAppVersion` is conservatively pinned to tested Obsidian Desktop 1.15.1; support on earlier versions is not claimed. This candidate is not a signed archive or a Community Plugins submission. A verified isolated host test is distinct from the offline/no-egress security gate.
 
 ## Native data, storage and privacy
 

@@ -79,14 +79,10 @@ test('POLICY.2a uses current original typed worker-compatible metadata and exact
 test('POLICY.2a consumes the bundled browser worker proof for synthetic original bytes', async () => {
   const { WorkerMarkdownParser } = await import('../plugin/src/standalone/worker');
   const { syntheticNodeWorkerPort } = await import('./helpers/browser-worker-port');
-  const { join } = await import('node:path');
   const sourceId = 'inbox/worker.md',
     bytes = raw('type: invoice\ntags: ["finance"]'),
     sha = hash(bytes);
-  const worker = new WorkerMarkdownParser(
-    join(process.cwd(), '.test-build', 'standalone-worker.js'),
-    syntheticNodeWorkerPort,
-  );
+  const worker = new WorkerMarkdownParser(syntheticNodeWorkerPort);
   try {
     const proof = await worker.policyMetadata(sourceId, bytes, root);
     const result = decideNewMaterialMarking(

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const buildRoot = join(repo, 'build');
 const sourceDir = join(repo, 'dist');
-export const assetNames = Object.freeze(['main.js', 'manifest.json', 'standalone-worker.js']);
+export const assetNames = Object.freeze(['main.js', 'manifest.json']);
 export const defaultPackageDir = join(buildRoot, 'standalone-package');
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const assert = (ok, why) => {
@@ -125,8 +125,8 @@ async function records(directory) {
     'manifest version/name',
   );
   assert(
-    contents['main.js'].includes(Buffer.from('standalone-worker.js')),
-    'main.js does not reference packaged worker',
+    contents['main.js'].includes(Buffer.from('OKS_EMBEDDED_WORKER_V1')),
+    'main.js does not contain embedded worker marker',
   );
   return {
     contents,
