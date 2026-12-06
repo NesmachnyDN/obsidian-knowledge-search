@@ -23,3 +23,5 @@ See OKS-06F.1–06F.5 in the roadmap. Design first; measure clean-install, offli
 ## Multi-format runtime scope extension (ADR-0017; review pending)
 
 06F.1 and 06G.1 coordinate the dependency selection before runtime packaging. The optional managed document runtime must automatically provision all selected verified extraction adapters and dependencies together in the same single-action flow, including an isolated Java runtime or LibreOffice only if justified by benchmark and policy. Never introduce separate manual dependency setup or force those components into core/mobile. See [ADR-0017](0017-extensible-multiformat-extraction.md).
+
+**ADR-0028 refinement:** the separate practical native-text MVP now requires all eight practical formats in one ordinary installation without separate runtime provisioning; managed optional runtime remains applicable to heavy/OCR and full-profile capabilities. Historical Gate A remains independently valid. See [ADR-0028](0028-zero-setup-practical-search.md).

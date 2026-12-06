@@ -14,9 +14,13 @@ Apply the nine principles and guardrails in [ADR-0024](adr/0024-search-first-min
 
 The bounded native-text checkpoint is followed by measured scale, XLSX/PPTX/ArchiMate/CSV/TXT adapters and a local CLI through the same canonical retrieval API. No secondary search engine, remote parser, generic execution endpoint or mandatory AI dependency. Resource and coverage gates are per admitted route; scan OCR and other format families remain separately gated. Preserve the autonomous core and all source/evidence authority. See [ADR-0027](adr/0027-practical-mvp-first.md).
 
+## Zero-setup practical delivery (ADR-0028)
+
+One ordinary plugin installation supplies autonomous native-text search for the eight practical formats, without user-managed runtimes or AI. Prefer build-time bundled static worker code and reviewed lightweight local parser adapters behind the existing attachment, extraction/cache and lexical generation contracts; compare exact safety, coverage and footprint before dependency selection. Preserve historical Gate A and per-format/platform acceptance, optional heavy processing and verified migration. Per-role API adapters own provider wire identity and capabilities; model selection and optional presets do not couple the core to a specific model. See [ADR-0028](adr/0028-zero-setup-practical-search.md).
+
 ## Logical components and deployment profiles
 
-The **mandatory default** contains only Obsidian and the installed plugin:
+The **independent Gate A core** contains only Obsidian and the installed plugin; ADR-0028 extends practical delivery with bundled attachment readers:
 
 ```text
 Obsidian authoritative Vault / Properties / MetadataCache / links
@@ -29,7 +33,7 @@ Obsidian authoritative Vault / Properties / MetadataCache / links
 
 No Python, Node installation, Ollama, Docling, Docker, separate server or manual model installation is required from the user. Obsidian desktop may expose Node/Electron APIs inside its process; these **do not** imply a separately installed interpreter. Avoid heavyweight work on the UI thread; validate worker APIs and cooperative bounded scheduling in an isolated Obsidian PoC. The OKS-04A TS plugin has a native lexical core that initializes after Obsidian layout readiness and does **not** require the legacy manually invoked Python synthetic probe. OKS-04B merged a public ItemView, commands/settings, versioned API and freshly verified source navigation over this same core; its feature merge is not a substitute for OKS-05 clean-install and MVP acceptance.
 
-**Advanced extraction is optional**, preserving the existing opt-in verified local Docling/OCR worker path if needed. **AI search is API-provider driven**, with separately configured embedding, rerank and LLM roles; each API can be local or cloud-hosted. No local model weights or heavy runtime are mandatory for baseline search. A local API is offline-capable only when verified in a no-route environment; a cloud API requires network and scoped authorization. Disabling/losing either never disables Standalone. No implicit cloud egress, service discovery, runtime download or unconfigured listener.
+**Advanced extraction beyond the practical native-text MVP is optional**, preserving the existing opt-in verified local Docling/OCR worker path if needed; the practical routes must be included in the normal installation under ADR-0028. **AI search is API-provider driven**, with separately configured embedding, rerank and LLM roles; each API can be local or cloud-hosted. No local model weights or heavy runtime are mandatory for baseline search. A local API is offline-capable only when verified in a no-route environment; a cloud API requires network and scoped authorization. Disabling/losing either never disables Standalone. No implicit cloud egress, service discovery, runtime download or unconfigured listener.
 
 Python-based extraction/chunking/SQLite/FTS5 and cgroup supervision already exist as bounded reference experiments. They remain candidates for the optional backend and retrieval benchmark in OKS-03A/B, not a mandatory plugin runtime. A future backend adapter converts through the **same** canonical source/chunk/evidence semantics, with an independently tested versioned wire contract; the prior `v1` fixture probe envelope is unaffected.
 
