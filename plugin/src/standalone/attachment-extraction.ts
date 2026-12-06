@@ -16,7 +16,12 @@ import { AdvancedIngestRunner } from '../advanced/runner';
 import { withPrivateDerivedDirectory } from '../advanced/private-directory';
 import { PrivateKernelLock } from '../advanced/private-kernel-lock';
 import { privateIndexPath } from './source';
-import { sourceOnlyRoute, isExtractionProfile, type AttachmentRoute } from './document-formats';
+import {
+  sourceOnlyRoute,
+  isExtractionProfile,
+  profileMatchesFormat,
+  type AttachmentRoute,
+} from './document-formats';
 import { hash, isDigest, isRecord, StandaloneError, validVaultRelativePath } from './contracts';
 import { AttachmentCacheStorage } from './attachment-cache-storage';
 export type { AttachmentRoute } from './document-formats';
@@ -53,6 +58,9 @@ const corrupt = (): never => {
 };
 export function attachmentRoute(path: string): AttachmentRoute | null {
   return validVaultRelativePath(path) ? sourceOnlyRoute(path) : null;
+}
+function matchesSourceProfile(path: string, profile: ExtractionProfile): boolean {
+  return validVaultRelativePath(path) && profileMatchesFormat(path, profile);
 }
 export function runnerAttachmentExtractor(
   runner: AdvancedIngestRunner,
@@ -98,7 +106,7 @@ function cached(value: unknown, path: string): CachedExtraction {
     value.sourceId !== path ||
     !isDigest(value.sha256) ||
     !validIdentity(value.identity) ||
-    attachmentRoute(path)?.profileId !== value.identity.profileId ||
+    !matchesSourceProfile(path, value.identity.profileId) ||
     !isRecord(value.reply) ||
     !['ok', 'partial', 'empty', 'failed', 'unsupported'].includes(String(value.reply.status))
   )
@@ -120,6 +128,13 @@ function cached(value: unknown, path: string): CachedExtraction {
   )
     return corrupt();
   return value as CachedExtraction;
+}
+function sameExtraction(
+  hit: CachedExtraction | null,
+  sha256: string,
+  identity: AttachmentIdentity,
+): hit is CachedExtraction {
+  return hit !== null && hit.sha256 === sha256 && canonical(hit.identity) === canonical(identity);
 }
 function strictReply(
   root: TrustedVaultRoot,
@@ -168,7 +183,7 @@ export class AttachmentExtractionCache {
     extractor: AttachmentExtractor,
     cacheOnly = false,
   ): Promise<Readonly<{ route: 'cache' | 'extract'; value: CachedExtraction }>> {
-    if (!validIdentity(identity) || attachmentRoute(path)?.profileId !== identity.profileId)
+    if (!validIdentity(identity) || !matchesSourceProfile(path, identity.profileId))
       throw new StandaloneError('INVALID_REQUEST');
     const exact = Object.freeze({ ...identity });
     if (this.busy) throw new StandaloneError('INDEX_LIMIT');
@@ -196,9 +211,7 @@ export class AttachmentExtractionCache {
               if (actual.sha256 !== original.sha256) throw new StandaloneError('SOURCE_CHANGED');
             };
             if (
-              hit &&
-              hit.sha256 === original.sha256 &&
-              canonical(hit.identity) === canonical(exact) &&
+              sameExtraction(hit, original.sha256, exact) &&
               (!hit.retry ||
                 hit.reply.status === 'unsupported' ||
                 this.now() < hit.retry.retryAfterUnixMs)
@@ -215,7 +228,9 @@ export class AttachmentExtractionCache {
               profileId: exact.profileId,
             });
             current(authority, path);
-            const priorAttempts = hit?.retry?.attempts ?? 0;
+            const priorAttempts = sameExtraction(hit, original.sha256, exact)
+              ? (hit.retry?.attempts ?? 0)
+              : 0;
             const retry =
               reply.status === 'failed' || reply.status === 'unsupported'
                 ? {
@@ -275,7 +290,7 @@ export class AttachmentExtractionCache {
     bytes: Uint8Array,
     authority: AttachmentAuthority,
   ): Promise<CachedExtraction> {
-    if (!validIdentity(identity) || attachmentRoute(path)?.profileId !== identity.profileId)
+    if (!validIdentity(identity) || !matchesSourceProfile(path, identity.profileId))
       throw new StandaloneError('INVALID_REQUEST');
     current(authority, path);
     const sha256 = hash(bytes);
@@ -289,8 +304,7 @@ export class AttachmentExtractionCache {
         current(authority, path);
         if (raw === null) throw new StandaloneError('INDEX_UNAVAILABLE');
         const hit = cached(raw, path);
-        if (hit.sha256 !== sha256 || canonical(hit.identity) !== canonical(identity))
-          throw new StandaloneError('SOURCE_CHANGED');
+        if (!sameExtraction(hit, sha256, identity)) throw new StandaloneError('SOURCE_CHANGED');
         return { ...hit, reply: strictReply(this.root, hit, bytes) };
       },
       true,

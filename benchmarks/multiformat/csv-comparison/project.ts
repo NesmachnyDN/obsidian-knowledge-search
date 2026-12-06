@@ -1,7 +1,13 @@
 /** Actual candidate cells -> existing v5 comparison envelope; not an admitted runtime. */
 import { canonical, sha, type IngestBlock } from '../../../plugin/src/advanced/protocol';
 import type { ExtractionReply } from '../../../plugin/src/advanced/extraction-protocol';
-import { csvCandidate, type CsvCell } from './candidate';
+import { csvCandidate } from './candidate';
+import type { NativeTextItem } from '../../../plugin/src/standalone/native-text/limits';
+import type { NativeTextResult } from '../../../plugin/src/standalone/native-text/parser';
+import {
+  formatForProfile,
+  type ExtractionProfile,
+} from '../../../plugin/src/standalone/document-formats';
 
 export const PROFILE = 'oks-csv-native-v1';
 export type ProbeInput = {
@@ -11,14 +17,20 @@ export type ProbeInput = {
   raw: Uint8Array;
   digest: string;
 };
-function projectCell(input: ProbeInput, cell: CsvCell, order: number): IngestBlock {
+function projectItem(
+  input: ProbeInput,
+  item: NativeTextItem,
+  order: number,
+  profile: ExtractionProfile,
+  kind: 'cell' | 'line',
+): IngestBlock {
   return {
     sourceId: input.sourceId,
     sourceSha256: input.digest,
-    blockId: sha(canonical([input.digest, PROFILE, order, 'cell', cell.text])),
+    blockId: sha(canonical([input.digest, profile, order, kind, item.text])),
     order,
-    kind: 'cell',
-    originalText: cell.text,
+    kind,
+    originalText: item.text,
     headings: [],
     wikiLinks: [],
     clause: null,
@@ -34,20 +46,26 @@ function projectCell(input: ProbeInput, cell: CsvCell, order: number): IngestBlo
       charEnd: null,
       lineStart: null,
       lineEnd: null,
-      nativeItemRef: cell.ref,
+      nativeItemRef: item.ref,
       nativeRepresentation: 'native-text',
       contentLayer: 'body',
       locations: [],
       table: null,
-      row: cell.row,
+      row: item.row,
       diagnostics: [],
     },
   };
 }
 
-export function projectCandidate(input: ProbeInput): ExtractionReply {
+export function projectTextCandidate(
+  input: ProbeInput,
+  profile: ExtractionProfile,
+  result: NativeTextResult,
+): ExtractionReply {
   if (sha(input.raw) !== input.digest) throw new Error('probe source digest mismatch');
-  const result = csvCandidate(input.raw);
+  const format = formatForProfile(profile);
+  if (format !== 'csv' && format !== 'txt') throw new Error('probe format mismatch');
+  const kind = format === 'csv' ? 'cell' : 'line';
   return {
     protocolVersion: 5,
     requestId: input.requestId,
@@ -61,15 +79,22 @@ export function projectCandidate(input: ProbeInput): ExtractionReply {
             sourceId: input.sourceId,
             vaultRelativePath: input.sourceId,
             sha256: input.digest,
-            sourceType: 'csv',
+            sourceType: format,
             scopeId: input.scopeId,
-            profileId: PROFILE,
+            profileId: profile,
             extractionStatus: result.status,
             properties: [],
             wikiLinks: [],
-            diagnostics: [],
+            diagnostics: result.diagnostics,
             pageCount: null,
-            blocks: result.cells.map((cell, order) => projectCell(input, cell, order)),
+            blocks: result.items.map((item, order) =>
+              projectItem(input, item, order, profile, kind),
+            ),
           },
   };
+}
+
+export function projectCandidate(input: ProbeInput): ExtractionReply {
+  const { status, cells } = csvCandidate(input.raw);
+  return projectTextCandidate(input, PROFILE, { status, items: cells, diagnostics: [] });
 }
