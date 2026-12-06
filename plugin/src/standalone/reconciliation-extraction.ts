@@ -4,7 +4,7 @@ import type { AttachmentAuthority } from './attachment-extraction';
 import type { MarkdownParser } from './worker';
 import type { SourceProvider } from './source';
 import type { MixedInput, SegmentedGenerationStore } from './segmented-generation';
-import { ReconciliationInventory, reusableProjection } from './reconciliation-inventory';
+import { ReconciliationInventory } from './reconciliation-inventory';
 
 type ExtractionPorts = {
   provider: SourceProvider;
@@ -24,10 +24,6 @@ function requireExactAttachment(
 ): void {
   if (doc.sourceId !== path || doc.sha256 !== hash(bytes) || doc.scopeId !== rootId)
     throw new StandaloneError('EVIDENCE_INCOMPLETE');
-}
-
-function reuseCurrentProjection(previous: MixedInput | undefined, bytes: Uint8Array): boolean {
-  return !!previous && reusableProjection(previous, hash(bytes));
 }
 
 function rejectUnreadableOriginal(
@@ -65,7 +61,7 @@ export async function extractReconciliationTargets(
       continue;
     }
     ports.requireScope();
-    if (reuseCurrentProjection(previous, bytes)) {
+    if (draft.reusable(previous, hash(bytes))) {
       await ports.yieldJob();
       ports.requireScope();
       continue; // Full audit reuses unchanged, already authenticated documents.

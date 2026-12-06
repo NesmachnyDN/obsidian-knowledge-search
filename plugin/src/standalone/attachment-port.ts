@@ -16,7 +16,14 @@ import type { TrustedVaultRoot } from '../advanced/source';
 import { AdvancedIngestRunner } from '../advanced/runner';
 import type { SegmentedAttachmentSource } from './segmented-generation';
 
+type AttachmentProjection = Pick<AttachmentSourceVersion, 'sourceId' | 'attachmentIdentity'>;
+export type AttachmentCompatibility = (doc: AttachmentProjection) => boolean;
+
 export type AttachmentPort = Readonly<{
+  projectionCompatibility(
+    authority: AttachmentAuthority,
+    signal: AbortSignal,
+  ): Promise<AttachmentCompatibility>;
   parse(
     path: string,
     raw: Uint8Array,
@@ -65,6 +72,14 @@ export function createAttachmentPort(
     allows: (path) => !closed && !signal?.aborted && authority.allows(path),
   });
   return Object.freeze({
+    async projectionCompatibility(authority, signal) {
+      const live = guard(authority, signal);
+      return (doc) =>
+        exact.enabled &&
+        live.current() &&
+        live.allows(doc.sourceId) &&
+        canonical(identity(doc.sourceId)) === canonical(doc.attachmentIdentity);
+    },
     async parse(path, raw, authority, signal) {
       const id = identity(path),
         live = guard(authority, signal);
@@ -180,6 +195,10 @@ export function createVerifiedAttachmentPort(
     return admission;
   };
   return Object.freeze({
+    async projectionCompatibility(authority, signal) {
+      const current = await admit(authority, signal);
+      return current.projectionCompatibility(authority, signal);
+    },
     async parse(path, raw, authority, signal) {
       if (closed || failed || signal.aborted || !authority.current() || !authority.allows(path))
         throw new StandaloneError('ATTACHMENT_UNAVAILABLE');

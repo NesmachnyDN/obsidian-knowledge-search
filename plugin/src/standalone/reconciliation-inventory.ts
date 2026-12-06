@@ -3,6 +3,8 @@ import { BOUNDS, StandaloneError, hash, validPath, type SourceVersion } from './
 import { MARKDOWN_PROFILE } from './shared';
 import { mixedBlockCount, type MixedInput } from './segmented-format';
 import type { SourceProvider } from './source';
+import type { AttachmentCompatibility, AttachmentPort } from './attachment-port';
+import type { AttachmentAuthority } from './attachment-extraction';
 
 export function currentProjection(
   document: Pick<SourceVersion, 'sourceType' | 'profileId'> | undefined,
@@ -11,12 +13,24 @@ export function currentProjection(
     !!document && (document.sourceType !== 'markdown' || document.profileId === MARKDOWN_PROFILE)
   );
 }
-export function reusableProjection(
-  document: Pick<SourceVersion, 'sourceType' | 'profileId' | 'sha256'> | undefined,
-  digest: string | null,
-): boolean {
-  return !!document && document.sha256 === digest && currentProjection(document);
+/** Admit only the current extraction runtime, not historical cache identity.
+ * An unavailable runtime must not prevent Basic reconciliation. */
+export async function attachmentCompatibility(
+  previous: readonly MixedInput[],
+  port: AttachmentPort | undefined,
+  authority: AttachmentAuthority,
+  signal: AbortSignal | undefined,
+): Promise<AttachmentCompatibility> {
+  if (port && signal && previous.some((doc) => doc.sourceType !== 'markdown')) {
+    try {
+      return await port.projectionCompatibility(authority, signal);
+    } catch {
+      // Incompatible or unavailable attachments will enter the normal parse/failure path.
+    }
+  }
+  return () => false;
 }
+
 export class ReconciliationInventory {
   private readonly prior: Map<string, MixedInput>;
   private blocks: number;
@@ -26,6 +40,7 @@ export class ReconciliationInventory {
     paths: readonly string[],
     previous: readonly MixedInput[],
     private readonly unavailable: Set<string>,
+    private readonly compatibleAttachment: AttachmentCompatibility = () => false,
   ) {
     const live = new Set(paths);
     this.prior = new Map(previous.map((doc) => [doc.sourceId, doc]));
@@ -36,6 +51,18 @@ export class ReconciliationInventory {
 
   previous(path: string): MixedInput | undefined {
     return this.prior.get(path);
+  }
+
+  private current(document: MixedInput | undefined): boolean {
+    return (
+      !!document &&
+      currentProjection(document) &&
+      (document.sourceType === 'markdown' || this.compatibleAttachment(document))
+    );
+  }
+
+  reusable(document: MixedInput | undefined, digest: string | null): boolean {
+    return document?.sha256 === digest && this.current(document);
   }
 
   removePreviousBlocks(previous: MixedInput | undefined): void {
@@ -70,7 +97,7 @@ export class ReconciliationInventory {
       ? audited
         ? [...audited]
         : paths
-      : paths.filter((path) => changes.has(path) || !currentProjection(this.prior.get(path)));
+      : paths.filter((path) => changes.has(path) || !this.current(this.prior.get(path)));
   }
 
   documents(): MixedInput[] {
@@ -105,7 +132,12 @@ export async function auditExistingSources(
         const previous = draft.previous(path);
         try {
           const bytes = await ports.provider.read(path);
-          return { path, previous, digest: hash(bytes), error: null as unknown };
+          return {
+            path,
+            previous,
+            digest: hash(bytes),
+            error: null as unknown,
+          };
         } catch (error) {
           return { path, previous, digest: null, error };
         }
@@ -119,7 +151,7 @@ export async function auditExistingSources(
         draft.dropUnreadable(item.path, item.previous);
         continue;
       }
-      if (!reusableProjection(item.previous, item.digest)) changed.add(item.path);
+      if (!draft.reusable(item.previous, item.digest)) changed.add(item.path);
       else unchanged++;
     }
     ports.requireScope();
