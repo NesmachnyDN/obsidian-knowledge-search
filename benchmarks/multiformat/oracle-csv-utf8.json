@@ -1,0 +1,310 @@
+{
+  "absentQueries": [
+    "CSV-ABSENT-991",
+    "НЕСУЩЕСТВУЮЩИЙ-992"
+  ],
+  "cases": [
+    {
+      "delimiter": ",",
+      "encoding": "utf-8",
+      "judgments": [
+        {
+          "column": 1,
+          "nativeItemRef": "row:2:col:1",
+          "query": "СЛОЙ-701",
+          "row": 2
+        },
+        {
+          "column": 2,
+          "nativeItemRef": "row:2:col:2",
+          "query": "CSV-701",
+          "row": 2
+        }
+      ],
+      "rows": [
+        [
+          "Key",
+          "Value"
+        ],
+        [
+          "СЛОЙ-701",
+          "CSV-701, \"quoted\"\r\ncontinued"
+        ]
+      ],
+      "source": "c01.csv",
+      "status": "ok"
+    },
+    {
+      "delimiter": ",",
+      "encoding": "utf-8",
+      "judgments": [
+        {
+          "column": 3,
+          "nativeItemRef": "row:2:col:3",
+          "query": "CSV-702",
+          "row": 2
+        },
+        {
+          "column": 2,
+          "nativeItemRef": "row:4:col:2",
+          "query": "CSV-703",
+          "row": 4
+        }
+      ],
+      "rows": [
+        [
+          "Key",
+          "Value",
+          "Other"
+        ],
+        [
+          "A",
+          "",
+          "CSV-702"
+        ],
+        [],
+        [
+          "B",
+          "CSV-703",
+          ""
+        ]
+      ],
+      "source": "c02.csv",
+      "status": "ok"
+    },
+    {
+      "delimiter": ";",
+      "encoding": "utf-8",
+      "judgments": [
+        {
+          "column": 1,
+          "nativeItemRef": "row:2:col:1",
+          "query": "ПРАВИЛО-704",
+          "row": 2
+        },
+        {
+          "column": 2,
+          "nativeItemRef": "row:2:col:2",
+          "query": "=SUM(70,4)",
+          "row": 2
+        }
+      ],
+      "rows": [
+        [
+          "ID",
+          "Value"
+        ],
+        [
+          "ПРАВИЛО-704",
+          "=SUM(70,4)"
+        ]
+      ],
+      "source": "c03.csv",
+      "status": "ok"
+    },
+    {
+      "delimiter": ";",
+      "encoding": "utf-8",
+      "judgments": [
+        {
+          "column": 1,
+          "nativeItemRef": "row:2:col:1",
+          "query": "ДАННЫЕ-705",
+          "row": 2
+        },
+        {
+          "column": 2,
+          "nativeItemRef": "row:2:col:2",
+          "query": "CSV-705",
+          "row": 2
+        }
+      ],
+      "rows": [
+        [
+          "ID",
+          "Value"
+        ],
+        [
+          "ДАННЫЕ-705",
+          "CSV-705; \"literal\""
+        ]
+      ],
+      "source": "c04.csv",
+      "status": "ok"
+    },
+    {
+      "delimiter": "\t",
+      "encoding": "utf-8",
+      "judgments": [
+        {
+          "column": 1,
+          "nativeItemRef": "row:2:col:1",
+          "query": "СВЯЗЬ-706",
+          "row": 2
+        },
+        {
+          "column": 2,
+          "nativeItemRef": "row:2:col:2",
+          "query": "CSV-706",
+          "row": 2
+        }
+      ],
+      "rows": [
+        [
+          "ID",
+          "Value"
+        ],
+        [
+          "СВЯЗЬ-706",
+          "CSV-706"
+        ]
+      ],
+      "source": "c05.csv",
+      "status": "ok"
+    },
+    {
+      "delimiter": "\t",
+      "encoding": "utf-8",
+      "judgments": [
+        {
+          "column": 3,
+          "nativeItemRef": "row:2:col:3",
+          "query": "CSV-707",
+          "row": 2
+        },
+        {
+          "column": 2,
+          "nativeItemRef": "row:4:col:2",
+          "query": "CSV-708",
+          "row": 4
+        }
+      ],
+      "rows": [
+        [
+          "ID",
+          "Value",
+          "Tail"
+        ],
+        [
+          "A",
+          "",
+          "CSV-707 🧩"
+        ],
+        [],
+        [
+          "B",
+          "CSV-708",
+          ""
+        ]
+      ],
+      "source": "c06.csv",
+      "status": "ok"
+    },
+    {
+      "delimiter": null,
+      "encoding": "utf-8",
+      "judgments": [
+        {
+          "column": 1,
+          "nativeItemRef": "row:2:col:1",
+          "query": "CSV-709",
+          "row": 2
+        },
+        {
+          "column": 1,
+          "nativeItemRef": "row:2:col:1",
+          "query": "СТРОКА-709",
+          "row": 2
+        }
+      ],
+      "rows": [
+        [
+          "Label"
+        ],
+        [
+          "CSV-709, СТРОКА-709"
+        ]
+      ],
+      "source": "c07.csv",
+      "status": "ok"
+    },
+    {
+      "delimiter": null,
+      "encoding": "utf-8",
+      "judgments": [
+        {
+          "column": 1,
+          "nativeItemRef": "row:2:col:1",
+          "query": "CSV-710",
+          "row": 2
+        }
+      ],
+      "rows": [
+        [],
+        [
+          "CSV-710"
+        ],
+        []
+      ],
+      "source": "c08.csv",
+      "status": "ok"
+    },
+    {
+      "encoding": "utf-8",
+      "judgments": [],
+      "reason": "ambiguous-dialect",
+      "rows": [],
+      "source": "n01.csv",
+      "status": "failed"
+    },
+    {
+      "encoding": "utf-8",
+      "judgments": [],
+      "reason": "ragged-records",
+      "rows": [],
+      "source": "n02.csv",
+      "status": "failed"
+    },
+    {
+      "encoding": "utf-8",
+      "judgments": [],
+      "reason": "unclosed-quote",
+      "rows": [],
+      "source": "n03.csv",
+      "status": "failed"
+    },
+    {
+      "encoding": "utf-8",
+      "judgments": [],
+      "reason": "forbidden-control",
+      "rows": [],
+      "source": "n04.csv",
+      "status": "failed"
+    },
+    {
+      "encoding": "utf-8",
+      "judgments": [],
+      "reason": "row-bound",
+      "rows": [],
+      "source": "n05.csv",
+      "status": "failed"
+    },
+    {
+      "encoding": "utf-8",
+      "judgments": [],
+      "reason": "column-bound",
+      "rows": [],
+      "source": "n06.csv",
+      "status": "failed"
+    },
+    {
+      "encoding": "utf-8",
+      "judgments": [],
+      "rows": [],
+      "source": "e01.csv",
+      "status": "empty"
+    }
+  ],
+  "scope": "UTF-8 CSV fixture freeze only; no capability claim",
+  "version": 1
+}
