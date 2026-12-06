@@ -25,22 +25,25 @@ const titles: Record<AiRole, string> = {
   generation: 'Evidence-based answers · LLM',
 };
 
+const purpose: Record<AiRole, string> = {
+  embedding:
+    'Search by meaning, including words that do not exactly match the query. Requires an embedding model and a semantic index.',
+  reranking:
+    'Reorder retrieved passages by relevance. The current ranking tool uses test data; a live ranking model is unavailable.',
+  generation: 'Generate an answer from selected search results using a language model.',
+};
+
 export type OperationStatusReader = (role: AiRole) => AiOperationStatus;
 function operationText(status?: AiOperationStatus, role?: AiRole): string {
   const fixture =
-    role === 'reranking' ? ' ' + t('Synthetic fixture only; no actual model verified.') : '';
+    role === 'reranking' ? ' ' + t('Uses test data rather than a live ranking model.') : '';
   if (!status || status.phase === 'idle')
-    return t('No current verified operation. Authorization is required for the next operation.');
+    return t('No AI request running. Start an AI operation from Search.');
   if (status.phase === 'permission-required')
-    return t('Permission required: review and authorize the exact operation in Search.') + fixture;
-  if (status.phase === 'busy')
-    return t('Busy: preparing or executing the explicit operation.') + fixture;
+    return t('Review the sources and confirm the request in Search.') + fixture;
+  if (status.phase === 'busy') return t('Preparing or running your AI request.') + fixture;
   if (status.phase === 'complete')
-    return (
-      t(
-        'Completed: the last authorized operation succeeded. This is not a standing readiness or consent grant.',
-      ) + fixture
-    );
+    return t('Last request completed. Confirm the next request in Search.') + fixture;
   return f('Failed or cancelled: {error}. Offline search remains separate.', {
     error: status.error ?? 'NOT_READY',
   });
@@ -52,6 +55,79 @@ export function refreshProviderOperationStatus(
   for (const el of root.querySelectorAll<HTMLElement>('[data-oks-operation]')) {
     const role = el.dataset.oksOperation as AiRole;
     if (AI_ROLES.includes(role)) el.textContent = operationText(status?.(role), role);
+  }
+}
+
+function renderProviderIdentity(
+  form: HTMLElement,
+  role: AiRole,
+  draft: ProviderDraft,
+  changed: () => void,
+): void {
+  for (const [key, title, help] of [
+    [
+      'origin',
+      'API origin',
+      'Enter protocol, host and port only, for example http://127.0.0.1:8765. Do not include /v1, a token or login details.',
+    ],
+    [
+      'model',
+      'Model ID',
+      'Enter the model ID exposed by the service, without the @revision suffix.',
+    ],
+    [
+      'revision',
+      'Model revision',
+      'Enter the exact model revision configured on the service. OKS requests the model as model ID@revision, for example my-model@v1.',
+    ],
+  ] as const) {
+    new Setting(form)
+      .setName(t(title))
+      .setDesc(t(help))
+      .addText((text) => {
+        text.inputEl.setAttribute('aria-label', t(titles[role]) + ' ' + t(title));
+        return text
+          .setValue(draft[key])
+          .setPlaceholder(key === 'origin' ? 'http://127.0.0.1:8765' : t('Required'))
+          .onChange((value) => {
+            draft[key] = value;
+            changed();
+          });
+      });
+  }
+}
+
+function renderProviderLimits(
+  form: HTMLElement,
+  role: AiRole,
+  draft: ProviderDraft,
+  changed: () => void,
+): void {
+  for (const [key, title, help] of [
+    ['timeoutMs', 'Timeout (ms, 100–30000)', 'Maximum time to wait for one provider request.'],
+    [
+      'maxInputBytes',
+      'Maximum input (bytes, 1–65536)',
+      'Maximum combined text size sent in one request.',
+    ],
+    [
+      'maxCandidates',
+      'Maximum candidates (1–50)',
+      'Maximum number of retrieved passages sent to the model.',
+    ],
+    ['maxOutputTokens', 'Maximum output tokens (1–4096)', 'Maximum answer length in model tokens.'],
+  ] as const) {
+    new Setting(form)
+      .setName(t(title))
+      .setDesc(t(help))
+      .addText((text) => {
+        text.inputEl.type = 'number';
+        text.inputEl.setAttribute('aria-label', t(titles[role]) + ' ' + t(title));
+        text.setValue(draft[key]).onChange((value) => {
+          draft[key] = value;
+          changed();
+        });
+      });
   }
 }
 
@@ -82,13 +158,11 @@ export function renderProviderSettings(
         ? 'Disabled · Not configured'
         : pref.state === 'invalid'
           ? 'Unavailable · Invalid saved preferences'
-          : 'Configured / not verified · Permission required for each disclosed operation';
+          : 'Settings saved · Check the connection where available before use';
     new Setting(section)
       .setName(t('Provider state'))
       .setDesc(
-        t(headline) +
-          (known.error ? ' (' + known.error + ')' : '') +
-          t('. Only an explicit connection check sends synthetic test data.'),
+        t(purpose[role]) + ' ' + t(headline) + (known.error ? ' (' + known.error + ')' : ''),
       );
     const operation = new Setting(section)
       .setName(t('Current AI operation'))
@@ -117,11 +191,13 @@ export function renderProviderSettings(
       refresh(key);
     };
     const localHelp = form.createEl('p', {
-      text: t('Local means literal 127.0.0.1 or [::1]; it is not automatically trusted or ready.'),
+      text: t(
+        'For an actual local connection, start a compatible service on this computer and enter http://127.0.0.1:PORT. The port must match the service settings.',
+      ),
     });
     const cloudHelp = form.createEl('p', {
       text: t(
-        'Cloud remains unauthorised without separate source-scoped approval. Saving an origin does not permit data egress.',
+        'Cloud requests are unavailable. You can save the address and model, but notes will not be sent to the cloud.',
       ),
     });
     const showTransport = (): void => {
@@ -132,7 +208,7 @@ export function renderProviderSettings(
       dropdown.selectEl.setAttribute('aria-label', t(titles[role]) + ' ' + t('connection type'));
       return dropdown
         .addOption('local', t('Local API (loopback)'))
-        .addOption('cloud', t('Cloud HTTPS (authorization required)'))
+        .addOption('cloud', t('Cloud HTTPS (unavailable)'))
         .setValue(draft.transport)
         .onChange((value) => {
           draft.transport = value as ProviderDraft['transport'];
@@ -142,53 +218,24 @@ export function renderProviderSettings(
         });
     });
     showTransport();
-    for (const [key, title, help] of [
-      ['origin', 'API origin', 'Origin only; no path, token, query or credentials.'],
-      ['model', 'Model ID', 'Exact server model identity; no inferred default.'],
-      ['revision', 'Model revision', 'Explicit revision; do not guess a model version.'],
-    ] as const) {
-      new Setting(form)
-        .setName(t(title))
-        .setDesc(t(help))
-        .addText((text) => {
-          text.inputEl.setAttribute('aria-label', t(titles[role]) + ' ' + t(title));
-          return text
-            .setValue(draft[key])
-            .setPlaceholder(key === 'origin' ? 'http://127.0.0.1:8765' : t('Required'))
-            .onChange((value) => {
-              draft[key] = value;
-              drafts[role] = draft;
-              resetCheck();
-            });
-        });
-    }
-    if (expert) {
-      for (const [key, title] of [
-        ['timeoutMs', 'Timeout (ms, 100–30000)'],
-        ['maxInputBytes', 'Maximum input (bytes, 1–65536)'],
-        ['maxCandidates', 'Maximum candidates (1–50)'],
-        ['maxOutputTokens', 'Maximum output tokens (1–4096)'],
-      ] as const) {
-        new Setting(form).setName(t(title)).addText((text) => {
-          text.inputEl.type = 'number';
-          text.inputEl.setAttribute('aria-label', t(titles[role]) + ' ' + t(title));
-          text.setValue(draft[key]).onChange((value) => {
-            draft[key] = value;
-            drafts[role] = draft;
-            resetCheck();
-          });
-        });
-      }
-    }
+    renderProviderIdentity(form, role, draft, () => {
+      drafts[role] = draft;
+      resetCheck();
+    });
+    if (expert)
+      renderProviderLimits(form, role, draft, () => {
+        drafts[role] = draft;
+        resetCheck();
+      });
     if (role === 'embedding') {
       form.createEl('p', {
         text: t(
-          'Changing the embedding connection/model identity changes the embedding space. Existing dense generations remain bound to their original space; a separately authorized, staged rebuild is required. No automatic indexing occurs.',
+          'After changing the embedding service or model, prepare a new semantic index in Search. Saving the connection does not rebuild it automatically.',
         ),
       });
     } else {
       form.createEl('p', {
-        text: t('Changing this role does not rebuild or replace the dense index.'),
+        text: t('Changing this connection does not require rebuilding the semantic index.'),
       });
     }
     const connection = renderConnectionCheck(form, role, draft, t(titles[role]));
@@ -202,7 +249,9 @@ export function renderProviderSettings(
         await save(role, next);
         finish();
       } catch {
-        error.textContent = t('Settings could not be saved. Your unsaved draft is retained.');
+        error.textContent = t(
+          'Could not save settings. Your changes remain in the form; retry or cancel.',
+        );
       }
     };
     new Setting(form)
@@ -221,7 +270,7 @@ export function renderProviderSettings(
             new SettingsConfirmationModal(app, {
               title: 'Embedding space change',
               description:
-                'The existing dense generation is not compatible with a new model identity. No automatic rebuild will run. Preserve the previous verified generation until an explicit, staged rebuild is accepted.',
+                'The new embedding model cannot use vectors from the previous model. Save the connection and prepare a new semantic index in Search. The previous index is kept until the new one is ready.',
               label: 'Save preferences only',
               confirm: async (close) => {
                 close();

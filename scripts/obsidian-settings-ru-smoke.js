@@ -73,10 +73,20 @@
       'AI_ROLES',
     );
     assert(
-      row('Текущее назначение', card('Семантический поиск')) === undefined,
+      row('Сохранённое подключение', card('Семантический поиск')) === undefined,
       'DISABLED_ROLE_NOT_ASSIGNED',
     );
     assert(row('Текущее состояние обработки') === undefined, 'NO_FABRICATED_READY');
+    require(process.env.repo + '/scripts/obsidian-settings-guidance-helpers.cjs').checkNativeSetup({
+      root,
+      row,
+      press,
+      assert,
+      p,
+      engine: p.standalone,
+      locale: 'ru',
+    });
+
     press(row('Подключение', card('Семантический поиск')), 'Настроить');
     const embedding = card('Семантический поиск');
     assert(
@@ -85,9 +95,9 @@
         row('Ревизия модели', embedding),
       'AI_FIELDS',
     );
-    assert(embedding.textContent.includes('Локальным считается только адрес'), 'LOCAL_WARNING');
+    assert(embedding.textContent.includes('http://127.0.0.1:ПОРТ'), 'LOCAL_WARNING');
     assert(
-      row('Проверка подключения', embedding).querySelector('button').textContent === 'Проверка',
+      row('Проверка подключения', embedding).querySelector('button').textContent === 'Проверить',
       'CHECK_RU_BUTTON',
     );
     let checkEvidence = 'not-run';
@@ -126,14 +136,11 @@
         input(row('Базовый адрес API', embedding), 'http://127.0.0.1:' + server.address().port);
         input(row('Идентификатор модели', embedding), 'synthetic-check');
         input(row('Ревизия модели', embedding), 'v1');
-        input(row('Ожидаемая размерность эмбеддинга', embedding), '3');
+        input(row('Длина вектора эмбеддинга', embedding), '3');
         input(row('Bearer-токен для одной проверки', embedding), 'synthetic-check-token');
-        press(row('Проверка подключения', embedding), 'Проверка');
+        press(row('Проверка подключения', embedding), 'Проверить');
         const result = embedding.querySelector('[data-oks-connection-check]');
-        await wait(
-          () => result.textContent.includes('Проверка выполнена успешно'),
-          'CHECK_RU_SUCCESS',
-        );
+        await wait(() => result.textContent.includes('Подключение работает'), 'CHECK_RU_SUCCESS');
         assert(
           calls === 1 &&
             row('Bearer-токен для одной проверки', embedding).querySelector('input').value === '' &&
@@ -149,10 +156,10 @@
     input(row('Базовый адрес API', embedding), 'http://localhost:8765');
     input(row('Идентификатор модели', embedding), 'synthetic-model');
     input(row('Ревизия модели', embedding), 'v1');
-    press(row('Черновик параметров', embedding), 'Сохранить подключение');
-    assert(embedding.textContent.includes('канонический локальный адрес'), 'VALIDATION_TRANSLATED');
+    press(row('Параметры подключения', embedding), 'Сохранить подключение');
+    assert(embedding.textContent.includes('Проверьте адрес'), 'VALIDATION_TRANSLATED');
     assert(p.settings.ai.embedding.state === 'disabled', 'INVALID_NOT_COMMITTED');
-    press(row('Черновик параметров', embedding), 'Отменить изменения');
+    press(row('Параметры подключения', embedding), 'Отменить изменения');
     const result = row('Изменение числа результатов');
     input(row('Результатов на запрос'), '51');
     press(result, 'Сохранить');
@@ -164,10 +171,7 @@
         [...mode.options].some((o) => o.value === 'expert' && o.textContent === 'Экспертный'),
       'INTERNAL_IDS_STABLE',
     );
-    assert(
-      row('Удалить производный автономный индекс').querySelector('button').disabled,
-      'PURGE_GUARD',
-    );
+    assert(row('Удалить локальный индекс').querySelector('button').disabled, 'PURGE_GUARD');
     assert(
       JSON.stringify(p.settings) === JSON.stringify(original) &&
         p.standalone === controller &&
@@ -299,7 +303,7 @@
       () =>
         p.settings.paused &&
         p.searchController.status().status === 'degraded' &&
-        description('Автономный поиск по Markdown')?.includes('ограниченная работоспособность'),
+        description('Локальный поиск')?.includes('ограниченная работоспособность'),
       'DEGRADED_STATUS_TRANSLATED',
     );
     assert(

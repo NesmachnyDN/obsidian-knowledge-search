@@ -25,7 +25,7 @@ export class GraphSettingsEditor {
       .setDesc(
         t(
           pref?.state === 'configured'
-            ? 'Graph mapping configured; readiness not verified.'
+            ? 'Graph mapping saved. Open graph search to use it.'
             : pref?.state === 'invalid'
               ? 'Invalid graph mapping; graph disabled.'
               : 'Graph disabled.',
@@ -42,7 +42,9 @@ export class GraphSettingsEditor {
     new Setting(section)
       .setName(t('Graph mapping (JSON)'))
       .setDesc(
-        t('Explicit local typed relations; no source changes, AI calls or automatic expansion.'),
+        t(
+          'Map existing note properties and links to graph relations in JSON. Saving does not modify notes or automatically expand searches.',
+        ),
       )
       .addTextArea((text) => {
         text.inputEl.setAttribute('aria-label', t('Graph mapping (JSON)'));

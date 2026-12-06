@@ -3,7 +3,17 @@ import type { ExtractionConfig } from '../advanced/extraction-protocol';
 import type { IngestionStatus } from '../advanced/manager';
 import { validAttachmentSettings, type IngestionConfig } from './settings';
 import { ingestionDraft, needsOcr, needsStructure, type DraftResult } from './settings-draft';
-import { t, f, st, heading, settingsAlert, draftTextRow, draftPathRows } from './settings-layout';
+import {
+  t,
+  f,
+  st,
+  heading,
+  settingsAlert,
+  draftTextRow,
+  draftPathRows,
+  settingsDetails,
+  setRowsVisible,
+} from './settings-layout';
 import type { SettingsEditorState } from './settings-setup-actions';
 
 import { openRuntimeEditor, renderDraftToggle } from './settings-runtime-editor';
@@ -19,28 +29,39 @@ export function renderDocumentSettings(root: HTMLElement, state: DocumentSetting
     .setName(t('Local document processing (optional)'))
     .setDesc(
       t(
-        'Markdown search never depends on Python, OCR or structured extraction. PDF/DOCX/OCR readiness is not claimed by turning on a preference.',
+        'For notes only, no setup is needed. To search inside attachments, configure the local document runtime below. It must already be installed on this computer.',
       ),
     );
   renderNativeDocumentEditor(section, state);
+  const extra = settingsDetails(
+    section,
+    state.openEditors,
+    'extra-documents',
+    'Additional document tools (legacy mode)',
+    'Separate tools for the open document, including OCR. The older semantic search uses BGE-M3; it is not required for normal search. Turn off document search before enabling this mode.',
+  );
   const ingest = state.ingestionStatus?.();
-  new Setting(section).setName(t('Last processing state')).setDesc(
-    f('{status}; format: {format}; error: {error}. Not proof of search readiness.', {
+  new Setting(extra).setName(t('Last processing state')).setDesc(
+    f('{status}; last document format: {format}; error: {error}.', {
       status: st(ingest?.status ?? 'disabled'),
       format: ingest?.lastFormat ?? t('none'),
       error: ingest?.error ?? t('none'),
     }),
   );
-  renderIngestionEditor(section, state);
-  renderManualIngestion(section, state);
+  renderIngestionEditor(extra, state);
+  renderManualIngestion(extra, state);
 }
 
 function renderNativeDocumentEditor(section: HTMLElement, state: DocumentSettingsState): void {
   new Setting(section)
-    .setName(t('Native document text search'))
+    .setName(
+      t('Native document text search') +
+        ' · ' +
+        t(state.current().attachments?.enabled ? 'enabled' : 'disabled'),
+    )
     .setDesc(
       t(
-        'Optional local PDF/DOCX text in the same lexical search. Scan OCR unavailable; AI and legacy ingestion are not admitted together with this mode.',
+        'Search text in PDF, DOCX, XLSX, PPTX, ArchiMate, CSV and TXT alongside notes. Scans and text in images are not recognized. This mode cannot run together with AI search or separate document processing.',
       ),
     );
   const {
@@ -54,19 +75,34 @@ function renderNativeDocumentEditor(section: HTMLElement, state: DocumentSetting
     'attachments',
     () => state.current().attachments ?? { enabled: false, interpreter: '', entry: '' },
   );
+  native.createEl('p', {
+    text: t(
+      'Enable document search, enter both paths to the installed runtime, and save. Indexing starts automatically when local search is enabled and not paused.',
+    ),
+  });
   const nativeError = settingsAlert(native);
-  new Setting(native).setName(t('Enable native document search after Save')).addToggle((toggle) =>
-    toggle.setValue(attachment.enabled).onChange((value) => {
-      attachment.enabled = value;
-      touch();
-    }),
-  );
-  draftPathRows(
+  const fields: HTMLElement[] = [];
+  renderDraftToggle(
     native,
+    'Enable native document search after Save',
     attachment,
-    ['Trusted local Python interpreter', 'Extraction script (document_extraction.py)'],
+    'enabled',
     touch,
+    () => setRowsVisible(fields, attachment.enabled),
   );
+  fields.push(
+    ...draftPathRows(
+      native,
+      attachment,
+      ['Trusted local Python interpreter', 'Extraction script (document_extraction.py)'],
+      touch,
+      [
+        'Full path to the Python executable in the installed document runtime, for example /opt/oks/venv/bin/python.',
+        'Full path to document_extraction.py from the installed OKS runtime, for example /opt/oks/engine/document_extraction.py.',
+      ],
+    ),
+  );
+  setRowsVisible(fields, attachment.enabled);
   addActions(
     nativeError,
     (): DraftResult<ExtractionConfig> => {
@@ -77,7 +113,8 @@ function renderNativeDocumentEditor(section: HTMLElement, state: DocumentSetting
         return {
           ok: false,
           field: 'attachments',
-          message: 'Use an existing trusted local runtime and disable legacy ingestion first.',
+          message:
+            'Enter full paths to the installed Python executable and document_extraction.py. Turn off separate document processing before enabling document search.',
         };
       return { ok: true, value: attachment };
     },
@@ -105,7 +142,11 @@ function renderIngestionEditor(section: HTMLElement, state: DocumentSettingsStat
   );
   const mode = new Setting(editor)
     .setName(t('PDF processing mode'))
-    .setDesc(t('Explicit mode; no hidden OCR or structural fallback.'))
+    .setDesc(
+      t(
+        'Choose text for ordinary PDFs, OCR for scanned pages, structured layout for tables, or both. Install the required local components first.',
+      ),
+    )
     .addDropdown((dropdown) => {
       dropdown.selectEl.setAttribute('aria-label', t('PDF processing mode'));
       return dropdown
@@ -121,17 +162,43 @@ function renderIngestionEditor(section: HTMLElement, state: DocumentSettingsStat
         });
     });
   fields.pdfMode = mode.settingEl;
-  for (const [key, title] of [
-    ['interpreter', 'Trusted local Python interpreter'],
-    ['entry', 'Ingestion script (advanced_ingest.py)'],
-    ['tokenizerSnapshot', 'Pinned tokenizer snapshot'],
-    ['tessdataPath', 'Local OCR language assets'],
-    ['artifactsPath', 'Pinned structured extraction artifacts'],
+  for (const [key, title, help] of [
+    [
+      'interpreter',
+      'Trusted local Python interpreter',
+      'Full path to the Python executable for this processing runtime.',
+    ],
+    [
+      'entry',
+      'Ingestion script (advanced_ingest.py)',
+      'Full path to advanced_ingest.py in the installed processing runtime.',
+    ],
+    [
+      'tokenizerSnapshot',
+      'Pinned tokenizer snapshot',
+      'Directory containing the installed tokenizer files for this runtime.',
+    ],
+    [
+      'tessdataPath',
+      'Local OCR language assets',
+      'Directory containing Tesseract language data for Russian and English.',
+    ],
+    [
+      'artifactsPath',
+      'Pinned structured extraction artifacts',
+      'Directory containing the installed layout and table extraction files.',
+    ],
   ] as const) {
-    fields[key] = draftTextRow(editor, title, draft[key], (value) => {
-      draft[key] = value;
-      touch();
-    });
+    fields[key] = draftTextRow(
+      editor,
+      title,
+      draft[key],
+      (value) => {
+        draft[key] = value;
+        touch();
+      },
+      help,
+    );
   }
   function syncFields(): void {
     for (const [key, row] of Object.entries(fields) as [keyof IngestionConfig, HTMLElement][]) {
@@ -151,7 +218,11 @@ function renderManualIngestion(section: HTMLElement, state: DocumentSettingsStat
     const result = settingsAlert(section);
     new Setting(section)
       .setName(t('Process active source'))
-      .setDesc(t('Manual operation on the selected source only; no bulk indexing.'))
+      .setDesc(
+        t(
+          'Extract content from the currently open document using the selected processing mode. Other files are not processed.',
+        ),
+      )
       .addButton((button) =>
         button
           .setButtonText(t('Ingest active document'))

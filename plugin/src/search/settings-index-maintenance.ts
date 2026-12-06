@@ -1,10 +1,11 @@
 import { Notice, Setting, type App } from 'obsidian';
-import { settingsAlert, t, f } from './settings-layout';
-import { renderIndexStatus } from './settings-status-sections';
+import { settingsAlert, settingsDetails, t, f } from './settings-layout';
+import { renderIndexStatus, renderLegacyIndexStatus } from './settings-status-sections';
 import { SettingsConfirmationModal } from './settings-confirmation-modal';
 
 type MaintenanceState = Parameters<typeof renderIndexStatus>[1] & {
   app: App;
+  openEditors: Set<string>;
   purge: () => Promise<number>;
   indexActive?: () => Promise<void>;
   rebuildActive?: () => Promise<void>;
@@ -29,7 +30,7 @@ function renderLegacyOperations(section: HTMLElement, state: MaintenanceState): 
       .setName(t('Legacy document index operations'))
       .setDesc(
         t(
-          'Local BGE-M3, active document only. These actions do not rebuild the API dense index. Verified previous generations remain protected by storage contracts.',
+          'Index or rebuild only the open document for the separate BGE-M3 search. These actions do not rebuild the API dense index.',
         ),
       )
       .addButton((button) =>
@@ -56,11 +57,7 @@ function renderLegacySearch(section: HTMLElement, state: MaintenanceState): void
   if (state.openAdvanced)
     new Setting(section)
       .setName(t('Legacy document search'))
-      .setDesc(
-        t(
-          'Local BGE-M3 document search, separate from the API dense / hybrid search in Standalone.',
-        ),
-      )
+      .setDesc(t('Open the separate local BGE-M3 search for processed documents.'))
       .addButton((button) =>
         button
           .setButtonText(t('Open legacy search'))
@@ -72,12 +69,24 @@ function renderLegacySearch(section: HTMLElement, state: MaintenanceState): void
 /** Presentation only: the composition owner still admits every operation and purge. */
 export function renderIndexMaintenance(root: HTMLElement, state: MaintenanceState): void {
   const section = renderIndexStatus(root, state);
-  renderLegacyOperations(section, state);
-  renderLegacySearch(section, state);
   renderPurge(section, state);
+  const extra = settingsDetails(
+    section,
+    state.openEditors,
+    'extra-index',
+    'Separate document index (legacy mode)',
+    'Use these actions only for the older local BGE-M3 index. They do not update normal search or the configurable API index.',
+  );
+  renderLegacyIndexStatus(extra, state);
+  renderLegacyOperations(extra, state);
+  renderLegacySearch(extra, state);
   new Setting(section)
     .setName(t('Refresh status'))
-    .setDesc(t('Manually reread existing state; does not trigger indexing or network access.'))
+    .setDesc(
+      t(
+        'Update the displayed index and connection statuses without starting indexing or network requests.',
+      ),
+    )
     .addButton((button) => {
       button.buttonEl.dataset.oksFocus = 'refresh';
       return button.setButtonText(t('Refresh')).onClick(() => state.refreshReadOnly());
@@ -90,7 +99,7 @@ function renderPurge(section: HTMLElement, state: MaintenanceState): void {
     .setName(t('Delete derived offline index'))
     .setDesc(
       t(
-        'Only when offline indexing is disabled. Removes recognized host-private index files, never notes.',
+        'Use to free index space or recover from a damaged index. Turn off local search first. Only index files are removed; your notes and attachments remain.',
       ),
     )
     .addButton((button) =>
@@ -102,7 +111,7 @@ function renderPurge(section: HTMLElement, state: MaintenanceState): void {
           new SettingsConfirmationModal(state.app, {
             title: 'Confirm derived-index cleanup',
             description:
-              'Only recognized host-private index files will be deleted. Original Vault notes will not be touched. Indexing must remain disabled.',
+              'Delete the local index files? Notes and attachments remain unchanged. Enabling local search again will require indexing. Keep local search disabled until cleanup finishes.',
             label: 'Delete derived files',
             warning: true,
             confirm: async (close) => {

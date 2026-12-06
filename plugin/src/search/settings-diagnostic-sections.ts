@@ -24,7 +24,7 @@ function renderHealthStatus(section: HTMLElement, state: DiagnosticSettingsState
     .setName(t('Health-only local backend'))
     .setDesc(
       f(
-        'State: {status}; profile: {profile}; error: {error}. Health readiness never implies AI, OCR or document readiness.',
+        'State: {status}; profile: {profile}; error: {error}. Checks only the diagnostic service.',
         {
           status: st(health.status),
           profile: st(health.profile),
@@ -64,17 +64,24 @@ function renderBackendEditor(section: HTMLElement, state: DiagnosticSettingsStat
     () => setRowsVisible(fields, draft.enabled),
   );
   fields.push(
-    new Setting(editor).setName(t('Backend profile')).addDropdown((dropdown) => {
-      dropdown.selectEl.setAttribute('aria-label', t('Backend profile'));
-      return dropdown
-        .addOption('none', t('None'))
-        .addOption('local-stdio', t('Trusted local stdio'))
-        .setValue(draft.profile)
-        .onChange((value) => {
-          draft.profile = value as AdvancedConfig['profile'];
-          touch();
-        });
-    }).settingEl,
+    new Setting(editor)
+      .setName(t('Backend profile'))
+      .setDesc(
+        t(
+          'Choose local stdio to check the installed diagnostic process through its standard input and output.',
+        ),
+      )
+      .addDropdown((dropdown) => {
+        dropdown.selectEl.setAttribute('aria-label', t('Backend profile'));
+        return dropdown
+          .addOption('none', t('None'))
+          .addOption('local-stdio', t('Trusted local stdio'))
+          .setValue(draft.profile)
+          .onChange((value) => {
+            draft.profile = value as AdvancedConfig['profile'];
+            touch();
+          });
+      }).settingEl,
   );
   fields.push(
     ...draftPathRows(
@@ -82,6 +89,10 @@ function renderBackendEditor(section: HTMLElement, state: DiagnosticSettingsStat
       draft,
       ['Trusted absolute Python executable', 'Trusted absolute health entry'],
       touch,
+      [
+        'Full path to the installed Python executable.',
+        'Full path to the local health-check script.',
+      ],
     ),
   );
   setRowsVisible(fields, draft.enabled);
@@ -93,7 +104,11 @@ function renderProbeEditor(section: HTMLElement, state: DiagnosticSettingsState)
   const legacy = heading(section, 'Legacy synthetic probe (diagnostic only)');
   new Setting(legacy)
     .setName(t('Synthetic fixtures only'))
-    .setDesc(t('Not part of basic search. This tool does not run automatically.'));
+    .setDesc(
+      t(
+        'Use only to run a manual developer test with artificial data. Leave off for normal search.',
+      ),
+    );
   const {
     draft: probe,
     form: probeForm,
@@ -115,6 +130,7 @@ function renderProbeEditor(section: HTMLElement, state: DiagnosticSettingsState)
       probe,
       ['Trusted Python executable', 'Trusted synthetic probe entry'],
       touch,
+      ['Full path to the installed Python executable.', 'Full path to the synthetic test script.'],
     ),
   );
   setRowsVisible(paths, probe.fixtureMode);

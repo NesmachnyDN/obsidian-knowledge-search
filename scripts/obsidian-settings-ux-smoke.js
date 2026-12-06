@@ -83,13 +83,16 @@
     'TASK_SECTIONS',
   );
   assert(!section('Advanced diagnostics'), 'BASIC_HIDES_EXPERT');
+  const guidance = require(process.env.repo + '/scripts/obsidian-settings-guidance-helpers.cjs');
+  guidance.checkNativeSetup({ root, row, press, assert, p, engine, locale: 'en' });
+  guidance.openGroup(root, 'extra-index');
   const summary = () => row('Optional local capabilities').textContent;
   const apiIndex = () => row('API dense index (selected Markdown corpus)');
   const legacyIndex = () => row('Legacy local BGE-M3 index (documents)');
   const legacyActions = () => row('Legacy document index operations');
   assert(
-    summary().includes('Health-only backend: disabled') &&
-      summary().includes('legacy synthetic probe: disabled'),
+    summary().includes('Diagnostic service: disabled') &&
+      summary().includes('manual test: disabled'),
     'LOCAL_DEFAULT_DISABLED',
   );
   assert(
@@ -139,54 +142,18 @@
   press(row('Results draft'), 'Save');
   await wait(() => p.settings.topK === 25, 'ATOMIC_TOPK_SAVE');
   assert(p.standalone === engine, 'NO_RESTART_FOR_TOPK');
-  // Document setup is reachable but disabled until complete; mode-dependent paths.
-  press(row('Processing setup'), 'Configure documents');
-  const docToggle = row('Enable local document ingestion after Save').querySelector(
-    '.checkbox-container',
-  );
-  assert(docToggle, 'INGESTION_DRAFT_TOGGLE');
-  assert(
-    !visible(row('PDF processing mode')) &&
-      !visible(row('Trusted local Python interpreter')) &&
-      !visible(row('Local OCR language assets')) &&
-      !visible(row('Pinned structured extraction artifacts')),
-    'PDF_HIDDEN_WHEN_OFF',
-  );
-  docToggle.click();
-  assert(
-    visible(row('PDF processing mode')) &&
-      !visible(row('Local OCR language assets')) &&
-      !visible(row('Pinned structured extraction artifacts')),
-    'TEXT_ONLY_FIELDS',
-  );
-  choose(row('PDF processing mode'), 'ocr');
-  assert(
-    visible(row('Local OCR language assets')) &&
-      !visible(row('Pinned structured extraction artifacts')),
-    'OCR_ONLY_FIELDS',
-  );
-  choose(row('PDF processing mode'), 'structured');
-  assert(
-    !visible(row('Local OCR language assets')) &&
-      visible(row('Pinned structured extraction artifacts')),
-    'STRUCTURED_ONLY_FIELDS',
-  );
-  choose(row('PDF processing mode'), 'structured-ocr');
-  assert(
-    visible(row('Local OCR language assets')) &&
-      visible(row('Pinned structured extraction artifacts')),
-    'STRUCTURED_OCR_FIELDS',
-  );
-  press(row('Document setup draft'), 'Save setup');
-  await new Promise((r) => setTimeout(r, 80));
-  assert(
-    !p.settings.ingestion.enabled &&
-      section('Documents').textContent.includes('absolute trusted local path'),
-    'INVALID_INGESTION_ATOMIC',
-  );
-  press(row('Document setup draft'), 'Cancel');
-  assert(doc.activeElement?.dataset.oksFocus === 'documents', 'DOCUMENT_CANCEL_FOCUS');
-  assert(!p.settings.ingestion.enabled && p.standalone === engine, 'CANCEL_INGESTION');
+  await guidance.exerciseIngestionDraft({
+    root,
+    row,
+    press,
+    choose,
+    visible,
+    assert,
+    p,
+    engine,
+    doc,
+    section,
+  });
   // Independent role cards, invalid endpoint/model and no leak from role draft.
   const card = (role) =>
     [...root().querySelectorAll('.oks-settings-role')].find((el) =>
@@ -289,13 +256,13 @@
       assert(first.disabled, 'CHECK_BUSY');
       first.click();
       await wait(
-        () => status('embedding').textContent.includes('Check passed'),
+        () => status('embedding').textContent.includes('Connection works'),
         'CHECK_EMBEDDING_SUCCESS',
       );
       assert(
         calls === 1 &&
           tokenEl.value === '' &&
-          status('embedding').textContent.includes('dimension: 3'),
+          status('embedding').textContent.includes('vector length: 3'),
         'CHECK_ONE_REQUEST_AND_CLEAR_TOKEN',
       );
       credential('embedding', 'synthetic-wrong');
@@ -323,7 +290,7 @@
       assert(
         cardRow('embedding', 'Connection check').querySelector('button').disabled &&
           !visible(cardRow('embedding', 'One-check bearer token')) &&
-          cardRow('embedding', 'Connection check').textContent.includes('not supported'),
+          cardRow('embedding', 'Connection check').textContent.includes('http://127.0.0.1:PORT'),
         'CHECK_UNSUPPORTED_LOCAL_ORIGIN',
       );
       choose(cardRow('embedding', 'Connection type'), 'cloud');
@@ -337,7 +304,9 @@
       press(cardRow('reranking', 'Connection'), 'Configure');
       assert(
         cardRow('reranking', 'Connection check').querySelector('button').disabled &&
-          cardRow('reranking', 'Connection check').textContent.includes('actual runtime profile'),
+          cardRow('reranking', 'Connection check').textContent.includes(
+            'unavailable for result ranking',
+          ),
         'CHECK_RERANK_BLOCKED',
       );
       press(cardRow('reranking', 'Draft preferences'), 'Cancel draft');
@@ -346,7 +315,7 @@
       credential('generation', 'synthetic-check-token');
       check('generation');
       await wait(
-        () => status('generation').textContent.includes('Check passed'),
+        () => status('generation').textContent.includes('Connection works'),
         'CHECK_GENERATION_SUCCESS',
       );
       assert(
@@ -422,7 +391,7 @@
   edit(cardRow('embedding', 'Model revision'), 'v1');
   press(cardRow('embedding', 'Draft preferences'), 'Save connection');
   assert(p.settings.ai.embedding.state === 'disabled', 'INVALID_ENDPOINT_NO_SAVE');
-  assert(card('embedding').textContent.includes('canonical loopback'), 'INLINE_PROVIDER_ERROR');
+  assert(card('embedding').textContent.includes('Check the address'), 'INLINE_PROVIDER_ERROR');
   edit(cardRow('embedding', 'API origin'), 'http://127.0.0.1:8765');
   press(cardRow('embedding', 'Draft preferences'), 'Save connection');
   await wait(() => p.settings.ai.embedding.state === 'configured', 'AI_ATOMIC_SAVE');
@@ -430,13 +399,13 @@
     p.settings.ai.reranking.state === 'disabled' && p.settings.ai.generation.state === 'disabled',
     'AI_ROLE_INDEPENDENCE',
   );
-  assert(card('embedding').textContent.includes('not verified'), 'AI_NOT_READY');
+  assert(card('embedding').textContent.includes('Settings saved'), 'AI_NOT_READY');
   assert(doc.activeElement?.dataset.oksFocus === 'ai-embedding', 'AI_SAVE_FOCUS');
   assert(await offline(), 'BASIC_AFTER_CONFIG');
   assert(
-    apiIndex().textContent.includes('Local provider configured; not verified') &&
+    apiIndex().textContent.includes('Local provider configured; check the connection') &&
       apiIndex().textContent.includes('Prepare explicit dense index rebuild') &&
-      apiIndex().textContent.includes('Index readiness and coverage are not verified') &&
+      apiIndex().textContent.includes('To prepare the semantic index') &&
       !apiIndex().textContent.includes('indexed sources:') &&
       legacyActions().textContent.includes('These actions do not rebuild the API dense index') &&
       legacyActions().querySelectorAll('button')[1].disabled,
@@ -445,7 +414,7 @@
   press(cardRow('reranking', 'Connection'), 'Configure');
   choose(cardRow('reranking', 'Connection type'), 'cloud');
   assert(
-    card('reranking').textContent.includes('Cloud remains unauthorised'),
+    card('reranking').textContent.includes('Cloud requests are unavailable'),
     'CLOUD_EGRESS_BOUNDARY',
   );
   edit(cardRow('reranking', 'API origin'), 'https://api.example.com');
@@ -508,7 +477,8 @@
   const theme = doc.defaultView.getComputedStyle(root()).getPropertyValue('--text-normal');
   assert(typeof theme === 'string', 'THEME_VARIABLES');
   assert(
-    root().textContent.includes('sources:') && root().textContent.includes('not an estimate'),
+    root().textContent.includes('sources:') &&
+      root().textContent.includes('Counts show indexed content only'),
     'HONEST_INDEX_STATUS',
   );
   // Exercise a migrated v5 configuration with explicit historical opt-ins.
@@ -531,10 +501,8 @@
   assert(p.settings.version === 6 && p.settings.presentationMode === 'basic', 'V5_MIGRATION');
   assert(p.advancedHealth.snapshot().status === 'failed', 'SYNTHETIC_HEALTH_FAILURE');
   const localSummary = () =>
-    summary().includes('Health-only backend: enabled; transport state: failed') &&
-    summary().includes(
-      'legacy synthetic probe: enabled for manual use; not a running-state indicator',
-    ) &&
+    summary().includes('Diagnostic service: enabled; service status: failed') &&
+    summary().includes('manual test: enabled for manual use') &&
     !summary().includes(tmp);
   assert(localSummary() && !section('Advanced diagnostics'), 'MIGRATED_ACTIVE_SUMMARY');
   choose(row('Settings view'), 'expert');
@@ -559,7 +527,7 @@
   });
   app.setting.activeTab.display();
   assert(
-    apiIndex().textContent.includes('cloud execution is not supported'),
+    apiIndex().textContent.includes('Cloud requests are unavailable'),
     'CLOUD_API_INDEX_UNAVAILABLE',
   );
   await p.patchSettings((s) => {
