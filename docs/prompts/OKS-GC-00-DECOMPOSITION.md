@@ -331,6 +331,19 @@ regression, build, CI, independent complete diff review and normal
 merge; record post-merge CI and actual checkpoint in #200. Do not
 merge an incomplete review or weakened gate.
 
+Maintainer GC-06 scope clarification (2026-12-06): conclude the extensive
+decomposition with a bounded cumulative architecture acceptance. Remediate
+material responsibility/ownership, security, correctness or newly introduced
+engineering defects; do not mechanically split cohesive composition roots
+or exact state owners to reach size targets. Preserve the numerical targets
+and exact-base ratchet without any gate changes. Classify remaining findings
+as BLOCKER, REQUIRED, ACCEPTABLE RESIDUAL, DEFERRED or REJECTED REFACTORING.
+Specific residuals require independently accepted responsibility, alternatives
+and actual validation evidence. Legacy producer-side lifecycle retirement is
+a separately decided migration, not a GC-06 activation/removal task.
+See [GC-06](OKS-GC-06-FINAL-ACCEPTANCE.md) for the bounded final audit contract.
+Historical debt outside this scope remains incremental work.
+
 GC-06: rerun normalized class/method/file inventory and complexity,
 cycles, clones and exact-base quality, compare actual responsibility
 and state/ownership edges; preserve all public contracts and

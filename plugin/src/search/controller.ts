@@ -29,11 +29,7 @@ import {
   type GenerationPolicyPort,
   type RerankPolicyPort,
 } from '../ai/generation-policy';
-import {
-  type ProviderPreference,
-  type AiOperationStatus,
-  type CredentialResolver,
-} from '../ai/contracts';
+import { type AiOperationStatus, type CredentialResolver } from '../ai/contracts';
 import type { AdvancedHealth } from '../advanced/health';
 import type { IngestionStatus } from '../advanced/manager';
 import {
@@ -67,10 +63,7 @@ import {
   type RetirementPin,
   type RetirementPinInspection,
 } from './retirement-ledger';
-import {
-  RetirementPublication,
-  type RetirementTarget,
-} from './retirement-publication';
+import { RetirementPublication, type RetirementTarget } from './retirement-publication';
 import { OptionalEvidencePreviewOwner } from './optional-evidence-preview-owner';
 import { ActiveEvidenceOperationOwner } from './active-evidence-operation-owner';
 import { OptionalPolicyOperationOwner } from './optional-policy-operation-owner';
@@ -97,6 +90,7 @@ type RetirementPinState = RetirementPinInspection<EvidenceRole>;
 export type { SourceRevisionSeal } from './source-authority';
 import {
   type EvidenceRole,
+  type RerankPort,
   type RerankPreview,
   type OptionalEvidenceState,
   type ActiveEvidenceOperation,
@@ -122,9 +116,7 @@ export type {
   RetainedScopedView,
   CompletedChatTurn,
 } from './retained-chat-contracts';
-export type RerankPort = {
-  config(): ProviderPreference; scopeId(): string | undefined; verify(hit: EvidenceHit): Promise<void>;
-};
+export type { RerankPort } from './optional-evidence-contracts';
 export type { GenerationState, RerankState, UiState } from './status';
 export class SearchController {
   private readonly hostBinding = new ControllerHostBinding({

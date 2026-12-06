@@ -9,7 +9,7 @@ import {
 } from '../ai/generation-policy';
 import { hash } from '../standalone/contracts';
 import type { ScopeSnapshot } from '../standalone/chat-scope';
-import type { RerankPort } from './controller';
+import type { RerankPort } from './optional-evidence-contracts';
 import {
   MAX_COMPLETED_TURNS,
   MAX_STORED_QUESTION_BYTES,

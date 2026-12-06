@@ -8,7 +8,6 @@ import type {
   GenerationPolicyPort,
   RerankPolicyPort,
 } from '../ai/generation-policy';
-import type { RerankPort } from './controller';
 import type {
   GenerationTransition,
   GenerationTransitionOwner,
@@ -20,6 +19,7 @@ import {
 } from './confirmed-evidence-dispatch';
 import type {
   EvidenceRole,
+  RerankPort,
   RerankPreview,
   PendingEvidencePreview,
   ActiveEvidenceOperation,

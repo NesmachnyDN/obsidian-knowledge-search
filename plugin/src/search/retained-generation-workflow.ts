@@ -17,7 +17,7 @@ import type {
 } from '../ai/generation-policy';
 import type { EvidenceHit } from '../standalone/contracts';
 import type { ScopeSnapshot } from '../standalone/chat-scope';
-import type { RerankPort } from './controller';
+import type { RerankPort } from './optional-evidence-contracts';
 import type { ApiResult } from './controller-result';
 import type {
   ActiveScopedRetrieval,

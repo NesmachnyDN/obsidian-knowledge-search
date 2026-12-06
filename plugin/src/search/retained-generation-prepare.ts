@@ -5,7 +5,7 @@ import type { GenerationPolicyBinding, GenerationPolicyPort } from '../ai/genera
 import type { Classification } from '../ai/disclosure';
 import { hash, type EvidenceHit } from '../standalone/contracts';
 import type { ScopeSnapshot } from '../standalone/chat-scope';
-import type { RerankPort } from './controller';
+import type { RerankPort } from './optional-evidence-contracts';
 import type { ActiveScopedRetrieval, RetainedScopedTurn } from './retained-chat-contracts';
 import {
   composeRetainedQuestion,

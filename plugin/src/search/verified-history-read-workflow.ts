@@ -15,7 +15,7 @@ import type { RetainedChatSession } from './retained-chat-session-owner';
 import { RetainedGenerationLifecycle } from './retained-generation-lifecycle';
 import { ScopedOperationLifecycle } from './scoped-retrieval-owner';
 import type { NavigationAuthority } from './navigation';
-import type { RerankPort } from './controller';
+import type { RerankPort } from './optional-evidence-contracts';
 
 type VerifiedHistoryReadPort = Readonly<{
   revisions(): { revision: number; sourceRevision: number };
