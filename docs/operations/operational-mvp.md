@@ -22,6 +22,8 @@ After the accepted plugin is loaded, initial indexing is monitored through the s
 node scripts/operational-corpus.mjs wait-ready --vault <vault-name-or-id> --timeout-ms 600000
 ```
 
+The wait deadline covers native CLI calls and poll delays. Exit 0 means settled ready, 6 means settled degraded, and 4 means unsuccessful readiness (including `READINESS_TIMEOUT`), even if the last observed status was degraded. A timed-out CLI call does not cancel the underlying host indexing job.
+
 The operational tool must never be used to publish real source names, paths, excerpts or query text into repository/CI evidence. Retain deployment-specific reports only in the authorized local operational contour.
 
 ### Measured resource envelope

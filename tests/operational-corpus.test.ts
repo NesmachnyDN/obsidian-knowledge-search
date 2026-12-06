@@ -56,3 +56,80 @@ test('P1.5 operational inventory rejects unsafe exclusions without echoing them'
   assert.equal(run.stdout.includes(unsafe), false);
   assert.equal(JSON.parse(run.stdout).error, 'INVALID_REQUEST');
 });
+
+async function runReadiness(value: object, delay: number, poll: number, error?: string) {
+  const root = await mkdtemp(join(tmpdir(), 'oks-readiness-'));
+  try {
+    const executable = join(root, 'fixture-cli');
+    const frame = JSON.stringify(
+      error ? { apiVersion: 1, ok: false, error } : { apiVersion: 1, ok: true, value },
+    );
+    await writeFile(
+      executable,
+      '#!/usr/bin/env node\nsetTimeout(() => console.log(' +
+        JSON.stringify(frame) +
+        '), ' +
+        delay +
+        ');\n',
+      { mode: 0o700 },
+    );
+    const run = spawnSync(
+      process.execPath,
+      [
+        'scripts/operational-corpus.mjs',
+        'wait-ready',
+        '--vault',
+        'synthetic',
+        '--timeout-ms',
+        '1000',
+        '--poll-ms',
+        String(poll),
+      ],
+      { encoding: 'utf8', env: { ...process.env, OBSIDIAN_CLI: executable }, timeout: 5000 },
+    );
+    assert.ifError(run.error);
+    return { exit: run.status, value: JSON.parse(run.stdout) };
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test('readiness rejects a ready response arriving after the overall deadline', async () => {
+  const result = await runReadiness({ status: 'ready', busy: false }, 1600, 100);
+  assert.equal(result.exit, 4);
+  assert.equal(result.value.ok, false);
+  assert.equal(result.value.error, 'READINESS_TIMEOUT');
+  assert(result.value.elapsedMs < 2500);
+});
+
+test('busy degraded status cannot mask readiness expiry or extend the poll deadline', async () => {
+  const result = await runReadiness(
+    { status: 'degraded', busy: true, error: 'EVIDENCE_INCOMPLETE' },
+    0,
+    10000,
+  );
+  assert.equal(result.exit, 4);
+  assert.equal(result.value.ok, false);
+  assert.equal(result.value.status, 'degraded');
+  assert.equal(result.value.error, 'READINESS_TIMEOUT');
+  assert(result.value.elapsedMs < 2500);
+});
+
+test('settled ready and degraded statuses retain their existing exit semantics', async () => {
+  for (const [status, exit] of [
+    ['ready', 0],
+    ['degraded', 6],
+  ] as const) {
+    const result = await runReadiness({ status, busy: false }, 0, 100);
+    assert.equal(result.exit, exit);
+    assert.equal(result.value.ok, true);
+    assert.equal(result.value.status, status);
+  }
+});
+
+test('readiness preserves an early typed native failure', async () => {
+  const result = await runReadiness({}, 0, 100, 'DISABLED');
+  assert.equal(result.exit, 4);
+  assert.equal(result.value.ok, false);
+  assert.equal(result.value.error, 'DISABLED');
+});
