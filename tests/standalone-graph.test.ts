@@ -612,10 +612,7 @@ test('06B.2b cached projection rehashes entire catalog without repeated worker r
     'a.md': graphCard('A', 'depends: B\n'),
     'b.md': graphCard('B'),
   });
-  const parser = new WorkerMarkdownParser(
-    join(process.cwd(), '.test-build', 'standalone-worker.js'),
-    syntheticNodeWorkerPort,
-  );
+  const parser = new WorkerMarkdownParser(syntheticNodeWorkerPort);
   let parses = 0,
     reads = 0;
   const originalParse = parser.parse.bind(parser),

@@ -1,9 +1,12 @@
 import { build } from 'esbuild';
+import { workerDefines } from './worker-build.mjs';
 import { mkdir, readdir } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 await mkdir('.test-build', { recursive: true });
 const files = (await readdir('tests')).filter((file) => file.endsWith('.test.ts'));
+const define = await workerDefines();
 await build({
+  define,
   entryPoints: files.map((file) => `tests/${file}`),
   outdir: '.test-build',
   bundle: true,
@@ -22,6 +25,7 @@ await build({
 // Host-adapter lifecycle tests inject Obsidian only at this external boundary.
 // This is explicitly a Node test adapter, not real desktop smoke evidence.
 await build({
+  define,
   entryPoints: ['plugin/src/main.ts'],
   outfile: '.test-build/plugin-main.cjs',
   bundle: true,
@@ -29,14 +33,6 @@ await build({
   format: 'cjs',
   target: 'node22',
   external: ['obsidian'],
-});
-await build({
-  entryPoints: ['plugin/src/standalone/worker-entry.ts'],
-  outfile: '.test-build/standalone-worker.js',
-  bundle: true,
-  platform: 'browser',
-  format: 'iife',
-  target: 'es2022',
 });
 // The aggregate suite grows independently of per-test and product deadlines.
 // Keep a finite process boundary with headroom for sequential CI execution.

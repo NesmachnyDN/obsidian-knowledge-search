@@ -33,7 +33,7 @@ test('release is deterministic, minimal, self-verified and idempotent', async ()
   const first = await createPackage(validDir);
   const second = await createPackage(validDir);
   assert.deepEqual(first, second);
-  assert.deepEqual((await readdir(validDir)).sort(), [...assetNames].sort());
+  assert.deepEqual((await readdir(validDir)).sort(), ['main.js', 'manifest.json']);
   assert.deepEqual(await verifyPackage(validDir), first);
   const otherDir = join(root, 'independent-rebuild');
   assert.deepEqual(await createPackage(otherDir), first);
@@ -49,22 +49,24 @@ async function altered(mutate) {
   await mutate(dir);
   await assert.rejects(verifyPackage(dir), /PACKAGE_INVALID|ENOENT/);
 }
-test('missing worker is rejected', () => altered((dir) => rm(join(dir, 'standalone-worker.js'))));
+test('missing main is rejected', () => altered((dir) => rm(join(dir, 'main.js'))));
+test('legacy worker is not a standard distribution asset', () =>
+  altered((dir) => writeFile(join(dir, 'standalone-worker.js'), 'legacy')));
 test('unlisted extra asset is rejected', () =>
   altered((dir) => writeFile(join(dir, 'test-secret.md'), 'synthetic only')));
 test('changed main.js is rejected by attestation', () =>
   altered((dir) => appendFile(join(dir, 'main.js'), '\n// mutation\n')));
 test('incorrect manifest is rejected', () =>
   altered((dir) => writeFile(join(dir, 'manifest.json'), '{"id":"foreign"}')));
-test('symlink worker is rejected, even when target is valid', () =>
+test('symlink main is rejected, even when target is valid', () =>
   altered(async (dir) => {
-    await unlink(join(dir, 'standalone-worker.js'));
-    await symlink(join(validDir, 'standalone-worker.js'), join(dir, 'standalone-worker.js'));
+    await unlink(join(dir, 'main.js'));
+    await symlink(join(validDir, 'main.js'), join(dir, 'main.js'));
   }));
-test('hardlinked worker is rejected', () =>
+test('hardlinked main is rejected', () =>
   altered(async (dir) => {
-    await unlink(join(dir, 'standalone-worker.js'));
-    await link(join(validDir, 'standalone-worker.js'), join(dir, 'standalone-worker.js'));
+    await unlink(join(dir, 'main.js'));
+    await link(join(validDir, 'main.js'), join(dir, 'main.js'));
   }));
 test('tampered attestation is rejected', () => altered((dir) => writeFile(sidecar(dir), '{}')));
 test('existing foreign package is never overwritten', async () => {

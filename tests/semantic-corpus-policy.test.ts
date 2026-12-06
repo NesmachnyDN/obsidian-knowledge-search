@@ -246,14 +246,7 @@ test('AC-18.1 exact-original preview shares actual canonical worker; stale/cance
     await writeFile(path, bytes);
     const reader = await BoundedVaultReader.open(root, () => [sourceId]),
       store = await GenerationStore.open(join(base, 'index'), reader.rootId);
-    engine = new StandaloneEngine(
-      reader,
-      store,
-      new WorkerMarkdownParser(
-        join(process.cwd(), '.test-build', 'standalone-worker.js'),
-        syntheticNodeWorkerPort,
-      ),
-    );
+    engine = new StandaloneEngine(reader, store, new WorkerMarkdownParser(syntheticNodeWorkerPort));
     await engine.start();
     await engine.whenIdle();
     const expected = { sourceId, sha256: hash(bytes), rootId: reader.rootId };

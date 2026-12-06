@@ -22,10 +22,7 @@ export function newEngine(
   return new StandaloneEngine(
     reader,
     store,
-    new WorkerMarkdownParser(
-      join(process.cwd(), '.test-build', 'standalone-worker.js'),
-      syntheticNodeWorkerPort,
-    ),
+    new WorkerMarkdownParser(syntheticNodeWorkerPort),
     yieldJob,
     now,
   );

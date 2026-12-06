@@ -1,7 +1,7 @@
 import { HostPlugin, TestElement, createChatFixtureServer } from './chat-host-fixture';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, copyFile, rm, writeFile, readFile, rename } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile, readFile, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import type { DenseUiController } from '../plugin/src/ai/dense-ui-controller';
@@ -54,9 +54,8 @@ class SyntheticWorker {
 }
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'oks-ui-lifecycle-'));
-  const vault = join(root, 'vault'); const assets = join(vault,'.obsidian/plugins/oks-synthetic-evidence');
-  await mkdir(assets, { recursive: true });
-  await copyFile('.test-build/standalone-worker.js',join(assets,'standalone-worker.js'));
+  const vault = join(root, 'vault');
+  await mkdir(join(vault, '.obsidian/plugins/oks-synthetic-evidence'), { recursive: true });
   await writeFile(join(vault,'fixture.md'),'# Synthetic\nREQ-LIFE-1: local only.\n');
   const oldXdg = process.env.XDG_DATA_HOME;
   process.env.XDG_DATA_HOME = join(root,'data');
@@ -147,14 +146,19 @@ test('invalid versioned settings refuse indexing; explicitly saved defaults reco
     assert.equal(f.plugin.standalone!.status().status,'ready');
   } finally { await f.cleanup(); }
 });
-test('missing bundled worker fails closed; unload leaves no live worker', async () => {
+test('legacy disk worker is ignored', async () => {
   const f = await fixture();
   try {
-    await rm(join(f.vault,'.obsidian/plugins/oks-synthetic-evidence/standalone-worker.js'));
-    await f.plugin.onload(); f.layout(); await f.internal.initializing;
-    assert.equal(f.plugin.standaloneError,'PARSER_ASSET_INVALID'); assert.equal(f.plugin.standalone,undefined);
-    assert.equal(SyntheticWorker.instances.length,0);
-  } finally { await f.cleanup(); }
+    await writeFile(
+      join(f.vault, '.obsidian/plugins/oks-synthetic-evidence/standalone-worker.js'),
+      '',
+    );
+    await f.plugin.onload();
+    await f.internal.initializeStandalone();
+    assert.ok(f.plugin.standalone);
+  } finally {
+    await f.cleanup();
+  }
 });
 test('unreadable settings fail closed; repeated onload does not replace the controller or worker', async () => {
   const f = await fixture();

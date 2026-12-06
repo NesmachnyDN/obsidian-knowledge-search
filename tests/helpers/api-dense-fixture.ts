@@ -195,10 +195,7 @@ export async function fixture(run: (f: Fixture) => Promise<void>) {
     const lexicalEngine = new StandaloneEngine(
       reader,
       ls,
-      new WorkerMarkdownParser(
-        join(process.cwd(), '.test-build', 'standalone-worker.js'),
-        syntheticNodeWorkerPort,
-      ),
+      new WorkerMarkdownParser(syntheticNodeWorkerPort),
     );
     engine = lexicalEngine;
     await engine.start();

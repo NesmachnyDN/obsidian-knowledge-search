@@ -67,3 +67,13 @@ The release-shaped Standalone package contains only project-owned `main.js`, bro
 ## OKS-05B candidate boundary
 
 No new npm or default Standalone runtime dependencies. The operator-provisioned local stdio backend uses Python 3.12 and the existing source-owned v2 health-only experiment, `engine/persistent.py`. It is never bundled or started by default; no Docling, Torch, BGE weights, network listener, model download or OS package is distributed by 05B. See ADR-0009; full optional backend runtime/model provenance are later acceptance gates.
+
+## P1.5 standard-asset distribution candidate (ADR-0028)
+
+The existing pinned esbuild compiles the browser worker into a static string
+and SHA-256 identity in main.js. The installed package has exactly main.js
+and manifest.json; the adjacent attestation covers both complete assets.
+No separately loaded worker, new package, dependency, runtime or network
+route is added. Existing Worker/Blob isolation and 128 KiB worker-source
+limit remain. The historical three-asset records above remain evidence,
+not the current candidate installation instructions.

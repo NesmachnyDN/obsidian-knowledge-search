@@ -65,10 +65,7 @@ export async function capture<T>(
     const e = (engine = new StandaloneEngine(
       reader,
       store,
-      new WorkerMarkdownParser(
-        join(process.cwd(), '.test-build', 'standalone-worker.js'),
-        syntheticNodeWorkerPort,
-      ),
+      new WorkerMarkdownParser(syntheticNodeWorkerPort),
     ));
     await e.start();
     await e.whenIdle();

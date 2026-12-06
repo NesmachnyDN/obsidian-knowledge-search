@@ -147,14 +147,7 @@ async function fixture(
       assert.equal(owner.exactAuthorityActive(), true);
     }
     const store = await GenerationStore.open(join(base, 'index'), scopeId);
-    engine = new StandaloneEngine(
-      reader,
-      store,
-      new WorkerMarkdownParser(
-        join(process.cwd(), '.test-build', 'standalone-worker.js'),
-        syntheticNodeWorkerPort,
-      ),
-    );
+    engine = new StandaloneEngine(reader, store, new WorkerMarkdownParser(syntheticNodeWorkerPort));
     await engine.start();
     await engine.whenIdle();
     const corpus = await engine.captureDenseCorpus(paths, 8, new AbortController().signal);
