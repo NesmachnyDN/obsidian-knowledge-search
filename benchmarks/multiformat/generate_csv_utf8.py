@@ -1,12 +1,10 @@
 """Generate only the authored, held-out UTF-8 CSV subset; never extract."""
 
-import argparse
 from pathlib import Path
 
 from benchmarks.multiformat.generate_text_diagram import (
-    canonical_json,
-    manifest,
-    materialize,
+    materialize_fixture_cli,
+    verify_frozen_fixture_set,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -32,23 +30,9 @@ def csv_fixtures() -> dict[str, bytes]:
     }
 
 
-def frozen_csv_manifest(sources: dict[str, bytes], oracle: bytes) -> dict:
-    return {**manifest(sources, oracle), "schema": "oks-06g1b-csv-utf8-v1"}
-
-
 def verified_csv_fixtures() -> dict[str, bytes]:
-    sources = csv_fixtures()
-    expected = frozen_csv_manifest(sources, (ROOT / "oracle-csv-utf8.json").read_bytes())
-    if canonical_json(expected) != (ROOT / "manifest-csv-utf8.json").read_bytes():
-        raise ValueError("CSV fixture/oracle mismatch")
-    return sources
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
-    materialize(parser.parse_args().output, verified_csv_fixtures())
+    return verify_frozen_fixture_set(ROOT, "csv-utf8", "oks-06g1b-csv-utf8-v1", csv_fixtures())
 
 
 if __name__ == "__main__":
-    main()
+    materialize_fixture_cli(verified_csv_fixtures(), __doc__)

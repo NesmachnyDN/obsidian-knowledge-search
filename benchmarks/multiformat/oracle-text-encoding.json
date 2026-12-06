@@ -1,0 +1,706 @@
+{
+  "absentQueries": [
+    "ENC-ABSENT-990",
+    "ENC-ABSENT-991"
+  ],
+  "cases": [
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "line:1",
+          "row": 1,
+          "text": "ENC-TXT-901 СХЕМА"
+        },
+        {
+          "nativeItemRef": "line:3",
+          "row": 3,
+          "text": "ENC-TXT-902 🧩"
+        },
+        {
+          "nativeItemRef": "line:4",
+          "row": 4,
+          "text": "tail"
+        }
+      ],
+      "caseId": "txt-bom",
+      "declaration": "none",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [
+        {
+          "nativeItemRef": "line:1",
+          "query": "ENC-TXT-901",
+          "row": 1
+        },
+        {
+          "nativeItemRef": "line:3",
+          "query": "ENC-TXT-902",
+          "row": 3
+        }
+      ],
+      "source": "enc01.txt",
+      "status": "ok"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "line:1/page-segment:1",
+          "row": 1,
+          "text": "ENC-PAGE-903"
+        },
+        {
+          "nativeItemRef": "line:1/page-segment:3",
+          "row": 1,
+          "text": "ENC-PAGE-904"
+        },
+        {
+          "nativeItemRef": "line:2",
+          "row": 2,
+          "text": "ENC-PAGE-905"
+        }
+      ],
+      "caseId": "txt-form-feed",
+      "declaration": "none",
+      "diagnostics": [
+        "form-feed-page-break"
+      ],
+      "expectedPolicy": "strict-utf8",
+      "judgments": [
+        {
+          "nativeItemRef": "line:1/page-segment:1",
+          "query": "ENC-PAGE-903",
+          "row": 1
+        },
+        {
+          "nativeItemRef": "line:1/page-segment:3",
+          "query": "ENC-PAGE-904",
+          "row": 1
+        },
+        {
+          "nativeItemRef": "line:2",
+          "query": "ENC-PAGE-905",
+          "row": 2
+        }
+      ],
+      "source": "enc02.txt",
+      "status": "partial"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "line:1",
+          "row": 1,
+          "text": "ENC-LEGACY-906 СВЯЗЬ"
+        },
+        {
+          "nativeItemRef": "line:2",
+          "row": 2,
+          "text": "Control"
+        }
+      ],
+      "caseId": "txt-cp1251",
+      "declaration": "current-cp1251",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [
+        {
+          "nativeItemRef": "line:1",
+          "query": "ENC-LEGACY-906",
+          "row": 1
+        }
+      ],
+      "source": "enc03.txt",
+      "status": "ok"
+    },
+    {
+      "absentQuery": "ENC-LEGACY-906",
+      "blocks": [],
+      "caseId": "txt-undeclared",
+      "declaration": "none",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [],
+      "reason": "encoding-declaration-required",
+      "source": "enc03.txt",
+      "status": "failed"
+    },
+    {
+      "absentQuery": "ENC-LEGACY-906",
+      "blocks": [],
+      "caseId": "txt-declaration-stale",
+      "declaration": "stale-digest",
+      "expectedPolicy": null,
+      "judgments": [],
+      "reason": "declaration-rejected",
+      "source": "enc03.txt",
+      "status": "failed"
+    },
+    {
+      "absentQuery": "ENC-LEGACY-906",
+      "blocks": [],
+      "caseId": "txt-declaration-wrong-root",
+      "declaration": "wrong-root",
+      "expectedPolicy": null,
+      "judgments": [],
+      "reason": "declaration-rejected",
+      "source": "enc03.txt",
+      "status": "failed"
+    },
+    {
+      "absentQuery": "ENC-LEGACY-906",
+      "blocks": [],
+      "caseId": "txt-declaration-wrong-source",
+      "declaration": "wrong-source",
+      "expectedPolicy": null,
+      "judgments": [],
+      "reason": "declaration-rejected",
+      "source": "enc03.txt",
+      "status": "failed"
+    },
+    {
+      "absentQuery": "ENC-LEGACY-906",
+      "blocks": [],
+      "caseId": "txt-declaration-unsupported",
+      "declaration": "unsupported-encoding",
+      "expectedPolicy": null,
+      "judgments": [],
+      "reason": "declaration-rejected",
+      "source": "enc03.txt",
+      "status": "failed"
+    },
+    {
+      "absentQuery": "ENC-LEGACY-906",
+      "blocks": [],
+      "caseId": "txt-declaration-wrong-schema",
+      "declaration": "wrong-schema",
+      "expectedPolicy": null,
+      "judgments": [],
+      "reason": "declaration-rejected",
+      "source": "enc03.txt",
+      "status": "failed"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "line:1",
+          "row": 1,
+          "text": "ENC-SYMBOL-907 © €"
+        }
+      ],
+      "caseId": "txt-non-cyrillic",
+      "declaration": "current-cp1251",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [
+        {
+          "nativeItemRef": "line:1",
+          "query": "ENC-SYMBOL-907",
+          "row": 1
+        }
+      ],
+      "source": "enc04.txt",
+      "status": "ok"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "line:1",
+          "row": 1,
+          "text": "ENC-AMB-908 ©"
+        }
+      ],
+      "caseId": "txt-ambiguous-utf8",
+      "declaration": "none",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [
+        {
+          "nativeItemRef": "line:1",
+          "query": "ENC-AMB-908",
+          "row": 1
+        }
+      ],
+      "source": "enc05.txt",
+      "status": "ok"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "line:1",
+          "row": 1,
+          "text": "ENC-AMB-908 В©"
+        }
+      ],
+      "caseId": "txt-ambiguous-cp1251",
+      "declaration": "current-cp1251",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [
+        {
+          "nativeItemRef": "line:1",
+          "query": "ENC-AMB-908",
+          "row": 1
+        }
+      ],
+      "source": "enc05.txt",
+      "status": "ok"
+    },
+    {
+      "absentQuery": "ENC-UNDEFINED-910",
+      "blocks": [],
+      "caseId": "txt-undefined",
+      "declaration": "current-cp1251",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [],
+      "reason": "undefined-cp1251-byte",
+      "source": "enc06.txt",
+      "status": "failed"
+    },
+    {
+      "absentQuery": "ENC-TXT-901",
+      "blocks": [],
+      "caseId": "txt-bom-conflict",
+      "declaration": "current-cp1251",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [],
+      "reason": "conflicting-bom",
+      "source": "enc01.txt",
+      "status": "failed"
+    },
+    {
+      "absentQuery": "ENC-CONTROL-911",
+      "blocks": [],
+      "caseId": "txt-control",
+      "declaration": "none",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [],
+      "reason": "forbidden-control",
+      "source": "enc07.txt",
+      "status": "failed"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "line:1/chunk:1",
+          "row": 1,
+          "textPattern": {
+            "count": 32760,
+            "prefix": "ENC-FIRST-909 ",
+            "suffix": "Z",
+            "unit": "А"
+          }
+        },
+        {
+          "nativeItemRef": "line:1/chunk:2",
+          "row": 1,
+          "text": "Б ENC-LAST-909"
+        }
+      ],
+      "caseId": "txt-long-cp1251",
+      "declaration": "current-cp1251",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [
+        {
+          "nativeItemRef": "line:1/chunk:1",
+          "query": "ENC-FIRST-909",
+          "row": 1
+        },
+        {
+          "nativeItemRef": "line:1/chunk:2",
+          "query": "ENC-LAST-909",
+          "row": 1
+        }
+      ],
+      "source": "enc08.txt",
+      "status": "ok"
+    },
+    {
+      "absentQuery": "ENC-ROWS-912",
+      "blocks": [],
+      "caseId": "txt-record-limit",
+      "declaration": "none",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [],
+      "reason": "record-limit",
+      "source": "enc09.txt",
+      "status": "failed"
+    },
+    {
+      "blocks": [],
+      "caseId": "txt-empty",
+      "declaration": "none",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [],
+      "source": "enc10.txt",
+      "status": "empty"
+    },
+    {
+      "absentQuery": "ENC-TRUNC-913",
+      "blocks": [],
+      "caseId": "txt-bom-invalid",
+      "declaration": "none",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [],
+      "reason": "invalid-utf8",
+      "source": "enc11.txt",
+      "status": "failed"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "line:1",
+          "row": 1,
+          "text": "ENC-LITERAL-914 �"
+        }
+      ],
+      "caseId": "txt-literal-replacement",
+      "declaration": "none",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [
+        {
+          "nativeItemRef": "line:1",
+          "query": "ENC-LITERAL-914",
+          "row": 1
+        }
+      ],
+      "source": "enc12.txt",
+      "status": "ok"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "line:1",
+          "row": 1,
+          "textPattern": {
+            "count": 65524,
+            "prefix": "ENC-MAX-915 ",
+            "suffix": "",
+            "unit": "x"
+          }
+        }
+      ],
+      "caseId": "txt-max-bytes",
+      "declaration": "none",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [
+        {
+          "nativeItemRef": "line:1",
+          "query": "ENC-MAX-915",
+          "row": 1
+        }
+      ],
+      "source": "enc13.txt",
+      "status": "ok"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "row:1:col:1",
+          "row": 1,
+          "text": "Key"
+        },
+        {
+          "nativeItemRef": "row:1:col:2",
+          "row": 1,
+          "text": "Value"
+        },
+        {
+          "nativeItemRef": "row:2:col:1",
+          "row": 2,
+          "text": "ENC-CSV-916"
+        },
+        {
+          "nativeItemRef": "row:2:col:2",
+          "row": 2,
+          "text": "СХЕМА; ©"
+        },
+        {
+          "nativeItemRef": "row:4:col:1",
+          "row": 4,
+          "text": "ENC-CSV-917"
+        },
+        {
+          "nativeItemRef": "row:4:col:2",
+          "row": 4,
+          "text": "€"
+        }
+      ],
+      "caseId": "csv-cp1251",
+      "declaration": "current-cp1251",
+      "delimiter": ";",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [
+        {
+          "nativeItemRef": "row:2:col:1",
+          "query": "ENC-CSV-916",
+          "row": 2
+        },
+        {
+          "nativeItemRef": "row:4:col:1",
+          "query": "ENC-CSV-917",
+          "row": 4
+        }
+      ],
+      "source": "enc01.csv",
+      "status": "ok"
+    },
+    {
+      "absentQuery": "ENC-CSV-916",
+      "blocks": [],
+      "caseId": "csv-undeclared",
+      "declaration": "none",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [],
+      "reason": "encoding-declaration-required",
+      "source": "enc01.csv",
+      "status": "failed"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "row:1:col:1",
+          "row": 1,
+          "text": "Key"
+        },
+        {
+          "nativeItemRef": "row:1:col:2",
+          "row": 1,
+          "text": "Value"
+        },
+        {
+          "nativeItemRef": "row:2:col:1",
+          "row": 2,
+          "text": "A"
+        },
+        {
+          "nativeItemRef": "row:2:col:2",
+          "row": 2,
+          "text": "ENC-ASCII-918"
+        }
+      ],
+      "caseId": "csv-ascii-declared",
+      "declaration": "current-cp1251",
+      "delimiter": ",",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [
+        {
+          "nativeItemRef": "row:2:col:2",
+          "query": "ENC-ASCII-918",
+          "row": 2
+        }
+      ],
+      "source": "enc02.csv",
+      "status": "ok"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "row:1:col:1",
+          "row": 1,
+          "text": "Key"
+        },
+        {
+          "nativeItemRef": "row:1:col:2",
+          "row": 1,
+          "text": "Value"
+        },
+        {
+          "nativeItemRef": "row:2:col:1",
+          "row": 2,
+          "text": "A"
+        },
+        {
+          "nativeItemRef": "row:2:col:2",
+          "row": 2,
+          "text": "ENC-ASCII-918"
+        }
+      ],
+      "caseId": "csv-ascii-default",
+      "declaration": "none",
+      "delimiter": ",",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [
+        {
+          "nativeItemRef": "row:2:col:2",
+          "query": "ENC-ASCII-918",
+          "row": 2
+        }
+      ],
+      "source": "enc02.csv",
+      "status": "ok"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "row:1:col:1",
+          "row": 1,
+          "text": "Key"
+        },
+        {
+          "nativeItemRef": "row:1:col:2",
+          "row": 1,
+          "text": "Value"
+        },
+        {
+          "nativeItemRef": "row:2:col:1",
+          "row": 2,
+          "text": "ENC-AMB-919"
+        },
+        {
+          "nativeItemRef": "row:2:col:2",
+          "row": 2,
+          "text": "©"
+        }
+      ],
+      "caseId": "csv-ambiguous-utf8",
+      "declaration": "none",
+      "delimiter": "\t",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [
+        {
+          "nativeItemRef": "row:2:col:1",
+          "query": "ENC-AMB-919",
+          "row": 2
+        }
+      ],
+      "source": "enc03.csv",
+      "status": "ok"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "row:1:col:1",
+          "row": 1,
+          "text": "Key"
+        },
+        {
+          "nativeItemRef": "row:1:col:2",
+          "row": 1,
+          "text": "Value"
+        },
+        {
+          "nativeItemRef": "row:2:col:1",
+          "row": 2,
+          "text": "ENC-AMB-919"
+        },
+        {
+          "nativeItemRef": "row:2:col:2",
+          "row": 2,
+          "text": "В©"
+        }
+      ],
+      "caseId": "csv-ambiguous-cp1251",
+      "declaration": "current-cp1251",
+      "delimiter": "\t",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [
+        {
+          "nativeItemRef": "row:2:col:1",
+          "query": "ENC-AMB-919",
+          "row": 2
+        }
+      ],
+      "source": "enc03.csv",
+      "status": "ok"
+    },
+    {
+      "absentQuery": "ENC-UNDEFINED-920",
+      "blocks": [],
+      "caseId": "csv-undefined",
+      "declaration": "current-cp1251",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [],
+      "reason": "undefined-cp1251-byte",
+      "source": "enc04.csv",
+      "status": "failed"
+    },
+    {
+      "absentQuery": "ENC-BOM-921",
+      "blocks": [],
+      "caseId": "csv-bom-conflict",
+      "declaration": "current-cp1251",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [],
+      "reason": "conflicting-bom",
+      "source": "enc05.csv",
+      "status": "failed"
+    },
+    {
+      "blocks": [
+        {
+          "nativeItemRef": "row:1:col:1",
+          "row": 1,
+          "text": "Key"
+        },
+        {
+          "nativeItemRef": "row:1:col:2",
+          "row": 1,
+          "text": "Value"
+        },
+        {
+          "nativeItemRef": "row:2:col:1",
+          "row": 2,
+          "text": "ENC-BOM-921"
+        },
+        {
+          "nativeItemRef": "row:2:col:2",
+          "row": 2,
+          "text": "СХЕМА"
+        }
+      ],
+      "caseId": "csv-bom-default",
+      "declaration": "none",
+      "delimiter": ",",
+      "expectedPolicy": "strict-utf8",
+      "judgments": [
+        {
+          "nativeItemRef": "row:2:col:1",
+          "query": "ENC-BOM-921",
+          "row": 2
+        }
+      ],
+      "source": "enc05.csv",
+      "status": "ok"
+    },
+    {
+      "absentQuery": "ENC-CONTROL-922",
+      "blocks": [],
+      "caseId": "csv-control",
+      "declaration": "current-cp1251",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [],
+      "reason": "forbidden-control",
+      "source": "enc06.csv",
+      "status": "failed"
+    },
+    {
+      "absentQuery": "ENC-QUOTE-923",
+      "blocks": [],
+      "caseId": "csv-malformed",
+      "declaration": "current-cp1251",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [],
+      "reason": "malformed-dialect",
+      "source": "enc07.csv",
+      "status": "failed"
+    },
+    {
+      "absentQuery": "ENC-FIELD-924",
+      "blocks": [],
+      "caseId": "csv-field-limit",
+      "declaration": "current-cp1251",
+      "expectedPolicy": "declared-cp1251",
+      "judgments": [],
+      "reason": "field-byte-limit",
+      "source": "enc08.csv",
+      "status": "failed"
+    },
+    {
+      "absentQuery": "ENC-CSV-916",
+      "blocks": [],
+      "caseId": "csv-stale-declaration",
+      "declaration": "stale-digest",
+      "expectedPolicy": null,
+      "judgments": [],
+      "reason": "declaration-rejected",
+      "source": "enc01.csv",
+      "status": "failed"
+    }
+  ],
+  "scope": "Synthetic TXT/CSV encoding/declaration freeze, no parser selection",
+  "version": "oks-06g1b-text-encoding-v1"
+}

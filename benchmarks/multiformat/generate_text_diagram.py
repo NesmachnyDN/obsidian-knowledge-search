@@ -152,6 +152,23 @@ def materialize(output: Path, sources: dict[str, bytes]) -> None:
             handle.write(data)
 
 
+def verify_frozen_fixture_set(
+    root: Path, stem: str, schema: str, sources: dict[str, bytes]
+) -> dict[str, bytes]:
+    """Reuse the digest contract; caller supplies only authored fixture bytes."""
+    oracle = (root / f"oracle-{stem}.json").read_bytes()
+    expected = {**manifest(sources, oracle), "schema": schema}
+    if canonical_json(expected) != (root / f"manifest-{stem}.json").read_bytes():
+        raise ValueError(f"{stem} fixture/oracle mismatch")
+    return sources
+
+
+def materialize_fixture_cli(sources: dict[str, bytes], description: str | None) -> None:
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--output", type=Path, required=True)
+    materialize(parser.parse_args().output, sources)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
