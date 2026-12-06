@@ -16,7 +16,10 @@ import type { TrustedVaultRoot } from '../advanced/source';
 import { AdvancedIngestRunner } from '../advanced/runner';
 import type { SegmentedAttachmentSource } from './segmented-generation';
 
-type AttachmentProjection = Pick<AttachmentSourceVersion, 'sourceId' | 'attachmentIdentity'>;
+type AttachmentProjection = Pick<
+  AttachmentSourceVersion,
+  'sourceId' | 'sha256' | 'attachmentIdentity'
+>;
 export type AttachmentCompatibility = (doc: AttachmentProjection) => boolean;
 
 export type AttachmentPort = Readonly<{
@@ -46,9 +49,7 @@ export function createAttachmentPort(
   runner = new AdvancedIngestRunner(),
   verified = false,
 ): AttachmentPort {
-  const exact = Object.freeze({ ...config }),
-    cache = new AttachmentExtractionCache(root, pluginId);
-  let closed = false;
+  const exact = Object.freeze({ ...config });
   const adapter = runnerAttachmentExtractor(
     runner,
     exact,
@@ -56,16 +57,41 @@ export function createAttachmentPort(
     undefined,
     verified ? { buildId, runtimeId } : undefined,
   );
-  const identity = (path: string): AttachmentIdentity => {
-    const route = attachmentRoute(path);
-    if (closed || !exact.enabled || !route) throw new StandaloneError('CAPABILITY_UNAVAILABLE');
-    return {
-      schema: 'oks-p1-attachment-cache-v1',
-      profileId: route.profileId,
-      optionsDigest: hash('oks-p1-native-text-no-ocr-v1'),
-      buildId,
-      runtimeId,
-    };
+  return createBoundAttachmentPort(root, pluginId, {
+    identity(path) {
+      const route = attachmentRoute(path);
+      if (!exact.enabled || !route) throw new StandaloneError('CAPABILITY_UNAVAILABLE');
+      return {
+        schema: 'oks-p1-attachment-cache-v1',
+        profileId: route.profileId,
+        optionsDigest: hash('oks-p1-native-text-no-ocr-v1'),
+        buildId,
+        runtimeId,
+      };
+    },
+    extract: (input) => adapter.extract(input),
+    stop: () => runner.stop(),
+  });
+}
+
+/** An explicitly admitted, immutable route binding, never inferred from cache contents.
+ * Its caller must retire the port on any policy/runtime change. */
+export type AttachmentBinding = AttachmentExtractor &
+  Readonly<{
+    identity(path: string, digest: string): AttachmentIdentity;
+    stop(): Promise<void>;
+  }>;
+export function createBoundAttachmentPort(
+  root: TrustedVaultRoot,
+  pluginId: string,
+  binding: AttachmentBinding,
+): AttachmentPort {
+  const exact = Object.freeze({ ...binding });
+  const cache = new AttachmentExtractionCache(root, pluginId);
+  let closed = false;
+  const identity = (path: string, digest: string): AttachmentIdentity => {
+    if (closed) throw new StandaloneError('CAPABILITY_UNAVAILABLE');
+    return exact.identity(path, digest);
   };
   const guard = (authority: AttachmentAuthority, signal?: AbortSignal): AttachmentAuthority => ({
     current: () => !closed && !signal?.aborted && authority.current(),
@@ -74,18 +100,25 @@ export function createAttachmentPort(
   return Object.freeze({
     async projectionCompatibility(authority, signal) {
       const live = guard(authority, signal);
-      return (doc) =>
-        exact.enabled &&
-        live.current() &&
-        live.allows(doc.sourceId) &&
-        canonical(identity(doc.sourceId)) === canonical(doc.attachmentIdentity);
+      return (doc) => {
+        if (!live.current() || !live.allows(doc.sourceId)) return false;
+        try {
+          return (
+            canonical(identity(doc.sourceId, doc.sha256)) === canonical(doc.attachmentIdentity)
+          );
+        } catch {
+          return false;
+        }
+      };
     },
     async parse(path, raw, authority, signal) {
-      const id = identity(path),
-        live = guard(authority, signal);
+      const live = guard(authority, signal);
+      if (!live.current() || !live.allows(path)) throw new StandaloneError('SOURCE_CHANGED');
+      const digest = hash(raw);
+      const id = identity(path, digest);
       let stop: Promise<void> | undefined;
       const retire = () => {
-        stop ??= runner.stop();
+        stop ??= exact.stop();
         void stop.catch(() => {});
       };
       signal.addEventListener('abort', retire, { once: true });
@@ -93,7 +126,8 @@ export function createAttachmentPort(
         extract: async (input) => {
           if (!live.current() || !live.allows(path) || !live.current())
             throw new StandaloneError('SOURCE_CHANGED');
-          return adapter.extract(input);
+          if (input.sha256 !== digest) throw new StandaloneError('SOURCE_CHANGED');
+          return exact.extract(input);
         },
       };
       try {
@@ -105,10 +139,13 @@ export function createAttachmentPort(
       }
     },
     async verify(doc, raw, authority) {
-      const id = identity(doc.sourceId);
+      const live = guard(authority);
+      if (!live.current() || !live.allows(doc.sourceId))
+        throw new StandaloneError('SOURCE_CHANGED');
+      const id = identity(doc.sourceId, hash(raw));
       if (canonical(id) !== canonical(doc.attachmentIdentity))
         throw new StandaloneError('INDEX_INCOMPATIBLE');
-      const observed = await cache.verifyObserved(doc.sourceId, id, raw, guard(authority));
+      const observed = await cache.verifyObserved(doc.sourceId, id, raw, live);
       if (observed.sha256 !== doc.sha256 || observed.reply.status !== doc.extractionStatus)
         throw new StandaloneError('EVIDENCE_INCOMPLETE');
       // Unsegmented callers (navigation during a just-built generation) retain
@@ -122,7 +159,7 @@ export function createAttachmentPort(
     },
     async close() {
       closed = true;
-      await runner.stop();
+      await exact.stop();
     },
   });
 }

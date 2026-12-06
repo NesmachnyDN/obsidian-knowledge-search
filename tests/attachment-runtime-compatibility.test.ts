@@ -38,7 +38,7 @@ test('admitted runtime supplies exact projection identity without extraction, fe
   };
   try {
     const compatible = await port.projectionCompatibility(authority, abort.signal);
-    const doc = { sourceId: 'sample.txt', attachmentIdentity: expected };
+    const doc = { sourceId: 'sample.txt', sha256: hash('bytes'), attachmentIdentity: expected };
     assert.equal(compatible(doc), true);
     for (const key of ['buildId', 'runtimeId', 'optionsDigest'] as const) {
       assert.equal(

@@ -11,7 +11,11 @@ import {
 } from './protocol';
 import { isDigest, isRecord } from '../standalone/source-contracts';
 
-import { sourceOnlyRoute, type ExtractionProfile } from '../standalone/document-formats';
+import {
+  profileMatchesFormat,
+  sourceOnlyRoute,
+  type ExtractionProfile,
+} from '../standalone/document-formats';
 
 export const EXTRACTION_VERSION = 5 as const;
 export const EXTRACTION_MAX_RESPONSE = 64 * 1024 * 1024;
@@ -53,47 +57,67 @@ export function extractionProfile(path: string): ExtractionProfile {
   const route = sourceOnlyRoute(path);
   return route ? route.profileId : bad();
 }
-export function extractionRequest(v: unknown): Buffer {
+function validRootPath(path: unknown): boolean {
+  return (
+    typeof path === 'string' &&
+    path.startsWith('/') &&
+    path.length <= 4096 &&
+    !path.includes('\0') &&
+    !path.includes('\\') &&
+    path
+      .split('/')
+      .slice(1)
+      .every((p) => !!p && p !== '.' && p !== '..')
+  );
+}
+function requestFields(value: unknown): value is Record<string, unknown> {
+  return exact(value, [
+    'protocolVersion',
+    'requestId',
+    'operation',
+    'rootPath',
+    'sourcePath',
+    'scopeId',
+    'expectedSha256',
+    'profileId',
+    'deadlineUnixMs',
+    ...(isRecord(value) && Object.hasOwn(value, 'buildId') ? ['buildId', 'runtimeId'] : []),
+  ]);
+}
+function validExtractionRoute(value: Record<string, unknown>): boolean {
+  return (
+    validRelative(value.sourcePath) &&
+    profileMatchesFormat(value.sourcePath, value.profileId) &&
+    isDigest(value.scopeId) &&
+    isDigest(value.expectedSha256) &&
+    (!Object.hasOwn(value, 'buildId') || (isDigest(value.buildId) && isDigest(value.runtimeId)))
+  );
+}
+function validateExtractionRequest(v: unknown): asserts v is ExtractionRequest {
   if (
-    !exact(v, [
-      'protocolVersion',
-      'requestId',
-      'operation',
-      'rootPath',
-      'sourcePath',
-      'scopeId',
-      'expectedSha256',
-      'profileId',
-      'deadlineUnixMs',
-      ...(isRecord(v) && Object.hasOwn(v, 'buildId') ? ['buildId', 'runtimeId'] : []),
-    ]) ||
+    !requestFields(v) ||
     v.protocolVersion !== EXTRACTION_VERSION ||
     v.operation !== 'extract' ||
     typeof v.requestId !== 'string' ||
     !/^[0-9a-f]{48}$/.test(v.requestId) ||
-    !validRelative(v.sourcePath) ||
-    !isDigest(v.scopeId) ||
-    !isDigest(v.expectedSha256) ||
-    (Object.hasOwn(v, 'buildId') && (!isDigest(v.buildId) || !isDigest(v.runtimeId))) ||
-    v.profileId !== extractionProfile(v.sourcePath) ||
-    typeof v.rootPath !== 'string' ||
-    !v.rootPath.startsWith('/') ||
-    v.rootPath.length > 4096 ||
-    v.rootPath.includes('\0') ||
-    v.rootPath.includes('\\') ||
-    v.rootPath
-      .split('/')
-      .slice(1)
-      .some((p) => !p || p === '.' || p === '..') ||
+    !validExtractionRoute(v) ||
+    !validRootPath(v.rootPath) ||
     !Number.isSafeInteger(v.deadlineUnixMs) ||
     Number(v.deadlineUnixMs) <= 0 ||
     Number(v.deadlineUnixMs) >= Number.MAX_SAFE_INTEGER
   )
     bad();
+}
+export function extractionRequest(v: unknown): Buffer {
+  validateExtractionRequest(v);
+  // The separately supervised legacy Python transport is not an admission
+  // mechanism for a new bundled or experimental parser.
+  if (v.profileId !== extractionProfile(v.sourcePath)) bad();
   return canonicalFrame(v, MAX_REQUEST);
 }
 export function parseExtractionFrame(frame: Buffer, req: ExtractionRequest): ExtractionReply {
-  extractionRequest(req);
+  validateExtractionRequest(req);
+  canonicalFrame(req, MAX_REQUEST);
   const v = decodeFrame(frame, EXTRACTION_MAX_RESPONSE);
   if (
     !exact(v, ['protocolVersion', 'requestId', 'operation', 'status', 'source', 'error']) ||
