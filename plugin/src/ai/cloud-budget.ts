@@ -38,18 +38,30 @@ function dataField(value: unknown, key: string): unknown {
 }
 
 function counter(value: unknown): BudgetCounter {
-  return {
+  return Object.freeze({
     requests: checkedInteger(dataField(value, 'requests')),
     tokens: checkedInteger(dataField(value, 'tokens')),
     costMicros: checkedInteger(dataField(value, 'costMicros')),
-  };
+  });
 }
 
-function windows(value: BudgetWindows): BudgetWindows {
-  return {
+/** Capture inert, immutable caps or counter fields at an asynchronous boundary. */
+export function snapshotBudgetWindows(value: unknown): BudgetWindows {
+  return Object.freeze({
     day: counter(dataField(value, 'day')),
     month: counter(dataField(value, 'month')),
-  };
+  });
+}
+
+export function snapshotBudgetDemand(value: unknown): BudgetDemand {
+  const demand = Object.freeze({
+    inputTokens: checkedInteger(dataField(value, 'inputTokens')),
+    outputTokens: checkedInteger(dataField(value, 'outputTokens')),
+    inputPriceMicrosPerMillion: checkedInteger(dataField(value, 'inputPriceMicrosPerMillion')),
+    outputPriceMicrosPerMillion: checkedInteger(dataField(value, 'outputPriceMicrosPerMillion')),
+  });
+  if (demand.inputTokens === 0) throw new ProviderFailure('CONFIG_INVALID');
+  return demand;
 }
 
 function boundedNumber(value: bigint): number {
@@ -58,11 +70,10 @@ function boundedNumber(value: bigint): number {
 }
 
 function chargeFor(demand: BudgetDemand): BudgetCounter {
-  const input = BigInt(checkedInteger(dataField(demand, 'inputTokens')));
-  const output = BigInt(checkedInteger(dataField(demand, 'outputTokens')));
-  const inputPrice = BigInt(checkedInteger(dataField(demand, 'inputPriceMicrosPerMillion')));
-  const outputPrice = BigInt(checkedInteger(dataField(demand, 'outputPriceMicrosPerMillion')));
-  if (input === 0n) throw new ProviderFailure('CONFIG_INVALID');
+  const input = BigInt(demand.inputTokens);
+  const output = BigInt(demand.outputTokens);
+  const inputPrice = BigInt(demand.inputPriceMicrosPerMillion);
+  const outputPrice = BigInt(demand.outputPriceMicrosPerMillion);
   const costNumerator = input * inputPrice + output * outputPrice;
   return Object.freeze({
     requests: 1,
@@ -98,6 +109,15 @@ function validateUsage({ day, month }: BudgetWindows): void {
     throw new ProviderFailure('CONFIG_INVALID');
 }
 
+/** Validate committed usage before any period rollover can discard a window. */
+export function snapshotBudgetUsage(value: unknown, fixedCaps?: BudgetWindows): BudgetWindows {
+  const usage = snapshotBudgetWindows(value);
+  validateUsage(usage);
+  if (fixedCaps && (!fits(usage.day, fixedCaps.day) || !fits(usage.month, fixedCaps.month)))
+    throw new ProviderFailure('CONFIG_INVALID');
+  return usage;
+}
+
 function addWithin(used: BudgetCounter, charge: BudgetCounter, cap: BudgetCounter): BudgetCounter {
   if (
     used.requests > cap.requests - charge.requests ||
@@ -121,10 +141,9 @@ export function reserveBudget(
   limits: BudgetWindows,
   demand: BudgetDemand,
 ): Readonly<{ charge: BudgetCounter; next: BudgetWindows }> {
-  const prior = windows(used);
-  const caps = windows(limits);
-  validateUsage(prior);
-  const charge = chargeFor(demand);
+  const prior = snapshotBudgetUsage(used);
+  const caps = snapshotBudgetWindows(limits);
+  const charge = chargeFor(snapshotBudgetDemand(demand));
   const day = addWithin(prior.day, charge, caps.day);
   const month = addWithin(prior.month, charge, caps.month);
   return Object.freeze({ charge, next: Object.freeze({ day, month }) });
