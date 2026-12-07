@@ -185,7 +185,11 @@
       requestedMode: 'lexical',
       limit: 5,
     };
-    const offline = await p.api.request({ apiVersion: 1, operation: 'search', request: req });
+    const offline = await p.api.request({
+      apiVersion: 1,
+      operation: 'search',
+      request: req,
+    });
     assert(
       offline.ok && offline.value.status === 'ok' && offline.value.hits.length === 1,
       'OFFLINE_UNCHANGED',
@@ -219,6 +223,28 @@
       try {
         win.show();
         win.focus();
+        await require(
+          process.env.repo + '/scripts/obsidian-settings-multiline-helpers.cjs',
+        ).checkMultilineSettings({
+          root,
+          doc,
+          win,
+          p,
+          wait,
+          assert,
+          capture: async (name, target) => {
+            target.scrollIntoView({ block: 'center' });
+            await sleep(100);
+            const png = (await win.webContents.capturePage()).toPNG();
+            assert(png.length > 10000, 'SCREENSHOT_EMPTY_' + name);
+            fs.mkdirSync(tmp + '/l10n-visual', {
+              recursive: true,
+              mode: 0o700,
+            });
+            fs.writeFileSync(tmp + '/l10n-visual/' + name + '.png', png);
+            images++;
+          },
+        });
         for (const [width, zoom, name] of [
           [900, 1, 'ru-basic-900'],
           [760, 1, 'ru-basic-760'],

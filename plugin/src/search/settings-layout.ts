@@ -63,6 +63,26 @@ const layout = `
   max-width: 100%;
   box-sizing: border-box;
 }
+/* Keep multiline editors below their help text instead of in the compact control column. */
+.oks-settings-layout .setting-item:has(> .setting-item-control > textarea) {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+}
+.oks-settings-layout .setting-item:has(> .setting-item-control > textarea) > .setting-item-info,
+.oks-settings-layout .setting-item-control:has(> textarea) {
+  flex: 0 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+}
+.oks-settings-layout .setting-item-control > textarea {
+  width: 100%;
+  min-height: 10rem;
+  font-family: var(--font-monospace, monospace);
+  white-space: pre;
+  overflow: auto;
+  resize: vertical;
+}
 .oks-settings-layout button {
   white-space: normal;
   overflow-wrap: anywhere;
