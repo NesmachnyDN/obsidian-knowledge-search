@@ -143,7 +143,7 @@ ulimit -c 0
 export XDG_CONFIG_HOME="$tmp/home/.config" XDG_DATA_HOME="$tmp/home/.local/share" XDG_CACHE_HOME="$tmp/home/.cache"
 mkdir -p "$XDG_CONFIG_HOME/obsidian" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$tmp/electron" "$tmp/vault/.obsidian/plugins/oks-synthetic-evidence"
 printf '%s\n' '# Synthetic Obsidian Host' 'REQ-OKS-SMOKE: local only.' 'See [[second]].' > "$tmp/vault/first.md"
-printf '%s\n' '---' 'status: active' '---' '# Second' 'Synthetic second note.' > "$tmp/vault/second.md"
+printf '%s\n' '---' 'status: active' 'project: synthetic' '---' '# Second' 'Synthetic second note.' > "$tmp/vault/second.md"
 # OKS-05A clean-install mode installs the verified release-shaped directory, not dist.
 # Default remains the historical dist-based host smoke to avoid changing existing callers.
 package_dir="${OKS_STANDALONE_PACKAGE_DIR:-$repo/dist}"
@@ -537,11 +537,22 @@ env HOME="$tmp/home" timeout "${OKS_HOST_TIMEOUT_SECONDS:-180}"s "${host_isolati
      "$created" == *"\"hits\":1"* && "$created" == *"\"line\":2"* &&
      "$created" == *"\"sha\":\"$created_sha\""* ]] ||
     { echo "HOST_SMOKE_FAILURE: Obsidian create + raw source hash ($created)" >&2; exit 1; }
+  ribbon="$(timeout 20s "$cli" eval "code=$(cat "$repo/scripts/obsidian-basic-ribbon-smoke.js")")"
+  [[ "$ribbon" == *"OBSIDIAN_BASIC_RIBBON_PASS:"* ]] ||
+    { echo "HOST_SMOKE_FAILURE: Basic ribbon ($ribbon)" >&2; exit 1; }
+  printf "%s\n" "$ribbon"
   timeout 8s "$cli" command id=oks-synthetic-evidence:open-standalone-search >/dev/null
   ui="$(timeout 45s "$cli" eval "code=$(cat "$repo/scripts/obsidian-ui-smoke.js")")"
   [[ "$ui" == *"OBSIDIAN_UI_SMOKE_PASS:"* ]] ||
     { echo "HOST_SMOKE_FAILURE: extended UI scenarios ($ui)" >&2; exit 1; }
   printf "%s\n" "$ui"
+  status="$(OBSIDIAN_CLI="$cli" timeout 35s node "$repo/scripts/oks-assistant-cli.mjs" status --vault oks04a)"
+  printf "%s" "$status" | node -e "const a=JSON.parse(require(\"node:fs\").readFileSync(0,\"utf8\"));if(!a.ok||a.value.status!==\"ready\"||a.value.busy||!a.value.generationId)process.exit(1)"
+  filtered="$(OBSIDIAN_CLI="$cli" timeout 35s node "$repo/scripts/oks-assistant-cli.mjs" search --vault oks04a --query "Synthetic second note." --where project:string:eq:synthetic --where status:string:eq:active)"
+  printf "%s" "$filtered" | node -e "const a=JSON.parse(require(\"node:fs\").readFileSync(0,\"utf8\"));const r=a.value?.response;if(!a.ok||r.status!==\"ok\"||r.hits.length!==1||r.hits[0].sourceId!==\"second.md\")process.exit(1)"
+  negative="$(OBSIDIAN_CLI="$cli" timeout 35s node "$repo/scripts/oks-assistant-cli.mjs" search --vault oks04a --query "Synthetic second note." --where status:string:eq:historical)"
+  printf "%s" "$negative" | node -e "const a=JSON.parse(require(\"node:fs\").readFileSync(0,\"utf8\"));if(!a.ok||a.value.response.hits.length!==0)process.exit(1)"
+  echo "OBSIDIAN_ASSISTANT_PROPERTIES_PASS: ready status, project and status conjunction, negative status"
   if [[ "${OKS_06B_GRAPH_TEST:-0}" == 1 ]]; then
     graph="$(timeout 50s "$cli" eval "code=$(cat "$repo/scripts/obsidian-graph-smoke.js")")"
     [[ "$graph" == *"OBSIDIAN_GRAPH_HOST_BEFORE_RELOAD_PASS:"* ]] ||

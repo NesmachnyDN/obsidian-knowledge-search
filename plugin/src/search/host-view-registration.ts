@@ -1,3 +1,5 @@
+import { getLanguage, Notice } from 'obsidian';
+import { settingsLocale } from './settings-i18n';
 import { SearchView, SEARCH_VIEW } from './view';
 import { ChatView, CHAT_VIEW } from './chat-view';
 import type { HostPresentation } from './host-presentation';
@@ -41,6 +43,10 @@ export function registerSearchViews(presentation: HostPresentation, port: ViewPo
           () => port.openChatSettings(),
         ),
     },
-    () => port.openSearch(),
+    () =>
+      port.openSearch().catch(() => {
+        new Notice('OKS Search: NOT_READY');
+      }),
+    settingsLocale(getLanguage()) === 'ru' ? 'Открыть поиск OKS' : 'Open OKS search',
   );
 }

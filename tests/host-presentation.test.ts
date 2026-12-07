@@ -18,12 +18,16 @@ function fixture() {
   const registrationOrder: string[] = [];
   const registrations = new Map<string, (leaf: unknown) => unknown>();
   const commands: { id: string; callback: () => void }[] = [];
+  const ribbons: { icon: string; label: string; callback: () => void }[] = [];
   const leaves = new Map<string, Leaf[]>();
   const revealed: Leaf[] = [];
   const host = {
     registerView: (type: string, factory: (leaf: unknown) => unknown) => {
       registrationOrder.push(type);
       registrations.set(type, factory);
+    },
+    addRibbonIcon: (icon: string, label: string, callback: () => void) => {
+      ribbons.push({ icon, label, callback });
     },
     addCommand: (command: { id: string; name: string; callback: () => void }) => {
       registrationOrder.push(command.id);
@@ -45,12 +49,13 @@ function fixture() {
     registrations,
     registrationOrder,
     commands,
+    ribbons,
     leaves,
     revealed,
   };
 }
 
-test('presentation registers existing views and standalone search command', async () => {
+test('presentation registers existing views and shared search command/ribbon callback', async () => {
   const f = fixture();
   const search = (() => ({ kind: 'search' })) as never;
   const chat = (() => ({ kind: 'chat' })) as never;
@@ -61,6 +66,7 @@ test('presentation registers existing views and standalone search command', asyn
     async () => {
       opened++;
     },
+    'Open OKS search',
   );
   assert.deepEqual(f.registrationOrder, ['search', 'open-standalone-search', 'chat']);
   assert.equal(f.registrations.get('search'), search);
@@ -68,6 +74,13 @@ test('presentation registers existing views and standalone search command', asyn
   f.commands[0]!.callback();
   await Promise.resolve();
   assert.equal(opened, 1);
+  assert.equal(f.ribbons.length, 1);
+  assert.equal(f.ribbons[0]!.icon, 'file-search');
+  assert.equal(f.ribbons[0]!.label, 'Open OKS search');
+  assert.equal(f.ribbons[0]!.callback, f.commands[0]!.callback);
+  f.ribbons[0]!.callback();
+  await Promise.resolve();
+  assert.equal(opened, 2);
 });
 
 test('superseded chat opening neither applies scope nor reveals its leaf', async () => {

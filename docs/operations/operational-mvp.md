@@ -61,6 +61,10 @@ Do not overwrite an existing package to make the package guard pass. Verify the 
 
 An update must preserve a compatible index when index/extraction contracts are unchanged. A schema/profile change may require a rebuild. A source change must reconcile only the affected source while unchanged extraction results remain reusable.
 
+## Basic search in Obsidian
+
+Click the **Open OKS search** (file-search) icon in the left Obsidian ribbon, or use the existing **Open Standalone search** command. Both open the same search view. Enter a query and press Enter or Search; literal occurrence is the default, with ranked lexical terms available explicitly. To filter authored Properties, enable **Search & scope → Enable typed Properties filters** in Knowledge Search settings, then choose the property key (for example `project` or `status`), type, operator and value in the search view. The search view reports index readiness, generation, source counts, busy/paused state and available attachment coverage; a missing or degraded coverage report is not evidence that all documents were searched. Open a result to verify and navigate to the original source. AI is not required for this workflow.
+
 ## Status and Assistant CLI
 
 The Assistant CLI is a bounded external adapter over the same installed Standalone API and index used by the UI. The Vault selector is the Obsidian Vault name or ID, never a filesystem path.
