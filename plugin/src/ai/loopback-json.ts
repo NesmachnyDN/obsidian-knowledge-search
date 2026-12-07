@@ -5,7 +5,7 @@ import {
   deadlineFailure,
   bindActiveDeadline,
 } from './active-deadline';
-import { cloudHttpsSocket } from './cloud-https';
+import { cloudHttpsSocket, dispatchCloudBody } from './cloud-https';
 import { hash } from '../standalone/contracts';
 import { parsePreference } from './config';
 import {
@@ -112,8 +112,8 @@ function bindCloudDispatch(
     },
   });
 }
-function socketFor(origin: string, cloud?: CloudDispatch) {
-  if (cloud) return cloudHttpsSocket(origin, cloud.allowedOrigin);
+function socketFor(origin: string, assertDispatch: () => void, cloud?: CloudDispatch) {
+  if (cloud) return cloudHttpsSocket(origin, cloud.allowedOrigin, assertDispatch);
   const agent = new Agent({ keepAlive: false });
   return { agent, request, dispose: () => agent.destroy() };
 }
@@ -184,8 +184,14 @@ export abstract class BoundedJsonTransport {
     const responseLimit = path === '/v1/embeddings' ? 1024 * 1024 : MAX_RESPONSE_BYTES;
     return new Promise((resolve, reject) => {
       // Explicit agent; never use environment proxy/global agent or follow redirects.
-      const socket = socketFor(origin, cloud);
       let settled = false;
+      const assertDispatch = (): void => {
+        if (settled) fail('CANCELLED');
+        remainingOperationMs(context);
+        cloud?.assertCurrent();
+        remainingOperationMs(context);
+      };
+      const socket = socketFor(origin, assertDispatch, cloud);
       let req: ClientRequest | undefined;
       const finish = (error: ProviderFailure | null, result?: unknown): void => {
         if (settled) return;
@@ -209,11 +215,7 @@ export abstract class BoundedJsonTransport {
         return;
       }
       try {
-        remainingOperationMs(context);
-        if (cloud) {
-          cloud.assertCurrent();
-          remainingOperationMs(context);
-        }
+        assertDispatch();
         req = socket.request(
           new URL(path, origin),
           {
@@ -221,7 +223,7 @@ export abstract class BoundedJsonTransport {
             agent: socket.agent,
             maxHeaderSize: 8192,
             headers: {
-              authorization: 'Bearer ' + token,
+              ...(cloud ? {} : { authorization: 'Bearer ' + token }),
               'content-type': 'application/json',
               accept: 'application/json',
               'content-length': String(body.length),
@@ -284,12 +286,15 @@ export abstract class BoundedJsonTransport {
         );
         req.on('error', (error: NodeJS.ErrnoException) =>
           finish(
-            new ProviderFailure(
-              cloud && error.code === 'ENDPOINT_DENIED' ? 'ENDPOINT_DENIED' : 'NETWORK',
-            ),
+            error instanceof ProviderFailure
+              ? error
+              : new ProviderFailure(
+                  cloud && error.code === 'ENDPOINT_DENIED' ? 'ENDPOINT_DENIED' : 'NETWORK',
+                ),
           ),
         );
-        req.end(body);
+        if (cloud) dispatchCloudBody(req, token, body, assertDispatch, finish);
+        else req.end(body);
       } catch (error) {
         finish(error instanceof ProviderFailure ? error : new ProviderFailure('NETWORK'));
       }

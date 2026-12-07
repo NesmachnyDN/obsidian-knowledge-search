@@ -1,7 +1,8 @@
 import { Resolver } from 'node:dns';
+import type { ClientRequest } from 'node:http';
 import { Agent, request } from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
-import { checkServerIdentity } from 'node:tls';
+import { checkServerIdentity, TLSSocket } from 'node:tls';
 import { validOrigin } from './config';
 import { ProviderFailure } from './contracts';
 
@@ -53,7 +54,11 @@ export function pinnedCloudAddress(addresses: readonly string[]): string {
 }
 
 /** Socket policy only, not a provider admission or caller authorization. */
-export function cloudHttpsSocket(origin: string, allowedOrigin: string) {
+export function cloudHttpsSocket(
+  origin: string,
+  allowedOrigin: string,
+  assertDispatch: () => void,
+) {
   if (!validOrigin(origin, 'cloud') || origin !== allowedOrigin)
     throw new ProviderFailure('ENDPOINT_DENIED');
   const hostname = new URL(origin).hostname;
@@ -71,9 +76,10 @@ export function cloudHttpsSocket(origin: string, allowedOrigin: string) {
       }
       let address: string;
       try {
+        assertDispatch();
         address = pinnedCloudAddress(answers);
-      } catch {
-        callback(denied(), '', 4);
+      } catch (failure) {
+        callback(failure instanceof ProviderFailure ? failure : denied(), '', 4);
         return;
       }
       callback(null, address, 4);
@@ -98,4 +104,32 @@ export function cloudHttpsSocket(origin: string, allowedOrigin: string) {
       agent.destroy();
     },
   };
+}
+
+/** A fresh TLS connection may resolve or authenticate after its operation has
+ * expired, before the timer callback runs. Do not queue any HTTP bytes until
+ * the verified socket and the exact operation are both current. */
+export function dispatchCloudBody(
+  req: ClientRequest,
+  token: string,
+  body: Buffer,
+  assertDispatch: () => void,
+  fail: (error: ProviderFailure) => void,
+): void {
+  req.once('socket', (socket) => {
+    if (!(socket instanceof TLSSocket)) {
+      fail(new ProviderFailure('NETWORK'));
+      return;
+    }
+    socket.once('secureConnect', () => {
+      try {
+        if (req.destroyed || !socket.authorized) throw new ProviderFailure('NETWORK');
+        assertDispatch();
+        req.setHeader('authorization', 'Bearer ' + token);
+        req.end(body);
+      } catch (error) {
+        fail(error instanceof ProviderFailure ? error : new ProviderFailure('NETWORK'));
+      }
+    });
+  });
 }

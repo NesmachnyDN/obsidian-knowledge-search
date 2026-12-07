@@ -32,7 +32,12 @@ const config: ProviderConfig = {
   },
 };
 const token = 'synthetic-token';
-type Binding = { origin: string; path: string; bodySha256: string; deadlineUnixMs: number };
+type Binding = {
+  origin: string;
+  path: string;
+  bodySha256: string;
+  deadlineUnixMs: number;
+};
 const policy: { allowedOrigin: string; assertCurrent(binding: Binding): void } = {
   allowedOrigin: origin,
   assertCurrent() {},
@@ -77,32 +82,47 @@ test('cloud DNS denies non-public and mixed addresses without fallback', () => {
     'invalid',
   ]) {
     assert.equal(publicCloudAddress(address), false, address);
-    assert.throws(() => pinnedCloudAddress(['8.8.8.8', address]), { message: 'ENDPOINT_DENIED' });
+    assert.throws(() => pinnedCloudAddress(['8.8.8.8', address]), {
+      message: 'ENDPOINT_DENIED',
+    });
   }
   assert.equal(pinnedCloudAddress(['8.8.8.8', '1.1.1.1']), '8.8.8.8');
   for (const answers of [[], Array(17).fill('8.8.8.8'), Array<string>(1)])
-    assert.throws(() => pinnedCloudAddress(answers), { message: 'ENDPOINT_DENIED' });
+    assert.throws(() => pinnedCloudAddress(answers), {
+      message: 'ENDPOINT_DENIED',
+    });
   for (const endpoint of [
     'http://embedding.example',
     'https://embedding.example/path',
     'https://other.example',
   ])
-    assert.throws(() => cloudHttpsSocket(endpoint, origin), { message: 'ENDPOINT_DENIED' });
+    assert.throws(() => cloudHttpsSocket(endpoint, origin, () => {}), {
+      message: 'ENDPOINT_DENIED',
+    });
 });
 
+type TlsFixtureSettings = {
+  answers: string[];
+  trust: boolean;
+  beforeDnsReply?: () => void;
+  afterIdentity?: () => void;
+};
 /** Test-only substitution after the production DNS check. Real TLS verification
  * stays enabled; the only additional trust root is a disposable test CA. */
 function installLocalTls(
   t: TestContext,
   port: number,
   certificate: Buffer,
-  settings: { answers: string[]; trust: boolean },
+  settings: TlsFixtureSettings,
 ) {
   t.mock.method(
     dns.Resolver.prototype,
     'resolve4',
     (_name: string, callback: (error: null, addresses: string[]) => void) => {
-      queueMicrotask(() => callback(null, settings.answers));
+      queueMicrotask(() => {
+        settings.beforeDnsReply?.();
+        callback(null, settings.answers);
+      });
     },
   );
   const request = https.request;
@@ -130,6 +150,12 @@ function installLocalTls(
         });
       };
       opts.lookup = fixtureLookup;
+      const checkIdentity = opts.checkServerIdentity!;
+      opts.checkServerIdentity = (hostname, cert) => {
+        const error = checkIdentity(hostname, cert);
+        settings.afterIdentity?.();
+        return error;
+      };
       if (settings.trust) opts.ca = certificate;
       return request(url, { ...options, port }, callback);
     },
@@ -164,8 +190,9 @@ async function tlsFixture(t: TestContext) {
   );
   assert.equal(generated.status, 0, 'disposable TLS fixture certificate generation');
   const certificate = readFileSync(cert);
-  const settings = { answers: ['8.8.8.8'], trust: true };
+  const settings: TlsFixtureSettings = { answers: ['8.8.8.8'], trust: true };
   let requests = 0;
+  let receivedBytes = 0;
   let respond = (res: ServerResponse) => {
     res.setHeader('content-type', 'application/json');
     res.end('{"ok":true}');
@@ -175,6 +202,11 @@ async function tlsFixture(t: TestContext) {
     assert.equal(req.headers.authorization, 'Bearer ' + token);
     req.resume();
     respond(res);
+  });
+  server.on('secureConnection', (socket) => {
+    socket.on('data', (chunk: Buffer) => {
+      receivedBytes += chunk.length;
+    });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(
@@ -188,6 +220,7 @@ async function tlsFixture(t: TestContext) {
   return {
     settings,
     calls: () => requests,
+    bytes: () => receivedBytes,
     respond: (handler: typeof respond) => {
       respond = handler;
     },
@@ -264,7 +297,9 @@ test('shared HTTPS transport preserves bounded response, concurrency and cancell
   const pending = transport.run(config, policy, controller.signal);
   const rejected = assert.rejects(pending, { message: 'CANCELLED' });
   await arrived;
-  await assert.rejects(new TestTransport().run(), { message: 'QUOTA_EXCEEDED' });
+  await assert.rejects(new TestTransport().run(), {
+    message: 'QUOTA_EXCEEDED',
+  });
   controller.abort();
   await rejected;
   assert.equal(fixture.calls(), 3);
@@ -273,7 +308,9 @@ test('shared HTTPS transport preserves bounded response, concurrency and cancell
 test('cloud transport binds exact wire bytes and rejects revoked results and missing policy', async (t) => {
   const fixture = await tlsFixture(t);
   const transport = new TestTransport();
-  await assert.rejects(transport.run(config, null), { message: 'ENDPOINT_DENIED' });
+  await assert.rejects(transport.run(config, null), {
+    message: 'ENDPOINT_DENIED',
+  });
   assert.equal(fixture.calls(), 0);
   let current = true;
   const bindings: Binding[] = [];
@@ -292,8 +329,8 @@ test('cloud transport binds exact wire bytes and rejects revoked results and mis
     }),
     { message: 'DISCLOSURE_DENIED' },
   );
-  assert.equal(bindings.length, 2);
-  assert.deepEqual(bindings[0], bindings[1]);
+  assert.equal(bindings.length, 4);
+  for (const binding of bindings) assert.deepEqual(binding, bindings[0]);
   assert.equal(bindings[0]?.origin, origin);
   assert.equal(bindings[0]?.path, '/v1/embeddings');
   assert.equal(
@@ -306,4 +343,47 @@ test('cloud transport binds exact wire bytes and rejects revoked results and mis
   await assert.rejects(transport.run({ ...config, limits: { ...config.limits, timeoutMs: 250 } }), {
     message: 'TIMEOUT',
   });
+});
+
+test('expired, cancelled or revoked cloud operations never release HTTP bytes at DNS or TLS', async (t) => {
+  const fixture = await tlsFixture(t);
+  const transport = new TestTransport();
+  const wall = Date.now.bind(Date);
+  let offset = 0;
+  t.mock.method(Date, 'now', () => wall() + offset);
+  // Deterministically cross the deadline inside the async callback, before
+  // a timer can run. The same fixture also delivers late cancelled callbacks.
+  for (const boundary of ['beforeDnsReply', 'afterIdentity'] as const) {
+    for (const reason of ['TIMEOUT', 'CANCELLED', 'DISCLOSURE_DENIED'] as const) {
+      const controller = new AbortController();
+      let current = true;
+      fixture.settings[boundary] = () => {
+        if (reason === 'TIMEOUT') offset = config.limits.timeoutMs + 1;
+        else if (reason === 'CANCELLED') controller.abort();
+        else current = false;
+      };
+      await assert.rejects(
+        transport.run(
+          config,
+          {
+            ...policy,
+            assertCurrent() {
+              if (!current) throw new ProviderFailure('DISCLOSURE_DENIED');
+            },
+          },
+          controller.signal,
+        ),
+        { message: reason },
+      );
+      offset = 0;
+      delete fixture.settings[boundary];
+      assert.equal(fixture.calls(), 0, boundary + ' ' + reason);
+      assert.equal(fixture.bytes(), 0, boundary + ' ' + reason + ' HTTP bytes');
+    }
+  }
+  // An accepted request proves the fixture is still live and drains the
+  // preceding connection events without relying on a sleep.
+  assert.deepEqual(await transport.run(), { ok: true });
+  assert.equal(fixture.calls(), 1);
+  assert.ok(fixture.bytes() > 0);
 });
