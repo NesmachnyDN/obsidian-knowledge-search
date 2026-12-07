@@ -52,10 +52,13 @@ function validateCalendarUsage(day: string, usage: BudgetWindows, limits: Budget
   // Provisioned zero state has no historical debits. Once a reservation is
   // committed, its UTC day contains at least that reservation.
   if (usage.day.requests === 0 && usage.month.requests !== 0) return unavailable();
-  const elapsedDays = BigInt(Number(day.slice(8, 10)) - 1);
+  const elapsedDays = BigInt(day.slice(8, 10)) - 1n;
+  const earlierRequests = BigInt(usage.month.requests) - BigInt(usage.day.requests);
+  // Every earlier day with usage must contain at least one reservation.
+  const occupiedDays = earlierRequests < elapsedDays ? earlierRequests : elapsedDays;
   for (const key of ['requests', 'tokens', 'costMicros'] as const) {
     const earlier = BigInt(usage.month[key]) - BigInt(usage.day[key]);
-    if (earlier > elapsedDays * BigInt(limits.day[key])) return unavailable();
+    if (earlier > occupiedDays * BigInt(limits.day[key])) return unavailable();
   }
 }
 

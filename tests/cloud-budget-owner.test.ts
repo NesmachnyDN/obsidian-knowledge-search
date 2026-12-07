@@ -190,16 +190,21 @@ test('persisted usage must fit the last reservation day and elapsed daily capaci
     month: count(20, 100, 40),
   });
   const owner = new CloudBudgetOwner(f.config);
+  const third = Date.UTC(2026, 1, 3);
   const invalid = [
-    { day: count(0, 0, 0), month: count(1, 5, 2) },
-    { day: count(1, 5, 2), month: count(4, 8, 3) },
-    { day: count(1, 5, 2), month: count(2, 16, 3) },
-    { day: count(1, 5, 2), month: count(2, 10, 7) },
+    { date: prior, day: count(0, 0, 0), month: count(1, 5, 2) },
+    { date: prior, day: count(1, 5, 2), month: count(4, 8, 3) },
+    { date: prior, day: count(1, 5, 2), month: count(2, 16, 3) },
+    { date: prior, day: count(1, 5, 2), month: count(2, 10, 7) },
+    // Two elapsed days, but only one earlier request can occupy them.
+    { date: third, day: count(1, 5, 2), month: count(2, 25, 10) },
+    { date: third, day: count(1, 5, 2), month: count(2, 16, 6) },
+    { date: third, day: count(1, 5, 2), month: count(2, 15, 7) },
   ];
-  for (const usage of invalid) {
-    await f.seed({ ...f.state, lastReservedAt: prior, usage });
+  for (const { date, ...usage } of invalid) {
+    await f.seed({ ...f.state, lastReservedAt: date, usage });
     const bytes = await readFile(f.current);
-    for (const next of [prior, Date.UTC(2026, 1, 3), Date.UTC(2026, 2, 1)]) {
+    for (const next of [date, date + 86400000, Date.UTC(2026, 2, 1)]) {
       now = next;
       await deny(owner.reserve(demand()), 'NOT_READY');
       assert.deepEqual(await readFile(f.current), bytes);
@@ -208,15 +213,22 @@ test('persisted usage must fit the last reservation day and elapsed daily capaci
   now = prior;
   await f.seed({ ...f.state, lastReservedAt: prior, usage: empty() });
   assert.deepEqual((await owner.reserve(demand())).next, both(count(1, 5, 2)));
-  await f.seed({
-    ...f.state,
-    lastReservedAt: prior,
-    usage: { day: count(1, 5, 2), month: count(3, 15, 6) },
-  });
-  assert.deepEqual((await owner.reserve(demand())).next, {
-    day: count(2, 10, 4),
-    month: count(4, 20, 8),
-  });
+  // Both elapsed days and earlier requests can be the binding limit.
+  for (const [date, requests] of [
+    [prior, 3],
+    [third, 2],
+  ] as const) {
+    now = date;
+    await f.seed({
+      ...f.state,
+      lastReservedAt: date,
+      usage: { day: count(1, 5, 2), month: count(requests, 15, 6) },
+    });
+    assert.deepEqual((await owner.reserve(demand())).next, {
+      day: count(2, 10, 4),
+      month: count(requests + 1, 20, 8),
+    });
+  }
 });
 
 test('elapsed-day capacity uses exact arithmetic for large safe integer caps', async (t) => {
