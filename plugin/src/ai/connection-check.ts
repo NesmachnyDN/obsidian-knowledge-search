@@ -7,6 +7,7 @@ import {
 } from './contracts';
 import { pilotConfig } from './loopback-json';
 import { LoopbackEmbeddingTransport } from './loopback-embedding';
+import { SYNTHETIC_EMBEDDING_CHECK } from './embedding-wire';
 import { LoopbackGenerationTransport } from './loopback-generation';
 
 export type ConnectionCheckResult =
@@ -50,7 +51,7 @@ export async function checkLocalConnection(
         config,
         space,
         'query',
-        { query: 'OKS connection check', passages: [] },
+        { query: SYNTHETIC_EMBEDDING_CHECK, passages: [] },
         token,
         context,
       );
