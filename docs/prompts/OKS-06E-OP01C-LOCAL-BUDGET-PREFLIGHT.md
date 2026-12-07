@@ -1,6 +1,7 @@
 # OKS-06E / OP-01C — local budget reservation preflight
 
 Base: `2bf692de31bef47a5d9e5adac6837cb4c3a0a88b` (#274). #167,
+CAP/AC-07/09/10/11/14 (preparatory budget safety only),
 ADR-0012/0015/0024/0030, SECURITY and SDD. ITERATION.
 
 OP-01A and OP-01B require hard local request, token and cost reservation
@@ -35,3 +36,24 @@ Acceptance: exact cap, rounding, free-price case, each independent daily and
 monthly cap, malformed and overflow cases, repeated reservation on returned
 counters, immutability and conservative unknown-result accounting. Full
 regression and standard publication/independent review gates.
+
+### Independent review remediation (B-01, W-01, W-02)
+
+Every committed reservation adds one request, at least one token, and a
+nonnegative cost to both windows. Validate accumulated day usage and the
+nonnegative month-minus-day difference: tokens cannot be fewer than
+requests; zero requests imply zero tokens and cost. This also establishes
+valid month totals. Reject impossible states as CONFIG_INVALID, without
+applying usage invariants to independent caps or attempting historical
+pricing reconstruction. Period identities and actual state provenance
+remain the responsibility of the future trusted owner.
+
+Require authoritative inert snapshots with required own enumerable data
+fields; do not invoke ordinary getters or inherit required fields.
+Normalize descriptor-read failures to CONFIG_INVALID without exposing
+exception details. Extra fields are unused. This is not a sandbox or
+a guarantee against arbitrary trusted JavaScript/Proxy code. The owner
+must supply validated authoritative snapshots, not executable inputs.
+Regression includes impossible totals and prior-days differences, valid
+mixed-price sequential reservations, independent caps, descriptor
+failures and safe-integer quota edges with consistent prior usage.

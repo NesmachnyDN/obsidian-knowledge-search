@@ -24,18 +24,32 @@ function checkedInteger(value: unknown): number {
   return value;
 }
 
-function counter(value: BudgetCounter): BudgetCounter {
-  if (!value || typeof value !== 'object') throw new ProviderFailure('CONFIG_INVALID');
+// Copy required own data fields; ordinary accessors and inherited fields are not snapshots.
+function dataField(value: unknown, key: string): unknown {
+  try {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (descriptor?.enumerable && Object.hasOwn(descriptor, 'value')) return descriptor.value;
+    }
+  } catch {
+    // A malformed input must not expose arbitrary exception details.
+  }
+  throw new ProviderFailure('CONFIG_INVALID');
+}
+
+function counter(value: unknown): BudgetCounter {
   return {
-    requests: checkedInteger(value.requests),
-    tokens: checkedInteger(value.tokens),
-    costMicros: checkedInteger(value.costMicros),
+    requests: checkedInteger(dataField(value, 'requests')),
+    tokens: checkedInteger(dataField(value, 'tokens')),
+    costMicros: checkedInteger(dataField(value, 'costMicros')),
   };
 }
 
 function windows(value: BudgetWindows): BudgetWindows {
-  if (!value || typeof value !== 'object') throw new ProviderFailure('CONFIG_INVALID');
-  return { day: counter(value.day), month: counter(value.month) };
+  return {
+    day: counter(dataField(value, 'day')),
+    month: counter(dataField(value, 'month')),
+  };
 }
 
 function boundedNumber(value: bigint): number {
@@ -44,11 +58,10 @@ function boundedNumber(value: bigint): number {
 }
 
 function chargeFor(demand: BudgetDemand): BudgetCounter {
-  if (!demand || typeof demand !== 'object') throw new ProviderFailure('CONFIG_INVALID');
-  const input = BigInt(checkedInteger(demand.inputTokens));
-  const output = BigInt(checkedInteger(demand.outputTokens));
-  const inputPrice = BigInt(checkedInteger(demand.inputPriceMicrosPerMillion));
-  const outputPrice = BigInt(checkedInteger(demand.outputPriceMicrosPerMillion));
+  const input = BigInt(checkedInteger(dataField(demand, 'inputTokens')));
+  const output = BigInt(checkedInteger(dataField(demand, 'outputTokens')));
+  const inputPrice = BigInt(checkedInteger(dataField(demand, 'inputPriceMicrosPerMillion')));
+  const outputPrice = BigInt(checkedInteger(dataField(demand, 'outputPriceMicrosPerMillion')));
   if (input === 0n) throw new ProviderFailure('CONFIG_INVALID');
   const costNumerator = input * inputPrice + output * outputPrice;
   return Object.freeze({
@@ -62,6 +75,27 @@ function fits(used: BudgetCounter, cap: BudgetCounter): boolean {
   return (
     used.requests <= cap.requests && used.tokens <= cap.tokens && used.costMicros <= cap.costMicros
   );
+}
+
+function validUsage(used: BudgetCounter): boolean {
+  return (
+    used.requests <= used.tokens &&
+    (used.requests !== 0 || (used.tokens === 0 && used.costMicros === 0))
+  );
+}
+
+function validateUsage({ day, month }: BudgetWindows): void {
+  if (!fits(day, month) || !validUsage(day)) throw new ProviderFailure('CONFIG_INVALID');
+  // The month is the sum of today's reservations and those from earlier days.
+  // Both parts must be possible independently; this also implies valid month totals.
+  if (
+    !validUsage({
+      requests: month.requests - day.requests,
+      tokens: month.tokens - day.tokens,
+      costMicros: month.costMicros - day.costMicros,
+    })
+  )
+    throw new ProviderFailure('CONFIG_INVALID');
 }
 
 function addWithin(used: BudgetCounter, charge: BudgetCounter, cap: BudgetCounter): BudgetCounter {
@@ -89,7 +123,7 @@ export function reserveBudget(
 ): Readonly<{ charge: BudgetCounter; next: BudgetWindows }> {
   const prior = windows(used);
   const caps = windows(limits);
-  if (!fits(prior.day, prior.month)) throw new ProviderFailure('CONFIG_INVALID');
+  validateUsage(prior);
   const charge = chargeFor(demand);
   const day = addWithin(prior.day, charge, caps.day);
   const month = addWithin(prior.month, charge, caps.month);

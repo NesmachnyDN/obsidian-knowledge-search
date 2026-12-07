@@ -112,7 +112,105 @@ test('safe integer edge and overflow never round down or wrap', () => {
       }),
     'QUOTA_EXCEEDED',
   );
-  denied(() => reserveBudget(both(count(max, 0, 0)), caps, demand), 'QUOTA_EXCEEDED');
-  denied(() => reserveBudget(both(count(0, max, 0)), caps, demand), 'QUOTA_EXCEEDED');
-  denied(() => reserveBudget(both(count(0, 0, max)), caps, demand), 'QUOTA_EXCEEDED');
+  denied(() => reserveBudget(both(count(max, max, 0)), caps, demand), 'QUOTA_EXCEEDED');
+  denied(() => reserveBudget(both(count(1, max, 0)), caps, demand), 'QUOTA_EXCEEDED');
+  denied(() => reserveBudget(both(count(1, 1000000, max)), caps, demand), 'QUOTA_EXCEEDED');
+});
+
+test('accumulated usage and prior-days delta must be possible reservation totals', () => {
+  const caps = both(count(100, 100, 100));
+  const impossible = [count(5, 0, 0), count(0, 9, 0), count(0, 0, 3), count(2, 1, 0)];
+  for (const bad of impossible) {
+    denied(() => reserveBudget(both(bad), caps, demand), 'CONFIG_INVALID');
+    denied(() => reserveBudget({ day: empty.day, month: bad }, caps, demand), 'CONFIG_INVALID');
+    const used = {
+      day: count(1, 10, 4),
+      month: count(1 + bad.requests, 10 + bad.tokens, 4 + bad.costMicros),
+    };
+    denied(() => reserveBudget(used, caps, demand), 'CONFIG_INVALID');
+  }
+  // Individually plausible counters can still have an impossible difference.
+  denied(
+    () => reserveBudget({ day: count(1, 1, 0), month: count(1, 2, 1) }, caps, demand),
+    'CONFIG_INVALID',
+  );
+});
+
+test('sequential reservations preserve valid totals across synthetic period snapshots', () => {
+  const caps = both(count(100, 1000, 1000));
+  const free = {
+    ...demand,
+    inputPriceMicrosPerMillion: 0,
+    outputPriceMicrosPerMillion: 0,
+  };
+  let used = empty;
+  for (let day = 0; day < 3; day++) {
+    // Period selection belongs to the future owner; simulate a new day in the same month.
+    used = { day: empty.day, month: used.month };
+    for (let i = 0; i < 10; i++) {
+      const before = used;
+      const result = reserveBudget(before, caps, i % 2 === 0 ? free : demand);
+      assert.deepEqual(result.next.day, count(i + 1, 5 * (i + 1), 2 * Math.floor((i + 1) / 2)));
+      assert.deepEqual(
+        result.next.month,
+        count(10 * day + i + 1, 50 * day + 5 * (i + 1), 10 * day + 2 * Math.floor((i + 1) / 2)),
+      );
+      used = result.next;
+    }
+  }
+  assert.deepEqual(used, { day: count(10, 50, 10), month: count(30, 150, 30) });
+  // Caps are independent bounds, not accumulated usage.
+  const independent = { day: count(9, 5, 0), month: count(1, 50, 100) };
+  assert.deepEqual(reserveBudget(empty, independent, free).charge, count(1, 5, 0));
+});
+
+test('required budget fields are inert own data, never ordinary getters', () => {
+  const caps = both(count(100, 100, 100));
+  let reads = 0;
+  const getter = (value: object, key: string) =>
+    Object.defineProperty({ ...value }, key, {
+      enumerable: true,
+      get() {
+        reads++;
+        throw new Error('synthetic getter');
+      },
+    });
+  const targets = [
+    () => reserveBudget(getter(empty, 'day') as typeof empty, caps, demand),
+    () => reserveBudget(empty, getter(caps, 'month') as typeof caps, demand),
+    () =>
+      reserveBudget(
+        {
+          day: getter(empty.day, 'tokens') as BudgetCounter,
+          month: empty.month,
+        },
+        caps,
+        demand,
+      ),
+    () =>
+      reserveBudget(
+        empty,
+        {
+          day: caps.day,
+          month: getter(caps.month, 'costMicros') as BudgetCounter,
+        },
+        demand,
+      ),
+    () => reserveBudget(empty, caps, getter(demand, 'inputTokens') as BudgetDemand),
+  ];
+  for (const run of targets) denied(run, 'CONFIG_INVALID');
+  assert.equal(reads, 0);
+  denied(() => reserveBudget(empty, caps, Object.create(demand)), 'CONFIG_INVALID');
+  denied(() => reserveBudget(Object.create(empty), caps, demand), 'CONFIG_INVALID');
+  denied(() => reserveBudget(empty, caps, Object.assign([], demand)), 'CONFIG_INVALID');
+  const malformed = new Proxy(demand, {
+    getOwnPropertyDescriptor() {
+      throw new Error('synthetic descriptor failure');
+    },
+  });
+  denied(() => reserveBudget(empty, caps, malformed), 'CONFIG_INVALID');
+  assert.deepEqual(
+    reserveBudget(empty, caps, Object.assign(Object.create(null), demand)).charge,
+    count(1, 5, 2),
+  );
 });
