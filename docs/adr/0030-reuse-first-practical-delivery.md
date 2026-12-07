@@ -43,57 +43,19 @@ Prior #265–269 evidence and code remain. The unfinished comparison branch is d
 
 ## Operational AI scheduling refinement
 
-Maintainer direction 2026-12-07, pending independent DOCS_ONLY acceptance.
-See [#167 operational profile checkpoint](https://github.com/NesmachnyDN/obsidian-knowledge-search/issues/167#issuecomment-7470941920).
-This changes scheduling only. The next user-visible outcome is an optional
-operational AI profile on the already admitted extraction/retrieval routes:
-API-backed document/query embeddings, dense and hybrid search, bounded
-reranking, source-grounded scoped chat, incremental indexing and reusable
-local and optional portable embedding artifacts. The owner-selected deployment
-may use cloud APIs for all three roles; local API profiles remain alternatives.
-Provider/model choices and secrets remain deployment-specific, not core defaults.
-Autonomous offline lexical
-and Properties search remains independently usable. Retain all eight formats
-and clean-install obligations for full P1.5 acceptance; defer only work that
-is not a prerequisite of the claimed operational vertical. Do not relabel a
-partial document corpus as complete or close unfinished format issues.
+Maintainer direction 2026-12-07: [#167 operational profile checkpoint](https://github.com/NesmachnyDN/obsidian-knowledge-search/issues/167#issuecomment-7470941920) and [approved product alignment correction](https://github.com/NesmachnyDN/obsidian-knowledge-search/issues/167#issuecomment-7489774285). This scheduling correction supersedes conflicting sequencing above and in earlier overlays, not normative CAP/AC, security, acceptance or dependency obligations. It requires independent DOCS_ONLY acceptance. The objective is an actually usable, installed and independently qualified Linux desktop plugin for daily knowledge retrieval, not completion of infrastructure breadth.
 
-Use existing execution owners and issues, not an additional pipeline or
-backlog. Prioritize eligible bounded slices in this dependency order:
+### Product priority order (not roadmap P0–P3 numbering)
 
-1. Reconcile current Basic/source coverage and source authority; preserve
-   scope and all-route freshness. Resolve provider-role and read-only
-   processing-policy admission (#78/#79) and curated corpus restrictions
-   (#136/#137) before any affected automatic processing or activation.
-2. Qualify actual role-specific API adapters (#58/#57/#70) over fixed
-   synthetic data first. Reuse shared bounded transport and exact disclosure
-   operations; separate wire model identity from validated compatibility
-   identity without weakening existing revision checks. Require independently
-   accepted endpoint/TLS, credential, policy, budget and response validation.
-   Scoped lexical generation can be qualified independently of dense/rerank.
-3. Independently accept the bounded scale design (#124) and incremental
-   lifecycle (#67) before replacing pilot caps or claiming larger coverage.
-   Extend the existing canonical chunk/evidence owners and dense generation
-   lifecycle, not another indexer. Keep one active compatible dense space,
-   atomic staging, bounded batching, checkpoints, freshness and recovery.
-4. Implement compatible local document-vector reuse and the independently
-   reviewed OKS-06C portable artifact contract (#46/#59; CAP-12,
-   ADR-0010/0011/0013).
-   Use a separate opt-in transport and existing artifact/index owners; do
-   not sync live databases, omit authentication/manifest validation, or
-   equate a missing expected artifact with permission for paid inference.
-5. Qualify the combined search and scoped chat vertical in the packaged host
-   and the authorized operating scope. Prove real independent lexical/dense
-   legs, RRF, actual reranking, valid citations, reuse without duplicate
-   document inference, recovery, cost control and confidentiality. Apply
-   each claimed Gate B and format/platform Gate C, resource/rollback and
-   deployment prerequisites. No operational readiness from configuration
-   or a synthetic test alone. Resume deferred P1.5 format work afterwards.
+1. **Basic operational usability and adoption.** Make search discoverable through a visible native Obsidian entry point and the existing search view, with a usable query field, typed Properties/project/actuality filters, original-source navigation and explicit coverage/freshness/index state. Verify stable offline occurrence and metadata search, supported document content, incremental lifecycle and the same bounded CLI/API for authorized assistants. Verify actual installed accepted assets and controlled workflows where authorized; fix demonstrated blockers. Basic never depends on AI.
+2. **Minimal useful API-driven vertical.** Reuse existing admitted extraction, evidence, retrieval and shared transport owners. Qualify actual independently configurable role-specific providers (#58/#57/#70) over fixed synthetic inputs under separately approved provider, credential, processing and budget permissions. Prefer the shortest admissible vertical: document/query embeddings, one compatible local dense generation, genuine hybrid retrieval, then bounded reranking and source-grounded generation with verified citations. Scoped lexical generation may be qualified independently; reranking and portability are not prerequisites for dense/hybrid or lexical generation unless a controlling mandatory dependency expressly requires them. Demonstrate UI/CLI behavior and typed failures, never silent fallback. Preserve independent endpoint/TLS, credential, scope, consent, policy, budget and response validation; resolve #78/#79 and #136/#137 before affected processing or activation. No default provider or model.
+3. **Practical AI scale and daily use.** Incremental vectorization, compatible durable local vector reuse, retirement/freshness, one active embedding space, bounded batching, recovery, honest coverage, safe costs and confidentiality. Resolve #124/#67 and any applicable role, format, corpus or policy prerequisites before expanding pilot caps or claiming scale; qualify small corpus scenarios first only where allowed. Extend existing canonical chunk/evidence owners and dense lifecycle, with atomic staging, not another indexer. Qualify actual packaged host and separately authorized operational scope, installation/update/rollback. Compare real workflows with the incumbent retrieval practice for source recall/precision, freshness, time, tool calls, context volume, resource/API cost; retain all applicable incumbent comparison or explicit alternative acceptance obligations.
+4. **Evidence-driven deferred breadth.** Portable S3 embedding artifacts (#46/#59; CAP-12, ADR-0010/0011/0013), cross-host budgets, additional budget administration, broad model comparisons, graph search, new MCP/REST/daemon, extra format/runtime migration where admitted routes suffice are deferred until the working vertical or measured need justifies them. Preserve open commitments, full eight-format clean-install P1.5 and all applicable CAP/AC and Gate A/B/C obligations. Do not claim incomplete coverage as full, close unfinished obligations, waive mandatory controls or make optional portability a critical-path dependency. Resume remaining format and portability work according to verified priority and controlling contracts.
 
-Each entry remains subject to its existing controlling contract, dependencies
-and SDD review before implementation where required; this is not an aggregate
-phase exception. Maintain exact-base quality, independent exact-HEAD review
-and post-merge CI. No default provider or model, production egress, paid
-requests, source writes, permission expansion or cache publication is
-authorized by this scheduling refinement. No changes to normative CAP/AC,
-security, quality or release acceptance.
+### In-flight work and minimum necessary safety
+
+The in-flight exception was the bounded disposition of OP-01D #278, not authorization for follow-on budget infrastructure; execution evidence remains in #167 and #278. Do not automatically start another budget-infrastructure slice. Inventory existing mechanisms; retain mandatory hard local budget enforcement where required, credential handling, exact operation admission, consent/scope, endpoint validation, resource limits and fail-closed behavior. Implement only the smallest demonstrably correct missing prerequisites with concrete failure cases and traceability. Prefer cohesive independently reviewable vertical PRs rather than disconnected horizontal primitives. No aggregate phase exception is authorized.
+
+### Recurring selection and qualification
+
+Apply [SDD Product Alignment Review](../development/SDD.md#product-alignment-review-par) after every merge and verified post-merge CI, before the next PR, and at intake following interruptions. Reuse existing execution issues and owners, not a duplicate roadmap or ledger. Preserve the autonomous Basic profile, full eight-format milestone, exact-base quality, independent exact-HEAD review and required CI. Actual provider/role and claimed host/format acceptance remains mandatory; no readiness claim from configuration, synthetic tests or infrastructure completion alone. No deployment, production egress, paid requests, permission expansion, source writes or cache publication is authorized by this scheduling correction.
