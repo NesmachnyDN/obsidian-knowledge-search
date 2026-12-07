@@ -16,6 +16,8 @@ Dependency-order plan. Consult merged PRs for completion state; listed outcomes 
 
 **2026-12-07 reuse-first practical delivery overlay (ADR-0030):** [Decision and reuse inventory](adr/0030-reuse-first-practical-delivery.md). Complete TXT/CSV worker/host integration using #269 methods, then DOCX/XLSX/PPTX with shared Office helpers, ArchiMate, native-text PDF, and cumulative clean-install/operational qualification. Directly qualify selected adapters against existing frozen judgments; comparative research only for unresolved decisions. One canonical pipeline; no duplicate active processing, cache, index or orchestration. Unfinished comparison work is deferred, not a dependency. Existing correctness/resource/security/SDD and Gate A/C obligations remain.
 
+**2026-12-07 operational AI scheduling refinement (maintainer direction; independent DOCS_ONLY acceptance required):** [ADR-0030 operational refinement](adr/0030-reuse-first-practical-delivery.md#operational-ai-scheduling-refinement). This supersedes only conflicting scheduling statements in earlier overlays. Prioritize an independently qualified optional AI vertical over non-blocking format expansion: reuse the already admitted practical routes, preserve the autonomous Basic profile, and complete the applicable scope, policy, provider, scale, lifecycle, portable-cache and actual host gates. P2/P3 work may be pulled forward only for this bounded operational outcome; the full eight-format P1.5 milestone and all CAP/AC and Gate A/B/C obligations remain unchanged; no unfulfilled gate is closed. Existing #167/#124/#67/#58/#59/#70/#78/#136/#137 own delivery; no second backlog or acceptance claim. Do not interrupt unrelated work or activate an unaccepted provider.
+
 | Priority | Deliverable and exit gate |
 |---|---|
 | P0.1 | Reconcile #155 review evidence; [minimum ownership design](prompts/OKS-06-P0-OWNERSHIP-DESIGN.md), independent DOCS_ONLY acceptance before code. |
@@ -28,7 +30,7 @@ Dependency-order plan. Consult merged PRs for completion state; listed outcomes 
 | P1.4 | Local assistant CLI through the same authoritative retrieval API, bounded evidence, existing Properties/status/project filters and offline operation. |
 | P1.5 | Standard-asset autonomous core packaging, zero-setup practical native-text installation across all eight formats per ADR-0028, realistic corpus and workflow measurements; real deployment separately authorized. |
 | Deferred | OCR scans/images and remaining ADR-0017 format families; preserve their independent quality, security and full-profile gates. |
-| P2 | After practical MVP: scoped lexical RAG/chat (#70), applicable policy/corpus (#78/#79/#136–138), independently admitted actual generation and host. |
+| P2 | Scoped lexical RAG/chat (#70), applicable policy/corpus (#78/#79/#136–138), independently admitted actual generation and host. Normally after practical MVP; the operational scheduling refinement above permits a bounded vertical on already admitted routes, without claiming P1.5 closure. |
 | P3 | Optional dense/hybrid/rerank/graph extensions, remaining format/cache/runtime/portability and portable artifacts; independent per-claim gates, one active dense generation. Scale and incremental correctness are prerequisites wherever required by the claimed vertical. |
 
 
