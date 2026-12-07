@@ -1,3 +1,4 @@
+import { running as isAlive } from './process-liveness-fixture';
 import { HostPlugin, TestElement, createChatFixtureServer } from './chat-host-fixture';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -324,15 +325,6 @@ test('05B B2: overlapping recheck/disable/unload and replacement reload never ov
     'time.sleep(30)',
   ].join('\n') + '\n');
   const cfg = { enabled:true, profile:'local-stdio' as const, interpreter:TEST_PYTHON, entry };
-  const isAlive = async (pid: number): Promise<boolean> => {
-    try {
-      const stat = await readFile('/proc/' + pid + '/stat','utf8');
-      return !['Z','X'].includes(stat.slice(stat.lastIndexOf(')')+2).trim().split(/\s+/)[0]!);
-    } catch (error) {
-      if (['ENOENT','ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
-      throw error;
-    }
-  };
   let watching = true, maxAlive = 0;
   let monitor = Promise.resolve();
   try {
@@ -357,12 +349,17 @@ test('05B B2: overlapping recheck/disable/unload and replacement reload never ov
     Object.assign(replacement,{app:f.plugin.app,manifest:f.plugin.manifest,saved:savedOptIn});
     await replacement.onload();
     f.layout();
+    // Advanced health and Standalone indexing have independent readiness barriers.
+    const standaloneStartup = (replacement as unknown as { initializing?: Promise<void> })
+      .initializing;
     await Promise.allSettled([...rechecks,disable]);
     await (replacement as unknown as {advancedStartup?:Promise<void>}).advancedStartup;
     assert.equal(replacement.advancedHealth.snapshot().status,'ready',
       JSON.stringify(replacement.advancedHealth.snapshot()));
     assert.equal(await isAlive(initial),false);
     assert.ok(replacement.advancedHealth.pid && replacement.advancedHealth.pid !== initial);
+    await standaloneStartup;
+    await replacement.standalone!.whenIdle();
     assert.equal(replacement.standalone!.status().status,'ready',
       JSON.stringify({engine:replacement.standalone!.status(),startup:replacement.standaloneError}));
     replacement.onunload();

@@ -1,5 +1,12 @@
 import { Agent, request, type ClientRequest } from 'node:http';
-import { remainingOperationMs, expireActiveDeadline, deadlineFailure } from './active-deadline';
+import {
+  remainingOperationMs,
+  expireActiveDeadline,
+  deadlineFailure,
+  bindActiveDeadline,
+} from './active-deadline';
+import { cloudHttpsSocket, dispatchCloudBody } from './cloud-https';
+import { hash } from '../standalone/contracts';
 import { parsePreference } from './config';
 import {
   isBearerToken,
@@ -47,7 +54,7 @@ const textBytes = (text: unknown, max: number): number => {
   return bytes;
 };
 
-type LoopbackPath = '/v1/rerank' | '/v1/chat/completions' | '/v1/embeddings';
+type ProviderPath = '/v1/rerank' | '/v1/chat/completions' | '/v1/embeddings';
 export function checkedCandidates(config: ProviderConfig, input: AuthorizedCandidates): string[] {
   if (
     !Array.isArray(input.passages) ||
@@ -68,18 +75,128 @@ export function checkedJsonBody(payload: unknown): Buffer {
   if (body.length > MAX_WIRE_BYTES) return fail('LIMIT_EXCEEDED');
   return body;
 }
-/** Internal transport: endpoint, credentials, wire and deadline bounds.
- * Role adapters must validate payloads and caller disclosure separately. */
-export class LoopbackJsonTransport {
+/** Metadata for the trusted host to check against its exact approved operation. */
+type CloudDispatchBinding = Readonly<{
+  origin: string;
+  path: ProviderPath;
+  bodySha256: string;
+  deadlineUnixMs: number;
+}>;
+/** The trusted caller supplies exact, already-admitted operation data, never
+ * executable authority callbacks. This is a transport binding, not a grant
+ * issuer. The future caller must own policy, consent, budget and revocation. */
+export class CloudDispatchAuthority {
+  readonly #binding: CloudDispatchBinding;
+  readonly #context: CallContext;
+  #revoked = false;
+
+  constructor(origin: string, path: ProviderPath, bodySha256: string, context: CallContext) {
+    this.#binding = Object.freeze({
+      origin,
+      path,
+      bodySha256,
+      deadlineUnixMs: context.deadlineUnixMs,
+    });
+    this.#context = context;
+    Object.freeze(this);
+  }
+
+  revoke(): void {
+    this.#revoked = true;
+  }
+
+  static allowsOrigin(authority: unknown, origin: string): authority is CloudDispatchAuthority {
+    return (
+      typeof authority === 'object' &&
+      authority !== null &&
+      #binding in authority &&
+      authority.#binding.origin === origin
+    );
+  }
+
+  // Non-virtual: no caller-supplied method, getter, thenable or Promise result.
+  static assertCurrent(
+    authority: CloudDispatchAuthority,
+    binding: CloudDispatchBinding,
+    context: CallContext,
+  ): undefined {
+    if (
+      !CloudDispatchAuthority.allowsOrigin(authority, binding.origin) ||
+      authority.#revoked ||
+      authority.#context !== context ||
+      authority.#binding.path !== binding.path ||
+      authority.#binding.bodySha256 !== binding.bodySha256 ||
+      authority.#binding.deadlineUnixMs !== binding.deadlineUnixMs
+    )
+      return fail('DISCLOSURE_DENIED');
+    return undefined;
+  }
+}
+type CloudDispatch = Readonly<{
+  allowedOrigin: string;
+  assertCurrent(): undefined;
+}>;
+function bindCloudDispatch(
+  cloud: CloudDispatchAuthority,
+  origin: string,
+  path: ProviderPath,
+  body: Buffer,
+  context: CallContext,
+): CloudDispatch {
+  const binding = Object.freeze({
+    origin,
+    path,
+    bodySha256: hash(body),
+    deadlineUnixMs: context.deadlineUnixMs,
+  });
+  return Object.freeze({
+    allowedOrigin: origin,
+    assertCurrent() {
+      remainingOperationMs(context);
+      try {
+        if (CloudDispatchAuthority.assertCurrent(cloud, binding, context) !== undefined)
+          return fail('DISCLOSURE_DENIED');
+        return undefined;
+      } finally {
+        // On both success and failure the existing operation owns terminal
+        // precedence, including synchronous expiry or cancellation mid-check.
+        remainingOperationMs(context);
+      }
+    },
+  });
+}
+function socketFor(origin: string, assertDispatch: () => undefined, cloud?: CloudDispatch) {
+  if (cloud) return cloudHttpsSocket(origin, cloud.allowedOrigin, assertDispatch);
+  const agent = new Agent({ keepAlive: false });
+  return { agent, request, dispose: () => agent.destroy() };
+}
+
+function transportConfig(value: ProviderConfig, cloud?: CloudDispatchAuthority): ProviderConfig {
+  const parsed = parsePreference(value);
+  if (parsed.state !== 'configured') return fail('CONFIG_INVALID');
+  if (parsed.transport === 'local') {
+    if (cloud) return fail('ENDPOINT_DENIED');
+    return pilotConfig(parsed);
+  }
+  if (!CloudDispatchAuthority.allowsOrigin(cloud, parsed.origin)) return fail('ENDPOINT_DENIED');
+  return parsed;
+}
+
+/** Shared internal wire owner. Cloud callers must be separately admitted by
+ * trusted host code, with budget reservation and a revocable operation signal.
+ * No production cloud caller is installed. */
+export abstract class BoundedJsonTransport {
   private busy = false;
-  async send(
+  protected async sendBounded(
     value: ProviderConfig,
-    path: LoopbackPath,
+    path: ProviderPath,
     payload: unknown,
     token: string,
     context: CallContext,
+    cloud?: CloudDispatchAuthority,
   ): Promise<unknown> {
-    const config = pilotConfig(value);
+    const config = transportConfig(value, cloud);
+    if (cloud) context = bindActiveDeadline(context, config.limits.timeoutMs);
     if (!['/v1/rerank', '/v1/chat/completions', '/v1/embeddings'].includes(path))
       return fail('ENDPOINT_DENIED');
     if (context.signal.aborted) remainingOperationMs(context);
@@ -92,7 +209,12 @@ export class LoopbackJsonTransport {
     this.busy = true;
     activeRequests.add(key);
     try {
-      return await this.post(config.origin, path, body, token, context, timeout);
+      const dispatch = cloud
+        ? bindCloudDispatch(cloud, config.origin, path, body, context)
+        : undefined;
+      const result = await this.post(config.origin, path, body, token, context, timeout, dispatch);
+      dispatch?.assertCurrent();
+      return result;
     } finally {
       this.busy = false;
       activeRequests.delete(key);
@@ -100,18 +222,25 @@ export class LoopbackJsonTransport {
   }
   private post(
     origin: string,
-    path: LoopbackPath,
+    path: ProviderPath,
     body: Buffer,
     token: string,
     context: CallContext,
     timeout: number,
+    cloud?: CloudDispatch,
   ): Promise<unknown> {
     const signal = context.signal;
     const responseLimit = path === '/v1/embeddings' ? 1024 * 1024 : MAX_RESPONSE_BYTES;
     return new Promise((resolve, reject) => {
       // Explicit agent; never use environment proxy/global agent or follow redirects.
-      const agent = new Agent({ keepAlive: false });
       let settled = false;
+      const assertDispatch = (): undefined => {
+        if (settled) fail('CANCELLED');
+        if (cloud) cloud.assertCurrent();
+        else remainingOperationMs(context);
+        return undefined;
+      };
+      const socket = socketFor(origin, assertDispatch, cloud);
       let req: ClientRequest | undefined;
       const finish = (error: ProviderFailure | null, result?: unknown): void => {
         if (settled) return;
@@ -119,7 +248,7 @@ export class LoopbackJsonTransport {
         clearTimeout(timer);
         signal.removeEventListener('abort', cancel);
         req?.destroy();
-        agent.destroy();
+        socket.dispose();
         const failure = deadlineFailure(context, error ?? undefined);
         if (failure) reject(failure);
         else resolve(result);
@@ -135,15 +264,15 @@ export class LoopbackJsonTransport {
         return;
       }
       try {
-        remainingOperationMs(context);
-        req = request(
+        assertDispatch();
+        req = socket.request(
           new URL(path, origin),
           {
             method: 'POST',
-            agent,
+            agent: socket.agent,
             maxHeaderSize: 8192,
             headers: {
-              authorization: 'Bearer ' + token,
+              ...(cloud ? {} : { authorization: 'Bearer ' + token }),
               'content-type': 'application/json',
               accept: 'application/json',
               'content-length': String(body.length),
@@ -204,11 +333,33 @@ export class LoopbackJsonTransport {
             });
           },
         );
-        req.on('error', () => finish(new ProviderFailure('NETWORK')));
-        req.end(body);
+        req.on('error', (error: NodeJS.ErrnoException) =>
+          finish(
+            error instanceof ProviderFailure
+              ? error
+              : new ProviderFailure(
+                  cloud && error.code === 'ENDPOINT_DENIED' ? 'ENDPOINT_DENIED' : 'NETWORK',
+                ),
+          ),
+        );
+        if (cloud) dispatchCloudBody(req, token, body, assertDispatch, finish);
+        else req.end(body);
       } catch (error) {
         finish(error instanceof ProviderFailure ? error : new ProviderFailure('NETWORK'));
       }
     });
+  }
+}
+
+/** Existing public internal pilot adapter; never admits a cloud endpoint. */
+export class LoopbackJsonTransport extends BoundedJsonTransport {
+  async send(
+    value: ProviderConfig,
+    path: ProviderPath,
+    payload: unknown,
+    token: string,
+    context: CallContext,
+  ): Promise<unknown> {
+    return this.sendBounded(pilotConfig(value), path, payload, token, context);
   }
 }

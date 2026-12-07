@@ -8,6 +8,7 @@ import {
   type AdvancedConfig,
 } from '../plugin/src/advanced/health';
 import { defaultSettings, parseSettings } from '../plugin/src/search/settings';
+import { running } from './process-liveness-fixture';
 
 const good: AdvancedConfig = {
   enabled: true,
@@ -167,24 +168,6 @@ test('SIGTERM-resistant process gets group KILL on stop; unexpected exit invalid
   );
 });
 
-// Whole-group assertions distinguish living children from Linux zombies
-// awaiting an unrelated init reaper; no surviving runnable descendant is accepted.
-async function running(pid: number): Promise<boolean> {
-  try {
-    const raw = await readFile('/proc/' + pid + '/stat', 'utf8');
-    const state = raw
-      .slice(raw.lastIndexOf(')') + 2)
-      .trim()
-      .split(/\s+/)[0];
-    return state !== 'Z' && state !== 'X';
-  } catch (error) {
-    // Linux procfs may return ESRCH after opening stat if the process exits
-    // before the read. Both ESRCH and ENOENT prove this PID is absent.
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ESRCH') return false;
-    throw error;
-  }
-}
 async function until(assertion: () => Promise<boolean>, timeout = 1500): Promise<void> {
   const limit = Date.now() + timeout;
   while (!(await assertion())) {
