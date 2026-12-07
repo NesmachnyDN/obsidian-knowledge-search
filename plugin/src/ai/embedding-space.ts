@@ -37,7 +37,7 @@ export function embeddingSpaceId(config: ProviderConfig, space: EmbeddingSpace):
     JSON.stringify(['oks-api-embedding-v1', parsed.origin, validateEmbeddingSpace(parsed, space)]),
   );
 }
-export function checkedVector(value: unknown, space: EmbeddingSpace): number[] {
+export function checkedVector(value: unknown, space: Pick<EmbeddingSpace, 'dimension'>): number[] {
   if (
     !Array.isArray(value) ||
     value.length !== space.dimension ||
