@@ -14,8 +14,13 @@ import {
   pinnedCloudAddress,
   publicCloudAddress,
 } from '../plugin/src/ai/cloud-https';
-import { BoundedJsonTransport, LoopbackJsonTransport } from '../plugin/src/ai/loopback-json';
-import { ProviderFailure, type ProviderConfig } from '../plugin/src/ai/contracts';
+import {
+  BoundedJsonTransport,
+  CloudDispatchAuthority,
+  LoopbackJsonTransport,
+} from '../plugin/src/ai/loopback-json';
+import { bindActiveDeadline } from '../plugin/src/ai/active-deadline';
+import { ProviderFailure, type CallContext, type ProviderConfig } from '../plugin/src/ai/contracts';
 
 const origin = 'https://embedding.example';
 const config: ProviderConfig = {
@@ -39,26 +44,27 @@ type Binding = {
   deadlineUnixMs: number;
 };
 type Policy = NonNullable<Parameters<BoundedJsonTransport['sendBounded']>[5]>;
-const policy: Policy = {
-  allowedOrigin: origin,
-  assertCurrent() {
-    return undefined;
-  },
-};
+const bodyHash = createHash('sha256').update('{"input":["synthetic"]}').digest('hex');
+const policy = (context: CallContext, allowedOrigin = origin): Policy =>
+  new CloudDispatchAuthority(allowedOrigin, '/v1/embeddings', bodyHash, context);
 class TestTransport extends BoundedJsonTransport {
-  run(
+  async run(
     value = config,
-    gate: typeof policy | null = policy,
+    gate: ((context: CallContext) => Policy) | null = policy,
     signal = new AbortController().signal,
     bearer = token,
   ) {
+    const context = bindActiveDeadline(
+      { signal, deadlineUnixMs: Date.now() + value.limits.timeoutMs },
+      value.limits.timeoutMs,
+    );
     return this.sendBounded(
       value,
       '/v1/embeddings',
       { input: ['synthetic'] },
       bearer,
-      { signal, deadlineUnixMs: Date.now() + value.limits.timeoutMs },
-      gate ?? undefined,
+      context,
+      gate?.(context),
     );
   }
 }
@@ -239,11 +245,10 @@ test('shared HTTPS transport enforces origin, TLS, DNS and redirect boundaries',
     message: 'ENDPOINT_DENIED',
   });
   await assert.rejects(
-    transport.run(config, {
-      ...policy,
-      assertCurrent() {
-        throw new ProviderFailure('DISCLOSURE_DENIED');
-      },
+    transport.run(config, (context) => {
+      const authority = policy(context);
+      authority.revoke();
+      return authority;
     }),
     { message: 'DISCLOSURE_DENIED' },
   );
@@ -265,7 +270,7 @@ test('shared HTTPS transport enforces origin, TLS, DNS and redirect boundaries',
   fixture.settings.trust = true;
   const wrong = 'https://wrong.example';
   await assert.rejects(
-    transport.run({ ...config, origin: wrong }, { ...policy, allowedOrigin: wrong }),
+    transport.run({ ...config, origin: wrong }, (context) => policy(context, wrong)),
     { message: 'NETWORK' },
   );
   assert.equal(fixture.calls(), 1);
@@ -315,26 +320,27 @@ test('cloud transport binds exact wire bytes and rejects revoked results and mis
     message: 'ENDPOINT_DENIED',
   });
   assert.equal(fixture.calls(), 0);
-  let current = true;
+  let authority!: Policy;
   const bindings: Binding[] = [];
+  const original = CloudDispatchAuthority.assertCurrent;
+  t.mock.method(CloudDispatchAuthority, 'assertCurrent', (...args: Parameters<typeof original>) => {
+    bindings.push(args[1]);
+    return original(...args);
+  });
   fixture.respond((res) => {
-    current = false;
+    authority.revoke();
     res.setHeader('content-type', 'application/json');
     res.end('{"ok":true}');
   });
   await assert.rejects(
-    transport.run(config, {
-      allowedOrigin: origin,
-      assertCurrent(binding) {
-        bindings.push(binding);
-        if (!current) throw new ProviderFailure('DISCLOSURE_DENIED');
-        return undefined;
-      },
-    }),
+    transport.run(config, (context) => (authority = policy(context))),
     { message: 'DISCLOSURE_DENIED' },
   );
   assert.equal(bindings.length, 4);
-  for (const binding of bindings) assert.deepEqual(binding, bindings[0]);
+  for (const binding of bindings) {
+    assert.equal(binding, bindings[0]);
+    assert.ok(Object.isFrozen(binding));
+  }
   assert.equal(bindings[0]?.origin, origin);
   assert.equal(bindings[0]?.path, '/v1/embeddings');
   assert.equal(
@@ -360,24 +366,14 @@ test('expired, cancelled or revoked cloud operations never release HTTP bytes at
   for (const boundary of ['beforeDnsReply', 'afterIdentity'] as const) {
     for (const reason of ['TIMEOUT', 'CANCELLED', 'DISCLOSURE_DENIED'] as const) {
       const controller = new AbortController();
-      let current = true;
+      let authority!: Policy;
       fixture.settings[boundary] = () => {
         if (reason === 'TIMEOUT') offset = config.limits.timeoutMs + 1;
         else if (reason === 'CANCELLED') controller.abort();
-        else current = false;
+        else authority.revoke();
       };
       await assert.rejects(
-        transport.run(
-          config,
-          {
-            ...policy,
-            assertCurrent() {
-              if (!current) throw new ProviderFailure('DISCLOSURE_DENIED');
-              return undefined;
-            },
-          },
-          controller.signal,
-        ),
+        transport.run(config, (context) => (authority = policy(context)), controller.signal),
         { message: reason },
       );
       offset = 0;
@@ -393,19 +389,34 @@ test('expired, cancelled or revoked cloud operations never release HTTP bytes at
   assert.ok(fixture.bytes() > 0);
 });
 
-test('cloud dispatch requires synchronous undefined at every assertion boundary', async (t) => {
+test('cloud dispatch rejects executable structural authorities without invoking them', async (t) => {
   const fixture = await tlsFixture(t);
   const transport = new TestTransport();
-  type Assertion = typeof policy.assertCurrent;
+  type Assertion = typeof CloudDispatchAuthority.assertCurrent;
   const asyncAssignable: (() => Promise<void>) extends Assertion ? true : false = false;
   const voidAssignable: (() => void) extends Assertion ? true : false = false;
-  assert.equal(asyncAssignable, false);
   const socketAsync: (() => Promise<void>) extends Parameters<typeof cloudHttpsSocket>[2]
     ? true
     : false = false;
+  const structuralAssignable: {
+    allowedOrigin: string;
+    assertCurrent: () => undefined;
+  } extends Policy
+    ? true
+    : false = false;
+  assert.equal(asyncAssignable, false);
   assert.equal(voidAssignable, false);
   assert.equal(socketAsync, false);
-  let thenAccesses = 0;
+  assert.equal(structuralAssignable, false);
+  let calls = 0,
+    thenAccesses = 0,
+    speciesAccesses = 0;
+  class BadSpecies extends Promise<never> {
+    static get [Symbol.species](): PromiseConstructor {
+      speciesAccesses++;
+      throw new Error('synthetic species');
+    }
+  }
   const thenable = (throwOnRead: boolean) =>
     new Proxy(
       {},
@@ -428,32 +439,156 @@ test('cloud dispatch requires synchronous undefined at every assertion boundary'
     () => ({}),
     () => true,
     () => null,
+    () => new BadSpecies((_resolve, reject) => reject(new Error('synthetic rejection'))),
   ];
-  // Initial admission, completed DNS, authenticated TLS, result publication.
+  // Every formerly accepted callback shape, including ones designed to become
+  // invalid only at DNS, TLS or publication, now fails nominal admission.
   for (const boundary of [1, 2, 3, 4]) {
     for (const makeResult of invalid) {
-      let checks = 0;
-      const before = fixture.calls();
-      const bytes = fixture.bytes();
-      const gate = {
-        ...policy,
-        assertCurrent: (() => (++checks === boundary ? makeResult() : undefined)) as Assertion,
+      const forged = {
+        allowedOrigin: origin,
+        assertCurrent: () => (++calls === boundary ? makeResult() : undefined),
       };
-      await assert.rejects(transport.run(config, gate), {
-        message: 'DISCLOSURE_DENIED',
-      });
+      await assert.rejects(
+        transport.run(config, () => forged as unknown as Policy),
+        { message: 'ENDPOINT_DENIED' },
+      );
+      assert.equal(calls, 0);
+      assert.equal(fixture.calls(), 0);
+      assert.equal(fixture.bytes(), 0);
+    }
+  }
+  assert.equal(thenAccesses, 0);
+  assert.equal(speciesAccesses, 0);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(await transport.run(), { ok: true });
+});
+
+test('cloud authority is nominal, exact and non-virtual', async (t) => {
+  const fixture = await tlsFixture(t);
+  const transport = new TestTransport();
+  const invalid: ((context: CallContext) => Policy)[] = [
+    (context) => new CloudDispatchAuthority(origin, '/v1/rerank', bodyHash, context),
+    (context) => new CloudDispatchAuthority(origin, '/v1/embeddings', '0'.repeat(64), context),
+    (context) => policy({ ...context }),
+  ];
+  for (const gate of invalid)
+    await assert.rejects(transport.run(config, gate), { message: 'DISCLOSURE_DENIED' });
+  await assert.rejects(
+    transport.run(config, (context) => new Proxy(policy(context), {})),
+    { message: 'ENDPOINT_DENIED' },
+  );
+  let calls = 0;
+  class UnexpectedAuthority extends CloudDispatchAuthority {
+    assertCurrent() {
+      calls++;
+      return Promise.reject(new Error('must never be invoked'));
+    }
+  }
+  assert.equal(fixture.bytes(), 0);
+  assert.deepEqual(
+    await transport.run(
+      config,
+      (context) => new UnexpectedAuthority(origin, '/v1/embeddings', bodyHash, context),
+    ),
+    { ok: true },
+  );
+  assert.equal(calls, 0);
+  assert.equal(fixture.calls(), 1);
+});
+
+type TerminalScenario = 'CANCELLED' | 'TIMEOUT' | 'cancel-then-expire' | 'expire-then-cancel';
+function triggerTerminal(
+  scenario: TerminalScenario,
+  controller: AbortController,
+  expire: () => void,
+): void {
+  if (scenario === 'CANCELLED' || scenario === 'cancel-then-expire') {
+    controller.abort();
+    if (scenario === 'cancel-then-expire') expire();
+    return;
+  }
+  expire();
+  if (scenario === 'expire-then-cancel') controller.abort();
+}
+
+test('first terminal cause wins across all dispatch assertions on return and throw', async (t) => {
+  const fixture = await tlsFixture(t);
+  const transport = new TestTransport();
+  const original = CloudDispatchAuthority.assertCurrent;
+  const wall = Date.now.bind(Date);
+  let offset = 0;
+  t.mock.method(Date, 'now', () => wall() + offset);
+  const scenarios: TerminalScenario[] = [
+    'CANCELLED',
+    'TIMEOUT',
+    'cancel-then-expire',
+    'expire-then-cancel',
+  ];
+  for (const boundary of [1, 2, 3, 4]) {
+    for (const scenario of scenarios) {
+      for (const outcome of ['return', 'throw', 'invalid-return'] as const) {
+        const controller = new AbortController();
+        const before = fixture.calls(),
+          bytes = fixture.bytes();
+        let checks = 0;
+        const reason =
+          scenario === 'CANCELLED' || scenario === 'cancel-then-expire' ? 'CANCELLED' : 'TIMEOUT';
+        const mock = t.mock.method(
+          CloudDispatchAuthority,
+          'assertCurrent',
+          (...args: Parameters<typeof original>) => {
+            if (++checks === boundary) {
+              triggerTerminal(scenario, controller, () => {
+                offset = config.limits.timeoutMs + 1;
+              });
+              if (outcome === 'throw') args[0].revoke();
+              if (outcome === 'invalid-return') return true as unknown as undefined;
+            }
+            return original(...args);
+          },
+        );
+        try {
+          await assert.rejects(transport.run(config, policy, controller.signal), {
+            message: reason,
+          });
+          assert.equal(checks, boundary);
+          assert.equal(fixture.calls(), before + (boundary === 4 ? 1 : 0));
+          if (boundary < 4) assert.equal(fixture.bytes(), bytes);
+          else assert.ok(fixture.bytes() > bytes);
+        } finally {
+          mock.mock.restore();
+          offset = 0;
+        }
+      }
+    }
+  }
+  assert.deepEqual(await transport.run(), { ok: true });
+});
+
+test('unexpected internal synchronous return denies without dispatch or publication', async (t) => {
+  const fixture = await tlsFixture(t);
+  const transport = new TestTransport();
+  const original = CloudDispatchAuthority.assertCurrent;
+  for (const boundary of [1, 2, 3, 4]) {
+    let checks = 0;
+    const before = fixture.calls(),
+      bytes = fixture.bytes();
+    const mock = t.mock.method(
+      CloudDispatchAuthority,
+      'assertCurrent',
+      (...args: Parameters<typeof original>) =>
+        ++checks === boundary ? (true as unknown as undefined) : original(...args),
+    );
+    try {
+      await assert.rejects(transport.run(), { message: 'DISCLOSURE_DENIED' });
       assert.equal(checks, boundary);
       assert.equal(fixture.calls(), before + (boundary === 4 ? 1 : 0));
       if (boundary < 4) assert.equal(fixture.bytes(), bytes);
       else assert.ok(fixture.bytes() > bytes);
+    } finally {
+      mock.mock.restore();
     }
   }
-  assert.equal(thenAccesses, 0);
-  assert.equal(fixture.calls(), invalid.length);
-  const dispatchedBytes = fixture.bytes();
-  // Rejection handlers must have run and the operation slot must be reusable.
-  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.deepEqual(await transport.run(), { ok: true });
-  assert.equal(fixture.calls(), invalid.length + 1);
-  assert.equal(dispatchedBytes, (fixture.bytes() - dispatchedBytes) * invalid.length);
 });

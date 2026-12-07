@@ -1,5 +1,4 @@
 import { Agent, request, type ClientRequest } from 'node:http';
-import { types } from 'node:util';
 import {
   remainingOperationMs,
   expireActiveDeadline,
@@ -83,16 +82,62 @@ type CloudDispatchBinding = Readonly<{
   bodySha256: string;
   deadlineUnixMs: number;
 }>;
-type CloudSocketPolicy = Readonly<{
-  allowedOrigin: string;
-  assertCurrent(binding: CloudDispatchBinding): undefined;
-}>;
+/** The trusted caller supplies exact, already-admitted operation data, never
+ * executable authority callbacks. This is a transport binding, not a grant
+ * issuer. The future caller must own policy, consent, budget and revocation. */
+export class CloudDispatchAuthority {
+  readonly #binding: CloudDispatchBinding;
+  readonly #context: CallContext;
+  #revoked = false;
+
+  constructor(origin: string, path: ProviderPath, bodySha256: string, context: CallContext) {
+    this.#binding = Object.freeze({
+      origin,
+      path,
+      bodySha256,
+      deadlineUnixMs: context.deadlineUnixMs,
+    });
+    this.#context = context;
+    Object.freeze(this);
+  }
+
+  revoke(): void {
+    this.#revoked = true;
+  }
+
+  static allowsOrigin(authority: unknown, origin: string): authority is CloudDispatchAuthority {
+    return (
+      typeof authority === 'object' &&
+      authority !== null &&
+      #binding in authority &&
+      authority.#binding.origin === origin
+    );
+  }
+
+  // Non-virtual: no caller-supplied method, getter, thenable or Promise result.
+  static assertCurrent(
+    authority: CloudDispatchAuthority,
+    binding: CloudDispatchBinding,
+    context: CallContext,
+  ): undefined {
+    if (
+      !CloudDispatchAuthority.allowsOrigin(authority, binding.origin) ||
+      authority.#revoked ||
+      authority.#context !== context ||
+      authority.#binding.path !== binding.path ||
+      authority.#binding.bodySha256 !== binding.bodySha256 ||
+      authority.#binding.deadlineUnixMs !== binding.deadlineUnixMs
+    )
+      return fail('DISCLOSURE_DENIED');
+    return undefined;
+  }
+}
 type CloudDispatch = Readonly<{
   allowedOrigin: string;
   assertCurrent(): undefined;
 }>;
 function bindCloudDispatch(
-  cloud: CloudSocketPolicy,
+  cloud: CloudDispatchAuthority,
   origin: string,
   path: ProviderPath,
   body: Buffer,
@@ -104,22 +149,18 @@ function bindCloudDispatch(
     bodySha256: hash(body),
     deadlineUnixMs: context.deadlineUnixMs,
   });
-  const assertion = cloud.assertCurrent.bind(cloud);
   return Object.freeze({
     allowedOrigin: origin,
     assertCurrent() {
+      remainingOperationMs(context);
       try {
-        const result: unknown = assertion(binding);
-        if (result !== undefined) {
-          // Observe native rejection without awaiting authorization or invoking
-          // arbitrary thenable code. No unexpected result can grant dispatch.
-          if (types.isPromise(result))
-            Promise.prototype.then.call(result, undefined, () => undefined);
+        if (CloudDispatchAuthority.assertCurrent(cloud, binding, context) !== undefined)
           return fail('DISCLOSURE_DENIED');
-        }
         return undefined;
-      } catch (error) {
-        throw error instanceof ProviderFailure ? error : new ProviderFailure('DISCLOSURE_DENIED');
+      } finally {
+        // On both success and failure the existing operation owns terminal
+        // precedence, including synchronous expiry or cancellation mid-check.
+        remainingOperationMs(context);
       }
     },
   });
@@ -130,15 +171,14 @@ function socketFor(origin: string, assertDispatch: () => undefined, cloud?: Clou
   return { agent, request, dispose: () => agent.destroy() };
 }
 
-function transportConfig(value: ProviderConfig, cloud?: CloudSocketPolicy): ProviderConfig {
+function transportConfig(value: ProviderConfig, cloud?: CloudDispatchAuthority): ProviderConfig {
   const parsed = parsePreference(value);
   if (parsed.state !== 'configured') return fail('CONFIG_INVALID');
   if (parsed.transport === 'local') {
     if (cloud) return fail('ENDPOINT_DENIED');
     return pilotConfig(parsed);
   }
-  if (!cloud || parsed.origin !== cloud.allowedOrigin || typeof cloud.assertCurrent !== 'function')
-    return fail('ENDPOINT_DENIED');
+  if (!CloudDispatchAuthority.allowsOrigin(cloud, parsed.origin)) return fail('ENDPOINT_DENIED');
   return parsed;
 }
 
@@ -153,7 +193,7 @@ export abstract class BoundedJsonTransport {
     payload: unknown,
     token: string,
     context: CallContext,
-    cloud?: CloudSocketPolicy,
+    cloud?: CloudDispatchAuthority,
   ): Promise<unknown> {
     const config = transportConfig(value, cloud);
     if (cloud) context = bindActiveDeadline(context, config.limits.timeoutMs);
@@ -173,10 +213,7 @@ export abstract class BoundedJsonTransport {
         ? bindCloudDispatch(cloud, config.origin, path, body, context)
         : undefined;
       const result = await this.post(config.origin, path, body, token, context, timeout, dispatch);
-      if (dispatch) {
-        dispatch.assertCurrent();
-        remainingOperationMs(context);
-      }
+      dispatch?.assertCurrent();
       return result;
     } finally {
       this.busy = false;
@@ -199,9 +236,8 @@ export abstract class BoundedJsonTransport {
       let settled = false;
       const assertDispatch = (): undefined => {
         if (settled) fail('CANCELLED');
-        remainingOperationMs(context);
-        cloud?.assertCurrent();
-        remainingOperationMs(context);
+        if (cloud) cloud.assertCurrent();
+        else remainingOperationMs(context);
         return undefined;
       };
       const socket = socketFor(origin, assertDispatch, cloud);
