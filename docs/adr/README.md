@@ -43,3 +43,5 @@ Use states Proposed, Accepted, Superseded or Rejected. Do not mark an experiment
 - [ADR-0028 — Zero-setup practical search and configurable AI](0028-zero-setup-practical-search.md) — Owner-confirmed 2026-12-06 target refinement; standard-asset packaging and bundled practical native-text routes before optional model/provider portability; independent DOCS_ONLY acceptance required.
 
 - [ADR-0029 — Versioned text encoding and compatibility](0029-versioned-text-encoding.md) — Proposed TXT/CSV encoding-policy reconciliation, strict bundled default, explicit legacy declaration and staged compatibility; independent DOCS_ONLY acceptance required.
+
+- [ADR-0030 — Reuse-first practical MVP delivery](0030-reuse-first-practical-delivery.md) — Maintainer-authorized product-first sequencing and single-pipeline reuse; direct qualification instead of routine comparative research. Independent DOCS_ONLY acceptance required.

@@ -14,6 +14,8 @@ Dependency-order plan. Consult merged PRs for completion state; listed outcomes 
 
 **2026-12-06 zero-setup practical MVP overlay (ADR-0028):** [Decision](adr/0028-zero-setup-practical-search.md). Within P1.5 and existing 06F.1/06G.1, deliver standard-asset autonomous core packaging, then benchmark and deliver bundled practical native-text parsers, then clean-install and operational qualification. No mandatory external runtime or provider; optional heavy OCR and full-profile gates preserved. After practical MVP, extend model/provider-independent adapters and plan legacy BGE migration/retirement within existing P2/P3 and #66/#57/#58/#70; retain per-role gates. Reconcile this DOCS_ONLY decision before implementation. No renumbering or closure of historical slices.
 
+**2026-12-07 reuse-first practical delivery overlay (ADR-0030):** [Decision and reuse inventory](adr/0030-reuse-first-practical-delivery.md). Complete TXT/CSV worker/host integration using #269 methods, then DOCX/XLSX/PPTX with shared Office helpers, ArchiMate, native-text PDF, and cumulative clean-install/operational qualification. Directly qualify selected adapters against existing frozen judgments; comparative research only for unresolved decisions. One canonical pipeline; no duplicate active processing, cache, index or orchestration. Unfinished comparison work is deferred, not a dependency. Existing correctness/resource/security/SDD and Gate A/C obligations remain.
+
 | Priority | Deliverable and exit gate |
 |---|---|
 | P0.1 | Reconcile #155 review evidence; [minimum ownership design](prompts/OKS-06-P0-OWNERSHIP-DESIGN.md), independent DOCS_ONLY acceptance before code. |
