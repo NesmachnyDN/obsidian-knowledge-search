@@ -23,7 +23,12 @@ schemaVersion 1, budgetId, epoch, currency, lastReservedAt (UTC Unix
 milliseconds), approved caps and jointly valid daily/monthly usage. Exact
 cap matching prevents a stale owner from applying different caps; no cap
 change API here. Persisted usage must fit both fixed caps even before rollover.
-First day of a month must have equal day/month usage. Provisioning is not
+The initial provisioned record has zero daily and monthly usage; no imported
+historical usage is admitted. Every committed reservation leaves positive
+current-day requests; a nonzero month with zero day is invalid. Earlier
+monthly usage for each counter must fit the fixed daily cap times the
+number of elapsed earlier UTC days, using exact arithmetic (including
+equal day/month usage on the first day). Provisioning is not
 implemented here; missing/corrupt/foreign state denies, never starts at
 zero. Fixture initialization is synthetic only. Trusted local storage and
 clock are required; adversarial same-UID rollback, backup restoration or
@@ -39,7 +44,8 @@ only after successful durable commit and current lock/path verification.
 Lock contention, storage, corrupt-state or uncertain commit failure deny;
 never restore an old snapshot or refund. A later attempt reads the actual
 CURRENT, not a cached value. Orphan staging files are not recovery authority;
-bounded validated private orphan cleanup may occur under the same lock.
+bounded validated private orphan cleanup may occur under the same lock,
+only for the exact lowercase UUIDv4 format emitted by atomicFile.
 Unknown, unsafe or excessive directory entries deny.
 
 Acceptance: persisted cumulative quotas across owner recreation and

@@ -3,9 +3,9 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { withPrivateDerivedDirectory } from '../advanced/private-directory';
 import { PrivateKernelLock } from '../advanced/private-kernel-lock';
 import { canonical } from '../advanced/protocol';
-import { isAdvancedStageName, parseCanonical, strictFile } from '../advanced/storage';
+import { parseCanonical, strictFile } from '../advanced/storage';
 import { isDigest, isRecord } from '../standalone/source-contracts';
-import { atomicFile } from '../standalone/generation-storage-primitives';
+import { atomicFile, isAtomicFileStageName } from '../standalone/generation-storage-primitives';
 import {
   reserveBudget,
   snapshotBudgetDemand,
@@ -48,6 +48,17 @@ function utcDate(value: unknown): string {
   return new Date(value).toISOString().slice(0, 10);
 }
 
+function validateCalendarUsage(day: string, usage: BudgetWindows, limits: BudgetWindows): void {
+  // Provisioned zero state has no historical debits. Once a reservation is
+  // committed, its UTC day contains at least that reservation.
+  if (usage.day.requests === 0 && usage.month.requests !== 0) return unavailable();
+  const elapsedDays = BigInt(Number(day.slice(8, 10)) - 1);
+  for (const key of ['requests', 'tokens', 'costMicros'] as const) {
+    const earlier = BigInt(usage.month[key]) - BigInt(usage.day[key]);
+    if (earlier > elapsedDays * BigInt(limits.day[key])) return unavailable();
+  }
+}
+
 function decodeState(bytes: Buffer, identity: BudgetIdentity, limits: BudgetWindows): BudgetState {
   try {
     const value = parseCanonical(bytes);
@@ -62,8 +73,7 @@ function decodeState(bytes: Buffer, identity: BudgetIdentity, limits: BudgetWind
       return unavailable();
     const day = utcDate(value.lastReservedAt);
     const usage = snapshotBudgetUsage(value.usage, limits);
-    if (day.endsWith('-01') && canonical(usage.day) !== canonical(usage.month))
-      return unavailable();
+    validateCalendarUsage(day, usage, limits);
     const state: BudgetState = {
       ...identity,
       schemaVersion: 1,
@@ -97,7 +107,7 @@ async function cleanStages(dir: string, uid: number): Promise<void> {
   for await (const entry of await opendir(dir)) {
     if (++count > MAX_ENTRIES) return unavailable();
     if (entry.name === CURRENT || entry.name === LOCK) continue;
-    if (!isAdvancedStageName(entry.name)) return unavailable();
+    if (!isAtomicFileStageName(entry.name)) return unavailable();
     const path = join(dir, entry.name);
     const info = await lstat(path);
     if (!info.isFile() || info.nlink !== 1 || info.uid !== uid || (info.mode & 0o077) !== 0)

@@ -79,6 +79,18 @@ export async function readBounded(path: string, max: number): Promise<Buffer | n
   }
 }
 
+const atomicStagePrefix = '.stage-';
+
+/** Only names emitted by atomicFile's lowercase UUIDv4 generator. */
+export function isAtomicFileStageName(name: string): boolean {
+  return (
+    name.startsWith(atomicStagePrefix) &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+      name.slice(atomicStagePrefix.length),
+    )
+  );
+}
+
 /** Stage private bytes, atomically rename, then synchronize directory durability. */
 export async function atomicFile(
   dir: string,
@@ -87,7 +99,7 @@ export async function atomicFile(
   beforeRename?: () => void,
   afterRename?: () => void,
 ): Promise<void> {
-  const stage = join(dir, '.stage-' + randomUUID());
+  const stage = join(dir, atomicStagePrefix + randomUUID());
   const fd = await open(
     stage,
     constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,

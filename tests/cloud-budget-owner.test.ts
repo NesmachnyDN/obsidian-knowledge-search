@@ -41,7 +41,7 @@ const identity = {
   epoch: 'b'.repeat(64),
   currency: 'USD',
 };
-const stageName = '.stage-00000000-0000-0000-0000-000000000000';
+const stageName = '.stage-00000000-0000-4000-8000-000000000000';
 const time = Date.UTC(2026, 0, 15, 23, 59);
 
 function deny(p: Promise<unknown>, code: string) {
@@ -181,6 +181,57 @@ test('missing, corrupt and foreign state never initialize or roll over to zero',
   }
 });
 
+test('persisted usage must fit the last reservation day and elapsed daily capacity', async (t) => {
+  const prior = Date.UTC(2026, 1, 2);
+  let now = prior;
+  t.mock.method(Date, 'now', () => now);
+  const f = await fixture(t, {
+    day: count(2, 10, 4),
+    month: count(20, 100, 40),
+  });
+  const owner = new CloudBudgetOwner(f.config);
+  const invalid = [
+    { day: count(0, 0, 0), month: count(1, 5, 2) },
+    { day: count(1, 5, 2), month: count(4, 8, 3) },
+    { day: count(1, 5, 2), month: count(2, 16, 3) },
+    { day: count(1, 5, 2), month: count(2, 10, 7) },
+  ];
+  for (const usage of invalid) {
+    await f.seed({ ...f.state, lastReservedAt: prior, usage });
+    const bytes = await readFile(f.current);
+    for (const next of [prior, Date.UTC(2026, 1, 3), Date.UTC(2026, 2, 1)]) {
+      now = next;
+      await deny(owner.reserve(demand()), 'NOT_READY');
+      assert.deepEqual(await readFile(f.current), bytes);
+    }
+  }
+  now = prior;
+  await f.seed({ ...f.state, lastReservedAt: prior, usage: empty() });
+  assert.deepEqual((await owner.reserve(demand())).next, both(count(1, 5, 2)));
+  await f.seed({
+    ...f.state,
+    lastReservedAt: prior,
+    usage: { day: count(1, 5, 2), month: count(3, 15, 6) },
+  });
+  assert.deepEqual((await owner.reserve(demand())).next, {
+    day: count(2, 10, 4),
+    month: count(4, 20, 8),
+  });
+});
+
+test('elapsed-day capacity uses exact arithmetic for large safe integer caps', async (t) => {
+  const now = Date.UTC(2026, 1, 28);
+  t.mock.method(Date, 'now', () => now);
+  const maximum = Number.MAX_SAFE_INTEGER;
+  const f = await fixture(t, both(count(maximum, maximum, maximum)));
+  await f.seed({
+    ...f.state,
+    usage: { day: count(1, 1, 0), month: count(2, maximum - 5, maximum - 2) },
+  });
+  const result = await new CloudBudgetOwner(f.config).reserve(demand());
+  assert.deepEqual(result.next.month, count(3, maximum, maximum));
+});
+
 test('crashed stage never overrides current; uncertain visible commit remains charged', async (t) => {
   const f = await fixture(t);
   await f.seed();
@@ -243,6 +294,19 @@ test('unknown or unsafe stage entries deny without mutation', async (t) => {
   const bytes = await readFile(f.current);
   await deny(owner.reserve(demand()), 'NOT_READY');
   await unlink(unknown);
+  for (const name of [
+    '.stage-' + '-'.repeat(36),
+    '.stage-' + '0'.repeat(36),
+    '.stage-00000000-0000-0000-8000-000000000000',
+    '.stage-00000000-0000-4000-0000-000000000000',
+  ]) {
+    const malformed = join(f.directory, name);
+    await writeFile(malformed, 'unknown', { mode: 0o600 });
+    await deny(owner.reserve(demand()), 'NOT_READY');
+    assert.equal(await readFile(malformed, 'utf8'), 'unknown');
+    assert.deepEqual(await readFile(f.current), bytes);
+    await unlink(malformed);
+  }
   const target = join(f.protectedRoot, 'untouched');
   await writeFile(target, 'synthetic', { mode: 0o600 });
   await symlink(target, join(f.directory, stageName));
