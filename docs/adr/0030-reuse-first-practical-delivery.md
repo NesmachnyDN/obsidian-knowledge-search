@@ -37,6 +37,63 @@ Deliver within P1.5 (no renumbering):
 2. Office native text: reuse existing OOXML traversal/contracts, shared archive/XML facilities, deliver DOCX/XLSX/PPTX verticals individually; confirm real content-only search, authentic locations, safe rejection and explicit unsupported images/structures.
 3. ArchiMate: reuse XML/model traversal and explicit native IDs/relations.
 4. Native-text PDF: use the smallest admitted compatible maintained reader, preserve page provenance, separate scans/OCR. Pull earlier if it is the actual blocking usable workflow; do not defer any required practical format from final acceptance.
-5. Cumulative clean Linux Obsidian install/update/rollback/removal, all eight format gates, realistic corpus/assistant workflow metrics per ADR-0027/0028, then separately authorized operational adoption. Optional AI/provider work follows.
+5. Cumulative clean Linux Obsidian install/update/rollback/removal, all eight format gates, realistic corpus/assistant workflow metrics per ADR-0027/0028, then separately authorized operational adoption. Optional AI/provider work normally follows, subject to the operational scheduling refinement below.
 
 Prior #265–269 evidence and code remain. The unfinished comparison branch is deferred, not a prerequisite or a deliverable; preserve it unmerged and do not execute its 340-trial matrix as routine work. Reuse only specifically valuable tested pieces under a subsequent bounded product contract; do not merge experimental infrastructure wholesale. Track its disposition in #108/#167, not a duplicate execution ledger. No active runtime change, source mutation, dependency installation, production rollout or release/main promotion follows from this ADR.
+
+## Operational AI scheduling refinement
+
+Maintainer direction 2026-12-07, pending independent DOCS_ONLY acceptance.
+See [#167 operational profile checkpoint](https://github.com/NesmachnyDN/obsidian-knowledge-search/issues/167#issuecomment-7470941920).
+This changes scheduling only. The next user-visible outcome is an optional
+operational AI profile on the already admitted extraction/retrieval routes:
+API-backed document/query embeddings, dense and hybrid search, bounded
+reranking, source-grounded scoped chat, incremental indexing and reusable
+local and optional portable embedding artifacts. The owner-selected deployment
+may use cloud APIs for all three roles; local API profiles remain alternatives.
+Provider/model choices and secrets remain deployment-specific, not core defaults.
+Autonomous offline lexical
+and Properties search remains independently usable. Retain all eight formats
+and clean-install obligations for full P1.5 acceptance; defer only work that
+is not a prerequisite of the claimed operational vertical. Do not relabel a
+partial document corpus as complete or close unfinished format issues.
+
+Use existing execution owners and issues, not an additional pipeline or
+backlog. Prioritize eligible bounded slices in this dependency order:
+
+1. Reconcile current Basic/source coverage and source authority; preserve
+   scope and all-route freshness. Resolve provider-role and read-only
+   processing-policy admission (#78/#79) and curated corpus restrictions
+   (#136/#137) before any affected automatic processing or activation.
+2. Qualify actual role-specific API adapters (#58/#57/#70) over fixed
+   synthetic data first. Reuse shared bounded transport and exact disclosure
+   operations; separate wire model identity from validated compatibility
+   identity without weakening existing revision checks. Require independently
+   accepted endpoint/TLS, credential, policy, budget and response validation.
+   Scoped lexical generation can be qualified independently of dense/rerank.
+3. Independently accept the bounded scale design (#124) and incremental
+   lifecycle (#67) before replacing pilot caps or claiming larger coverage.
+   Extend the existing canonical chunk/evidence owners and dense generation
+   lifecycle, not another indexer. Keep one active compatible dense space,
+   atomic staging, bounded batching, checkpoints, freshness and recovery.
+4. Implement compatible local document-vector reuse and the independently
+   reviewed OKS-06C portable artifact contract (#46/#59; CAP-12,
+   ADR-0010/0011/0013).
+   Use a separate opt-in transport and existing artifact/index owners; do
+   not sync live databases, omit authentication/manifest validation, or
+   equate a missing expected artifact with permission for paid inference.
+5. Qualify the combined search and scoped chat vertical in the packaged host
+   and the authorized operating scope. Prove real independent lexical/dense
+   legs, RRF, actual reranking, valid citations, reuse without duplicate
+   document inference, recovery, cost control and confidentiality. Apply
+   each claimed Gate B and format/platform Gate C, resource/rollback and
+   deployment prerequisites. No operational readiness from configuration
+   or a synthetic test alone. Resume deferred P1.5 format work afterwards.
+
+Each entry remains subject to its existing controlling contract, dependencies
+and SDD review before implementation where required; this is not an aggregate
+phase exception. Maintain exact-base quality, independent exact-HEAD review
+and post-merge CI. No default provider or model, production egress, paid
+requests, source writes, permission expansion or cache publication is
+authorized by this scheduling refinement. No changes to normative CAP/AC,
+security, quality or release acceptance.
