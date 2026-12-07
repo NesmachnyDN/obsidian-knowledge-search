@@ -57,7 +57,7 @@ export function pinnedCloudAddress(addresses: readonly string[]): string {
 export function cloudHttpsSocket(
   origin: string,
   allowedOrigin: string,
-  assertDispatch: () => void,
+  assertDispatch: () => undefined,
 ) {
   if (!validOrigin(origin, 'cloud') || origin !== allowedOrigin)
     throw new ProviderFailure('ENDPOINT_DENIED');
@@ -113,7 +113,7 @@ export function dispatchCloudBody(
   req: ClientRequest,
   token: string,
   body: Buffer,
-  assertDispatch: () => void,
+  assertDispatch: () => undefined,
   fail: (error: ProviderFailure) => void,
 ): void {
   req.once('socket', (socket) => {

@@ -38,9 +38,12 @@ type Binding = {
   bodySha256: string;
   deadlineUnixMs: number;
 };
-const policy: { allowedOrigin: string; assertCurrent(binding: Binding): void } = {
+type Policy = NonNullable<Parameters<BoundedJsonTransport['sendBounded']>[5]>;
+const policy: Policy = {
   allowedOrigin: origin,
-  assertCurrent() {},
+  assertCurrent() {
+    return undefined;
+  },
 };
 class TestTransport extends BoundedJsonTransport {
   run(
@@ -96,7 +99,7 @@ test('cloud DNS denies non-public and mixed addresses without fallback', () => {
     'https://embedding.example/path',
     'https://other.example',
   ])
-    assert.throws(() => cloudHttpsSocket(endpoint, origin, () => {}), {
+    assert.throws(() => cloudHttpsSocket(endpoint, origin, () => undefined), {
       message: 'ENDPOINT_DENIED',
     });
 });
@@ -325,6 +328,7 @@ test('cloud transport binds exact wire bytes and rejects revoked results and mis
       assertCurrent(binding) {
         bindings.push(binding);
         if (!current) throw new ProviderFailure('DISCLOSURE_DENIED');
+        return undefined;
       },
     }),
     { message: 'DISCLOSURE_DENIED' },
@@ -369,6 +373,7 @@ test('expired, cancelled or revoked cloud operations never release HTTP bytes at
             ...policy,
             assertCurrent() {
               if (!current) throw new ProviderFailure('DISCLOSURE_DENIED');
+              return undefined;
             },
           },
           controller.signal,
@@ -386,4 +391,69 @@ test('expired, cancelled or revoked cloud operations never release HTTP bytes at
   assert.deepEqual(await transport.run(), { ok: true });
   assert.equal(fixture.calls(), 1);
   assert.ok(fixture.bytes() > 0);
+});
+
+test('cloud dispatch requires synchronous undefined at every assertion boundary', async (t) => {
+  const fixture = await tlsFixture(t);
+  const transport = new TestTransport();
+  type Assertion = typeof policy.assertCurrent;
+  const asyncAssignable: (() => Promise<void>) extends Assertion ? true : false = false;
+  const voidAssignable: (() => void) extends Assertion ? true : false = false;
+  assert.equal(asyncAssignable, false);
+  const socketAsync: (() => Promise<void>) extends Parameters<typeof cloudHttpsSocket>[2]
+    ? true
+    : false = false;
+  assert.equal(voidAssignable, false);
+  assert.equal(socketAsync, false);
+  let thenAccesses = 0;
+  const thenable = (throwOnRead: boolean) =>
+    new Proxy(
+      {},
+      {
+        get(_target, key) {
+          if (key !== 'then') return undefined;
+          thenAccesses++;
+          if (throwOnRead) throw new Error('unexpected then access');
+          return () => {
+            thenAccesses++;
+          };
+        },
+      },
+    );
+  const invalid = [
+    () => Promise.reject(new ProviderFailure('DISCLOSURE_DENIED')),
+    () => Promise.resolve(undefined),
+    () => thenable(true),
+    () => thenable(false),
+    () => ({}),
+    () => true,
+    () => null,
+  ];
+  // Initial admission, completed DNS, authenticated TLS, result publication.
+  for (const boundary of [1, 2, 3, 4]) {
+    for (const makeResult of invalid) {
+      let checks = 0;
+      const before = fixture.calls();
+      const bytes = fixture.bytes();
+      const gate = {
+        ...policy,
+        assertCurrent: (() => (++checks === boundary ? makeResult() : undefined)) as Assertion,
+      };
+      await assert.rejects(transport.run(config, gate), {
+        message: 'DISCLOSURE_DENIED',
+      });
+      assert.equal(checks, boundary);
+      assert.equal(fixture.calls(), before + (boundary === 4 ? 1 : 0));
+      if (boundary < 4) assert.equal(fixture.bytes(), bytes);
+      else assert.ok(fixture.bytes() > bytes);
+    }
+  }
+  assert.equal(thenAccesses, 0);
+  assert.equal(fixture.calls(), invalid.length);
+  const dispatchedBytes = fixture.bytes();
+  // Rejection handlers must have run and the operation slot must be reusable.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(await transport.run(), { ok: true });
+  assert.equal(fixture.calls(), invalid.length + 1);
+  assert.equal(dispatchedBytes, (fixture.bytes() - dispatchedBytes) * invalid.length);
 });

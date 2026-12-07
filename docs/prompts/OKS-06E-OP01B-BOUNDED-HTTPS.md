@@ -28,3 +28,17 @@ bad certificate, wrong hostname, redirect, unauthorized endpoint, cancellation,
 invalid response and concurrent request; preserve all local regression. Exact
 base quality, typecheck, Node/Python, licenses, build/package, publication guard,
 independent review and applicable CI. No actual provider or Gate B claim.
+
+
+B-03 remediation (independent REQUEST CHANGES on PR #274): the trusted
+assertion and internal dispatch callbacks must return exactly `undefined`
+synchronously or throw. `void` admits async implementations in TypeScript.
+Validate the actual return once at the existing binding owner; any other
+value denies, including resolved/rejected promises and thenables. Observe
+native promise rejection without waiting for authority or invoking arbitrary
+thenables. Retain the immutable operation binding and deadline checks.
+Test compile-time rejection of async/void assertions and runtime denial at
+initial admission, DNS completion, authenticated TLS and result publication;
+pre-dispatch denials must release zero HTTP bytes (including credentials).
+A post-dispatch denial suppresses the result, not already authorized bytes.
+No change to the trusted caller, endpoint, or provider admission scope.

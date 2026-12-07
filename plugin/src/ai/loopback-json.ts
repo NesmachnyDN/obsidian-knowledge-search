@@ -1,4 +1,5 @@
 import { Agent, request, type ClientRequest } from 'node:http';
+import { types } from 'node:util';
 import {
   remainingOperationMs,
   expireActiveDeadline,
@@ -84,9 +85,12 @@ type CloudDispatchBinding = Readonly<{
 }>;
 type CloudSocketPolicy = Readonly<{
   allowedOrigin: string;
-  assertCurrent(binding: CloudDispatchBinding): void;
+  assertCurrent(binding: CloudDispatchBinding): undefined;
 }>;
-type CloudDispatch = Readonly<{ allowedOrigin: string; assertCurrent(): void }>;
+type CloudDispatch = Readonly<{
+  allowedOrigin: string;
+  assertCurrent(): undefined;
+}>;
 function bindCloudDispatch(
   cloud: CloudSocketPolicy,
   origin: string,
@@ -105,14 +109,22 @@ function bindCloudDispatch(
     allowedOrigin: origin,
     assertCurrent() {
       try {
-        assertion(binding);
+        const result: unknown = assertion(binding);
+        if (result !== undefined) {
+          // Observe native rejection without awaiting authorization or invoking
+          // arbitrary thenable code. No unexpected result can grant dispatch.
+          if (types.isPromise(result))
+            Promise.prototype.then.call(result, undefined, () => undefined);
+          return fail('DISCLOSURE_DENIED');
+        }
+        return undefined;
       } catch (error) {
         throw error instanceof ProviderFailure ? error : new ProviderFailure('DISCLOSURE_DENIED');
       }
     },
   });
 }
-function socketFor(origin: string, assertDispatch: () => void, cloud?: CloudDispatch) {
+function socketFor(origin: string, assertDispatch: () => undefined, cloud?: CloudDispatch) {
   if (cloud) return cloudHttpsSocket(origin, cloud.allowedOrigin, assertDispatch);
   const agent = new Agent({ keepAlive: false });
   return { agent, request, dispose: () => agent.destroy() };
@@ -185,11 +197,12 @@ export abstract class BoundedJsonTransport {
     return new Promise((resolve, reject) => {
       // Explicit agent; never use environment proxy/global agent or follow redirects.
       let settled = false;
-      const assertDispatch = (): void => {
+      const assertDispatch = (): undefined => {
         if (settled) fail('CANCELLED');
         remainingOperationMs(context);
         cloud?.assertCurrent();
         remainingOperationMs(context);
+        return undefined;
       };
       const socket = socketFor(origin, assertDispatch, cloud);
       let req: ClientRequest | undefined;
