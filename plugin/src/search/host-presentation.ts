@@ -2,7 +2,7 @@ import type { Plugin, View, Workspace, WorkspaceLeaf } from 'obsidian';
 
 type PresentationWorkspace = Pick<Workspace, 'getLeavesOfType' | 'getLeaf' | 'revealLeaf'>;
 
-type PresentationHost = Pick<Plugin, 'registerView' | 'addCommand'>;
+type PresentationHost = Pick<Plugin, 'registerView' | 'addCommand' | 'addRibbonIcon'>;
 
 export type ChatOpenFence = { readonly epoch: number };
 
@@ -25,14 +25,17 @@ export class HostPresentation {
     search: ViewRegistration,
     chat: ViewRegistration,
     openSearch: () => Promise<void>,
+    searchLabel: string,
   ): void {
     this.host.registerView(search.type, search.factory);
+    const open = () => {
+      void openSearch();
+    };
+    this.host.addRibbonIcon('file-search', searchLabel, open);
     this.host.addCommand({
       id: 'open-standalone-search',
       name: 'Open Standalone search',
-      callback: () => {
-        void openSearch();
-      },
+      callback: open,
     });
     this.host.registerView(chat.type, chat.factory);
   }

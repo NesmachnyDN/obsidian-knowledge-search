@@ -100,7 +100,7 @@ export class SearchView extends ItemView {
     topK.value = String(this.settings().topK);
     topK.setAttribute('aria-label', 'Top K');
     const filters = add('fieldset', '');
-    filters.appendChild(textElement(doc, 'legend', 'Optional typed Property filter'));
+    filters.appendChild(textElement(doc, 'legend', 'Property filter (enable in Settings)'));
     const enabled = doc.createElement('input');
     enabled.type = 'checkbox';
     enabled.className = 'oks-filter-enabled';
