@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile, unlink } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { StandaloneError } from '../plugin/src/standalone/contracts';
 import { SOURCE_FULL_AUDIT_INTERVAL_MS } from '../plugin/src/standalone/shared';
@@ -9,7 +9,15 @@ import {
   captureHardSearchScope,
   HARD_SEARCH_SCOPE_VERSION,
 } from '../plugin/src/standalone/hard-search-scope';
-import type { AttachmentPort } from '../plugin/src/standalone/attachment-port';
+import {
+  createBoundAttachmentPort,
+  type AttachmentPort,
+} from '../plugin/src/standalone/attachment-port';
+import { trustedVaultRoot } from '../plugin/src/advanced/source';
+import { TEXT_ENCODING_PROFILES as P } from '../plugin/src/standalone/document-formats';
+import { parseNativeText } from '../plugin/src/standalone/native-text/parser';
+import { projectTextCandidate } from '../benchmarks/multiformat/csv-comparison/project';
+import { hash } from '../plugin/src/standalone/contracts';
 import { fixture, nativeTextEngine } from './helpers/segmented-fixture';
 import { asynchronousGate, changeSource, search } from './helpers/standalone-fixture';
 
@@ -244,6 +252,117 @@ test('admitted identity keeps compatible projections searchable during heavy ref
     } finally {
       await engine.close();
       f.abort.abort();
+    }
+  });
+});
+
+test('resource-refused unchanged projection reaches the persisted cache retry window', async (t) => {
+  await fixture(async (parent) => {
+    const f = await nativeTextEngine(parent, ['recoverabletoken'], async () => {}, true);
+    await f.engine.close();
+    f.paths.push('b.txt', 'c.txt');
+    await writeFile(join(f.vault, 'b.txt'), 'stabletoken');
+    await writeFile(join(f.vault, 'c.txt'), 'deterministictoken');
+    const xdg = join(parent, 'data');
+    await mkdir(xdg, { mode: 0o700 });
+    const previous = process.env.XDG_DATA_HOME;
+    process.env.XDG_DATA_HOME = xdg;
+    let now = Date.now();
+    const clock = t.mock.method(Date, 'now', () => now);
+    const root = await trustedVaultRoot(f.vault);
+    const calls: string[] = [];
+    let healthy = false;
+    let admitted = true;
+    const port = createBoundAttachmentPort(root, 'synthetic', {
+      identity: () => ({
+        schema: 'oks-p1-attachment-cache-v1',
+        profileId: P.txt.utf8,
+        optionsDigest: hash('options'),
+        buildId: hash('build'),
+        runtimeId: hash('runtime'),
+      }),
+      async extract(input) {
+        calls.push(input.sourceId);
+        if (input.sourceId === 'c.txt' || (input.sourceId === 'a.txt' && !healthy))
+          return {
+            protocolVersion: 5,
+            requestId: 'a'.repeat(48),
+            operation: 'extract',
+            status: 'failed',
+            source: null,
+            error: input.sourceId === 'c.txt' ? 'EXTRACTION_FAILED' : 'ADVANCED_RESOURCE_REFUSED',
+          };
+        const raw = await readFile(join(f.vault, input.sourceId));
+        return projectTextCandidate(
+          {
+            sourceId: input.sourceId,
+            scopeId: root.id,
+            requestId: 'b'.repeat(48),
+            raw,
+            digest: input.sha256,
+          },
+          P.txt.utf8,
+          parseNativeText(raw, P.txt.utf8),
+        );
+      },
+      async stop() {},
+    });
+    const engine = await f.open(
+      {
+        ...port,
+        projectionCompatibility: async (...args) => {
+          if (!admitted) throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
+          return port.projectionCompatibility(...args);
+        },
+      },
+      f.reader,
+      () => now,
+    );
+    try {
+      await engine.start();
+      await engine.whenIdle();
+      assert.equal(engine.status().attachmentCoverage?.txt.failed, 2);
+      assert.equal(engine.status().attachmentCoverage?.txt.ok, 1);
+      const original = engine.status().generationId;
+      assert.deepEqual(calls.sort(), ['a.txt', 'b.txt', 'c.txt']);
+      calls.length = 0;
+      const reconcile = async () => {
+        engine.reconcile();
+        await engine.whenIdle();
+      };
+      now += 60 * 60 * 1000 - 1;
+      await reconcile();
+      assert.deepEqual(calls, []);
+      assert.equal(engine.status().generationId, original);
+      now++;
+      admitted = false;
+      await reconcile();
+      assert.deepEqual(calls, []);
+      assert.equal(engine.status().generationId, original);
+      admitted = true;
+      await reconcile();
+      assert.deepEqual(calls, ['a.txt']);
+      assert.equal(engine.status().generationId, original);
+      calls.length = 0;
+      healthy = true;
+      now += 2 * 60 * 60 * 1000 - 1;
+      await reconcile();
+      assert.deepEqual(calls, []);
+      now++;
+      await reconcile();
+      assert.deepEqual(calls, ['a.txt']);
+      assert.equal(engine.status().attachmentCoverage?.txt.failed, 1);
+      assert.equal(engine.status().attachmentCoverage?.txt.ok, 2);
+      assert.equal((await engine.search(search('recoverabletoken'))).hits[0]?.sourceId, 'a.txt');
+      calls.length = 0;
+      await reconcile();
+      assert.deepEqual(calls, []);
+    } finally {
+      await engine.close();
+      f.abort.abort();
+      clock.mock.restore();
+      if (previous === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = previous;
     }
   });
 });
