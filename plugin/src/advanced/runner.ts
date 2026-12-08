@@ -195,15 +195,8 @@ export class AdvancedIngestRunner {
         slot = this.extractionJob();
         this.running = slot;
       }
-      try {
-        // Preserve the existing host/path admission on every request.  The
-        // worker independently repeats its resource preflight inside the unit.
-        await resourceAdmission();
-        await checkedPath(config.interpreter, true);
-        await checkedPath(config.entry, false);
-      } catch {
-        throw new IngestError('ADVANCED_RESOURCE_REFUSED');
-      }
+      // Preserve typed pressure vs configuration; the worker independently repeats preflight.
+      await documentAdmission(config, 'one-shot');
       this.assertNotStopped(epoch);
       if (slot.controller.signal.aborted) throw new IngestError('ADVANCED_CANCELLED');
       if (!owner) {

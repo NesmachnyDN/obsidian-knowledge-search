@@ -1,6 +1,7 @@
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import { AdvancedIngestRunner } from '../plugin/src/advanced/runner';
 import {
   checkHostResources,
   RuntimeAdmissionError,
@@ -31,6 +32,21 @@ test('host admission uses independent exact budgets and preserves reserve', asyn
     available = 5 * gib;
     await checkHostResources('identity-only');
     await assert.rejects(checkHostResources(), RuntimeAdmissionError);
+    const runner = new AdvancedIngestRunner();
+    try {
+      await assert.rejects(
+        runner.extract(
+          { enabled: true, interpreter: '/synthetic/python', entry: '/synthetic/worker.py' },
+          { path: '/synthetic', id: 'a'.repeat(64), dev: 1, ino: 1 },
+          'a.txt',
+          'b'.repeat(64),
+          'oks-txt-native-v1',
+        ),
+        (error) => error instanceof RuntimeAdmissionError && error.reason === 'pressure',
+      );
+    } finally {
+      await runner.stop();
+    }
   } finally {
     reads.mock.restore();
     disk.mock.restore();

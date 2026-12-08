@@ -1,9 +1,11 @@
 /** Host-private source-only cache. No second index or implicit route admission. */
+import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { canonical, canonicalFrame } from '../advanced/protocol';
 import {
   parseExtractionFrame,
   EXTRACTION_MAX_RESPONSE,
+  EXTRACTION_VERSION,
   type ExtractionConfig,
   type ExtractionProfile,
   type ExtractionReply,
@@ -12,6 +14,7 @@ import {
 } from '../advanced/extraction-protocol';
 import { verifyProvenance } from '../advanced/provenance';
 import { readAttachmentSource, type TrustedVaultRoot } from '../advanced/source';
+import { RuntimeAdmissionError } from '../advanced/runtime-admission';
 import { AdvancedIngestRunner } from '../advanced/runner';
 import { withPrivateDerivedDirectory } from '../advanced/private-directory';
 import { PrivateKernelLock } from '../advanced/private-kernel-lock';
@@ -53,6 +56,19 @@ export type AttachmentExtractor = Readonly<{
     input: Readonly<{ sourceId: string; sha256: string; profileId: ExtractionProfile }>,
   ): Promise<ExtractionReply>;
 }>;
+/** Host admission can refuse before any worker reply exists. Only proven pressure
+ * becomes a source-less retryable result; other exceptions keep their failure semantics. */
+function pressureFailure(error: unknown): ExtractionReply {
+  if (!(error instanceof RuntimeAdmissionError) || error.reason !== 'pressure') throw error;
+  return {
+    protocolVersion: EXTRACTION_VERSION,
+    requestId: randomBytes(24).toString('hex'),
+    operation: 'extract',
+    status: 'failed',
+    source: null,
+    error: error.code,
+  };
+}
 const corrupt = (): never => {
   throw new StandaloneError('INDEX_CORRUPT');
 };
@@ -222,11 +238,9 @@ export class AttachmentExtractionCache {
             }
             if (cacheOnly) throw new StandaloneError('INDEX_UNAVAILABLE');
             await fresh();
-            const reply = await extractor.extract({
-              sourceId: path,
-              sha256: original.sha256,
-              profileId: exact.profileId,
-            });
+            const reply = await extractor
+              .extract({ sourceId: path, sha256: original.sha256, profileId: exact.profileId })
+              .catch(pressureFailure);
             current(authority, path);
             const priorAttempts = sameExtraction(hit, original.sha256, exact)
               ? (hit.retry?.attempts ?? 0)

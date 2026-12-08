@@ -14,6 +14,8 @@ import {
 } from '../plugin/src/standalone/attachment-extraction';
 import { trustedVaultRoot, type TrustedVaultRoot } from '../plugin/src/advanced/source';
 import { ATTACHMENT_CACHE_LIMITS } from '../plugin/src/standalone/attachment-cache-storage';
+import { RuntimeAdmissionError } from '../plugin/src/advanced/runtime-admission';
+import { IngestError } from '../plugin/src/advanced/protocol';
 import type { ExtractionReply } from '../plugin/src/advanced/extraction-protocol';
 
 const identity = (
@@ -376,4 +378,69 @@ test('P1.5 wrong root is refused and unchanged deterministic failure is reused u
       'restart/reconcile must not reinvoke a deterministic failure for unchanged bytes',
     );
   });
+});
+
+test('only typed host pressure is persisted; unrelated refusals remain exceptions', async () => {
+  await fixture(async (root, cache) => {
+    for (const error of [
+      new RuntimeAdmissionError('configuration'),
+      new IngestError('ADVANCED_RESOURCE_REFUSED'),
+      new IngestError('ADVANCED_CANCELLED'),
+      new IngestError('SOURCE_STALE'),
+    ]) {
+      await assert.rejects(
+        cache.resolveCurrent('a.pdf', identity(), authority, {
+          async extract() {
+            throw error;
+          },
+        }),
+        (actual) => actual === error,
+      );
+    }
+    await assert.rejects(readFile(join(cache.dir, 'manifest')), { code: 'ENOENT' });
+    const result = await cache.resolveCurrent('a.pdf', identity(), authority, {
+      async extract() {
+        throw new RuntimeAdmissionError('pressure');
+      },
+    });
+    assert.equal(result.value.reply.status, 'failed');
+    assert.equal(result.value.reply.source, null);
+    assert.equal(result.value.retry?.attempts, 1);
+    const recovered = await new AttachmentExtractionCache(root, 'synthetic').resolveCurrent(
+      'a.pdf',
+      identity(),
+      authority,
+      {
+        async extract() {
+          assert.fail('early retry');
+        },
+      },
+    );
+    assert.equal(recovered.route, 'cache');
+    assert.deepEqual(recovered.value, result.value);
+  });
+});
+
+test('host pressure cannot persist a result after original mutation or authority retirement', async () => {
+  for (const scenario of ['mutation', 'retirement'] as const) {
+    await fixture(async (root, cache) => {
+      let live = true;
+      await assert.rejects(
+        cache.resolveCurrent(
+          'a.pdf',
+          identity(),
+          { ...authority, current: () => live },
+          {
+            async extract() {
+              if (scenario === 'mutation') await writeFile(join(root.path, 'a.pdf'), 'changed');
+              else live = false;
+              throw new RuntimeAdmissionError('pressure');
+            },
+          },
+        ),
+        /SOURCE_CHANGED/,
+      );
+      await assert.rejects(readFile(join(cache.dir, 'manifest')), { code: 'ENOENT' });
+    });
+  }
 });

@@ -68,6 +68,13 @@ export class ReconciliationInventory {
   }
 
   reusable(document: MixedInput | undefined, digest: string | null): boolean {
+    if (
+      !this.attachmentAdmissionDeferred &&
+      document?.sourceType !== 'markdown' &&
+      document?.extractionStatus === 'failed' &&
+      document.diagnostics.includes('ADVANCED_RESOURCE_REFUSED')
+    )
+      return false; // Let the existing authenticated cache enforce its persisted retry window.
     return document?.sha256 === digest && this.retainableProjection(document);
   }
 
