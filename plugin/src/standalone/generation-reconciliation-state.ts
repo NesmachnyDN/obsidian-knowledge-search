@@ -19,6 +19,8 @@ export class GenerationReconciliationState {
   generation: ActiveGeneration | null = null;
   recoveryNeedsPublication = false;
   unavailableAttachments = new Set<string>();
+  // Retained native projections have no current runtime admission.
+  attachmentAdmissionDeferred = false;
   versionHints: string[] | null = null;
   verifiedAt = 0;
   publishing = false;
@@ -38,6 +40,8 @@ export class GenerationReconciliationState {
 
   load(generation: ActiveGeneration | null, recovered: boolean): void {
     this.generation = generation;
+    this.attachmentAdmissionDeferred =
+      generation?.documents.some((doc) => doc.sourceType !== 'markdown') ?? false;
     this.recoveryNeedsPublication = recovered;
   }
 

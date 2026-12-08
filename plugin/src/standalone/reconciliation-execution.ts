@@ -136,11 +136,32 @@ async function prepareInventory(
   ports.requireScope();
   if (ports.retired(revision)) return null;
   const previous = state.generation?.documents ?? [];
-  const compatible = await attachmentCompatibility(previous, ports.attachments, authority, signal);
+  const compatible = await attachmentCompatibility(paths, ports.attachments, authority, signal);
   ports.requireScope();
   if (ports.retired(revision)) return null;
   const draft = new ReconciliationInventory(paths, previous, unavailable, compatible);
   return { draft, paths, beforeHints };
+}
+
+/** Full audits retain the existing cadence; recovery additionally authenticates
+ * the native catalog once, before compatible retained projections regain admission.
+ * Ordinary incremental jobs never byte-audit unrelated originals. */
+async function auditCandidateSources(
+  ports: CandidatePorts,
+  state: GenerationReconciliationState,
+  work: ReconciliationWork,
+  draft: ReconciliationInventory,
+  paths: readonly string[],
+): Promise<Awaited<ReturnType<typeof auditExistingSources>> | undefined> {
+  if (!state.generation) return undefined;
+  const recovery = state.attachmentAdmissionDeferred && !draft.attachmentAdmissionDeferred;
+  if (!work.full && !recovery) return undefined;
+  return auditExistingSources(work.full ? paths : paths.filter((path) => !validPath(path)), draft, {
+    provider: ports.provider,
+    requireScope: ports.requireScope,
+    retired: () => ports.retired(work.revision),
+    attachmentsEnabled: !!ports.attachments,
+  });
 }
 
 async function prepareCandidate(
@@ -164,22 +185,7 @@ async function prepareCandidate(
   ports.requireScope();
   if (!prepared || ports.retired(revision)) return null;
   const { draft, paths, beforeHints } = prepared;
-  // A periodic full-content audit must still authenticate every source at
-  // the accepted 30-second query-driven boundary.  Reading a multi-GiB real
-  // corpus serially made that safety check occupy a large fraction of active
-  // time, so unchanged generations use a small bounded read/hash window.
-  // Only changed/new sources enter the parse/extraction path below.  This is
-  // not sampling: every admitted path is byte-read and compared with its
-  // authenticated generation before verifiedAt advances.
-  const audit =
-    full && state.generation
-      ? await auditExistingSources(paths, draft, {
-          provider: ports.provider,
-          requireScope: ports.requireScope,
-          retired: () => ports.retired(revision),
-          attachmentsEnabled: !!ports.attachments,
-        })
-      : undefined;
+  const audit = await auditCandidateSources(ports, state, work, draft, paths);
   if (audit === null || ports.retired(revision)) return null;
   const targets = draft.targets(paths, full, changes, audit?.changed);
   // Sources parsed in this run need a second byte check before publication.
@@ -219,9 +225,11 @@ function publishGeneration(
   ports: ReconciliationExecutionPorts,
   state: GenerationReconciliationState,
   unavailable: Set<string>,
+  attachmentAdmissionDeferred: boolean,
 ): (published: IndexGeneration | SegmentedGeneration) => void {
   return (published) => {
     if (!ports.scopeCurrent()) return;
+    state.attachmentAdmissionDeferred = attachmentAdmissionDeferred;
     state.publish(published, unavailable);
     ports.recordState('degraded', 'COMMIT_FINALIZING');
   };
@@ -236,7 +244,8 @@ function recordOutcome(
 ): void {
   if (ports.paused()) ports.recordState('degraded', 'CANCEL_DEFERRED');
   else if (revision !== state.currentRevision) ports.recordState('degraded', 'RECONCILING');
-  else if (unavailable.size) ports.recordState('degraded', 'ATTACHMENT_UNAVAILABLE');
+  else if (unavailable.size || state.attachmentAdmissionDeferred)
+    ports.recordState('degraded', 'ATTACHMENT_UNAVAILABLE');
   else if (
     allowedDocuments.some(
       (doc) =>
@@ -304,6 +313,12 @@ export async function executeReconciliation(
       ports.hardScope,
       ports.generationAllowed,
     );
+    const onPublish = publishGeneration(
+      ports,
+      state,
+      unavailable,
+      draft.attachmentAdmissionDeferred,
+    );
     const publish =
       state.recoveryNeedsPublication ||
       candidateId === null ||
@@ -315,13 +330,9 @@ export async function executeReconciliation(
           ? await segmented.commit(
               allowedDocuments,
               publicationFence(ports, state, revision),
-              publishGeneration(ports, state, unavailable),
+              onPublish,
             )
-          : await ports.store.commit(
-              next!,
-              publicationFence(ports, state, revision),
-              publishGeneration(ports, state, unavailable),
-            );
+          : await ports.store.commit(next!, publicationFence(ports, state, revision), onPublish);
         ports.requireScope();
         state.retainOutcome(outcome.generation, unavailable);
         state.maintenanceWarning = outcome.maintenanceWarning;
@@ -330,6 +341,7 @@ export async function executeReconciliation(
       }
     }
     if (ports.stopped()) return;
+    state.attachmentAdmissionDeferred = draft.attachmentAdmissionDeferred;
     state.unavailableAttachments = unavailable;
     state.versionHints = afterHints;
     state.verifiedAt = ports.now();

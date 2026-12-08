@@ -72,6 +72,10 @@ export async function extractReconciliationTargets(
     else {
       if (!ports.attachments || !run) throw new StandaloneError('CAPABILITY_UNAVAILABLE');
       if (!active()) return false;
+      if (draft.attachmentAdmissionDeferred) {
+        draft.markUnavailable(path);
+        continue;
+      }
       try {
         doc = await ports.attachments.parse(path, bytes, authority, run.signal);
       } catch {

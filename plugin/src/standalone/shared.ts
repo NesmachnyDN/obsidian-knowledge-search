@@ -5,6 +5,7 @@ export type MarkdownProfile = typeof SCHEMA | typeof MARKDOWN_PROFILE;
 export const isMarkdownProfile = (value: unknown): value is MarkdownProfile =>
   value === SCHEMA || value === MARKDOWN_PROFILE;
 export const PROTOCOL = 2;
+export const SOURCE_FULL_AUDIT_INTERVAL_MS = 30_000;
 export const BOUNDS = Object.freeze({
   // P1.5 measured envelope covers 3,610 scoped sources with >2x source-count headroom.
   // These are independently bounded admission limits, not a promise to retain

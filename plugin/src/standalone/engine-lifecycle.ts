@@ -91,6 +91,7 @@ export class EngineLifecycle {
       generation: this.reconciliation.generation,
       busy: this.pendingRun !== null,
       scopeRetired: this.ports.scopeRetired(),
+      attachmentAdmissionDeferred: this.reconciliation.attachmentAdmissionDeferred,
       unavailableAttachments: this.ports.attachments
         ? this.reconciliation.unavailableAttachments
         : undefined,
