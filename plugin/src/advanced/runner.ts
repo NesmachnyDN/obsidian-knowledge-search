@@ -1,6 +1,5 @@
 /** Systemd-cgroup admitted one-shot document ingestion; no health-v2 payload. */
-import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import {
@@ -11,7 +10,11 @@ import {
   type ModelRequest,
 } from './model-protocol';
 import { checkedPath } from './health';
-import { checkHostResources, RuntimeAdmissionError } from './runtime-admission';
+import {
+  checkHostResources,
+  RuntimeAdmissionError,
+  type AdmissionProfile,
+} from './runtime-admission';
 import {
   extractionRequest,
   parseExtractionFrame,
@@ -42,70 +45,25 @@ import type { IngestionConfig } from '../search/settings';
 import type { TrustedVaultRoot } from './source';
 import { ExtractionSession } from './extraction-session';
 import { workerArguments, type WorkerLifetime } from './worker-command';
+import { localEnv, runSystemctl, unitState, stopped, stopUnit } from './worker-control';
 
-const exec = promisify(execFile);
 const UNIT_LIMIT = 120000;
 const MAX_STDERR = 16384;
-const WHITELIST_ENV = ['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'] as const;
-const localEnv = (): NodeJS.ProcessEnv => {
-  const env: NodeJS.ProcessEnv = {
-    PATH: '/usr/bin:/bin',
-    LANG: 'C.UTF-8',
-    LC_ALL: 'C.UTF-8',
-  };
-  for (const key of WHITELIST_ENV) if (process.env[key]) env[key] = process.env[key]!;
-  return env;
-};
-async function runSystemctl(args: string[]): Promise<string> {
-  const result = await exec('/usr/bin/systemctl', ['--user', ...args], {
-    shell: false,
-    timeout: 3500,
-    maxBuffer: 8192,
-    env: localEnv(),
-  });
-  return result.stdout;
-}
-async function unitState(unit: string): Promise<{ load: string; active: string; group: string }> {
-  const raw = await runSystemctl(['show', unit, '--property=LoadState,ActiveState,ControlGroup']);
-  const pairs = new Map(
-    raw
-      .trim()
-      .split('\n')
-      .map((x) => [x.split('=')[0], x.slice(x.indexOf('=') + 1)]),
-  );
-  return {
-    load: pairs.get('LoadState') ?? '',
-    active: pairs.get('ActiveState') ?? '',
-    group: pairs.get('ControlGroup') ?? '',
-  };
-}
-async function stopped(unit: string): Promise<boolean> {
-  const state = await unitState(unit);
-  return (
-    (state.load === 'not-found' || state.active === 'inactive' || state.active === 'failed') &&
-    (state.group === '' || state.group === '/')
-  );
-}
-async function stopUnit(unit: string): Promise<void> {
-  if (await stopped(unit)) return;
-  try {
-    await runSystemctl(['stop', unit]);
-  } catch {}
-  if (!(await stopped(unit))) {
-    // A failed stop is not proof of no running descendants: new admission is blocked.
-    throw new IngestError('ADVANCED_UNAVAILABLE');
-  }
-}
-async function resourceAdmission(): Promise<void> {
-  await checkHostResources();
+async function resourceAdmission(profile: AdmissionProfile = 'heavy'): Promise<void> {
+  await checkHostResources(profile);
   // Verify user manager exists before creating a transient unit.
   await runSystemctl(['show-environment']);
 }
-async function documentAdmission(config: ExtractionConfig): Promise<void> {
+async function documentAdmission(
+  config: ExtractionConfig,
+  lifetime: 'one-shot' | 'identity-only',
+): Promise<void> {
   try {
-    await resourceAdmission();
+    await resourceAdmission(lifetime === 'identity-only' ? 'identity-only' : 'heavy');
     await checkedPath(config.interpreter, true);
     await checkedPath(config.entry, false);
+    if (lifetime === 'identity-only')
+      await checkedPath(join(dirname(config.entry), 'runtime_identity.py'), false);
   } catch (error) {
     if (error instanceof RuntimeAdmissionError) throw error;
     throw new RuntimeAdmissionError('configuration');
@@ -119,7 +77,12 @@ type Job = {
   stopPromise?: Promise<void>;
   retired?: boolean;
 };
-type ExtractionOwner = { job: Job; session: ExtractionSession; interpreter: string; entry: string };
+type ExtractionOwner = {
+  job: Job;
+  session: ExtractionSession;
+  interpreter: string;
+  entry: string;
+};
 function launchWorker(
   job: Job,
   interpreter: string,
@@ -144,6 +107,7 @@ export class AdvancedIngestRunner {
   private running?: Job;
   private extraction?: ExtractionOwner;
   private poison = false;
+  private stopEpoch = 0;
   private failedOwner?: Job;
   readonly maxResponseBytes = MAX_RESPONSE;
   get busy(): boolean {
@@ -198,6 +162,7 @@ export class AdvancedIngestRunner {
     if (!config.enabled) throw new IngestError('ADVANCED_UNAVAILABLE');
     if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 100 || deadlineMs > UNIT_LIMIT)
       throw new IngestError('ADVANCED_RESOURCE_REFUSED');
+    const epoch = this.stopEpoch;
     let owner = this.extraction;
     let slot = owner?.job ?? this.extractionJob();
     this.running = slot;
@@ -218,6 +183,7 @@ export class AdvancedIngestRunner {
         const retired = owner;
         await this.retireExtraction(retired);
         owner = undefined;
+        this.assertNotStopped(epoch);
         slot = this.extractionJob();
         this.running = slot;
       }
@@ -230,7 +196,8 @@ export class AdvancedIngestRunner {
       } catch {
         throw new IngestError('ADVANCED_RESOURCE_REFUSED');
       }
-      if (owner?.job.controller.signal.aborted) throw new IngestError('ADVANCED_CANCELLED');
+      this.assertNotStopped(epoch);
+      if (slot.controller.signal.aborted) throw new IngestError('ADVANCED_CANCELLED');
       if (!owner) {
         owner = this.startExtractionSession(config, slot);
         this.extraction = owner;
@@ -277,42 +244,61 @@ export class AdvancedIngestRunner {
     config: ExtractionConfig,
     deadlineMs = UNIT_LIMIT,
   ): Promise<RuntimeIdentity> {
-    return this.runDocument(config, deadlineMs, () => {
-      const request: IdentityRequest = {
-        protocolVersion: 5,
-        requestId: randomBytes(24).toString('hex'),
-        operation: 'identity',
-        deadlineUnixMs: Date.now() + deadlineMs,
-      };
-      return {
-        payload: identityRequest(request),
-        parse: (b: Buffer) => parseIdentityFrame(b, request),
-      };
-    });
+    return this.runDocument(
+      config,
+      deadlineMs,
+      () => {
+        const request: IdentityRequest = {
+          protocolVersion: 5,
+          requestId: randomBytes(24).toString('hex'),
+          operation: 'identity',
+          deadlineUnixMs: Date.now() + deadlineMs,
+        };
+        return {
+          payload: identityRequest(request),
+          parse: (b: Buffer) => parseIdentityFrame(b, request),
+        };
+      },
+      1024,
+      'identity-only',
+    );
+  }
+  private assertNotStopped(epoch: number): void {
+    if (this.stopEpoch !== epoch) throw new IngestError('ADVANCED_CANCELLED');
+  }
+  private assertDocumentIdle(): void {
+    if (this.poison) throw new IngestError('ADVANCED_UNAVAILABLE');
+    if (this.running) throw new IngestError('ADVANCED_BUSY');
+  }
+  private assertModelIdle(): void {
+    if (this.poison) throw new ModelError('MODEL_UNAVAILABLE');
+    if (this.running) throw new ModelError('MODEL_BUSY');
   }
   private async runDocument<R>(
     config: ExtractionConfig,
     deadlineMs: number,
     prepare: () => { payload: Buffer; parse: (b: Buffer) => R },
     maxResponse = MAX_RESPONSE,
+    lifetime: 'one-shot' | 'identity-only' = 'one-shot',
   ): Promise<R> {
-    if (this.poison) throw new IngestError('ADVANCED_UNAVAILABLE');
-    if (this.running) throw new IngestError('ADVANCED_BUSY');
+    this.assertDocumentIdle();
+    const epoch = this.stopEpoch;
     if (!config.enabled) throw new IngestError('ADVANCED_UNAVAILABLE');
     if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 100 || deadlineMs > UNIT_LIMIT)
       throw new IngestError('ADVANCED_RESOURCE_REFUSED');
-    await this.retireIdleExtraction();
-    if (this.poison) throw new IngestError('ADVANCED_UNAVAILABLE');
+    if (this.extraction) await this.retireIdleExtraction();
+    this.assertNotStopped(epoch);
+    this.assertDocumentIdle();
     const job: Job = {
       unit: 'oks-ingest-' + randomBytes(12).toString('hex') + '.service',
       controller: new AbortController(),
     };
     this.running = job;
     try {
-      await documentAdmission(config);
+      await documentAdmission(config, lifetime);
       if (job.retired || job.controller.signal.aborted) throw new IngestError('ADVANCED_CANCELLED');
       const { payload, parse } = prepare();
-      launchWorker(job, config.interpreter, config.entry, 'one-shot');
+      launchWorker(job, config.interpreter, config.entry, lifetime);
       if (job.retired || job.controller.signal.aborted) throw new IngestError('ADVANCED_CANCELLED');
       const response = await this.exchange(job, payload, parse, deadlineMs + 5000, maxResponse);
       if (job.retired || job.controller.signal.aborted) throw new IngestError('ADVANCED_CANCELLED');
@@ -341,14 +327,16 @@ export class AdvancedIngestRunner {
     maxTokens = 384,
     deadlineMs = UNIT_LIMIT,
   ): Promise<ModelReply> {
-    if (this.poison) throw new ModelError('MODEL_UNAVAILABLE');
-    if (this.running) throw new ModelError('MODEL_BUSY');
+    this.assertModelIdle();
+    const epoch = this.stopEpoch;
     if (!config.enabled) throw new ModelError('MODEL_UNAVAILABLE');
     try {
-      await this.retireIdleExtraction();
+      if (this.extraction) await this.retireIdleExtraction();
     } catch {
       throw new ModelError('MODEL_UNAVAILABLE');
     }
+    if (this.stopEpoch !== epoch) throw new ModelError('MODEL_CANCELLED');
+    this.assertModelIdle();
     const job: Job = {
       unit: 'oks-ingest-' + randomBytes(12).toString('hex') + '.service',
       controller: new AbortController(),
@@ -423,8 +411,10 @@ export class AdvancedIngestRunner {
         else {
           try {
             resolve(parse(output));
-          } catch {
-            reject(new IngestError('ADVANCED_PROTOCOL_INVALID'));
+          } catch (error) {
+            reject(
+              error instanceof IngestError ? error : new IngestError('ADVANCED_PROTOCOL_INVALID'),
+            );
           }
         }
       };
@@ -551,6 +541,7 @@ export class AdvancedIngestRunner {
     return job.stopPromise;
   }
   async stop(): Promise<void> {
+    this.stopEpoch++;
     const owner = this.extraction;
     const job = this.running ?? owner?.job ?? this.failedOwner;
     // A rejected shutdown is not evidence that an old cgroup disappeared.

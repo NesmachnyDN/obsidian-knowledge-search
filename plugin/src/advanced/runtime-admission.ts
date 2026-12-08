@@ -2,7 +2,7 @@
 import { readFile, statfs } from 'node:fs/promises';
 import { IngestError } from './protocol';
 
-const RESOURCE_MEMORY = 4 * 1024 ** 3;
+export type AdmissionProfile = 'heavy' | 'identity-only';
 const FREE_RESERVE = (5 * 1024 ** 3) / 2;
 const FREE_DISK = 1024 ** 3;
 
@@ -11,15 +11,15 @@ export class RuntimeAdmissionError extends IngestError {
     super('ADVANCED_RESOURCE_REFUSED');
   }
 }
-export async function checkHostResources(): Promise<void> {
+export async function checkHostResources(profile: AdmissionProfile = 'heavy'): Promise<void> {
+  const memory = (profile === 'identity-only' ? 2 : 4) * 1024 ** 3;
   if (process.platform !== 'linux') throw new RuntimeAdmissionError('configuration');
   const controllers = (await readFile('/sys/fs/cgroup/cgroup.controllers', 'utf8')).split(/\s+/);
   if (!['memory', 'cpu', 'pids'].every((x) => controllers.includes(x)))
     throw new RuntimeAdmissionError('configuration');
   const mem = (await readFile('/proc/meminfo', 'utf8')).match(/^MemAvailable:\s*(\d+)\s*kB/m);
   if (!mem) throw new RuntimeAdmissionError('configuration');
-  if (Number(mem[1]) * 1024 < RESOURCE_MEMORY + FREE_RESERVE)
-    throw new RuntimeAdmissionError('pressure');
+  if (Number(mem[1]) * 1024 < memory + FREE_RESERVE) throw new RuntimeAdmissionError('pressure');
   const root = await statfs('/tmp', { bigint: true });
   if (root.bavail * root.bsize < BigInt(FREE_DISK)) throw new RuntimeAdmissionError('pressure');
 }

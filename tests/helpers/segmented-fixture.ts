@@ -132,7 +132,7 @@ export async function nativeTextEngine(
     verify,
     close: async () => {},
   };
-  const open = async (overrides: Partial<AttachmentPort> = {}, provider = reader) =>
+  const open = async (overrides: Partial<AttachmentPort> = {}, provider = reader, now = Date.now) =>
     new StandaloneEngine(
       provider,
       await GenerationStore.open(join(parent, 'index'), provider.rootId),
@@ -141,7 +141,7 @@ export async function nativeTextEngine(
         close: async () => {},
       },
       undefined,
-      undefined,
+      now,
       { ...defaultPort, ...overrides },
       withCard ? (_card, target) => target : undefined,
     );
