@@ -103,8 +103,11 @@ export class ReconciliationInventory {
       ? audited
         ? [...audited]
         : paths
-      : paths.filter(
-          (path) => changes.has(path) || !this.retainableProjection(this.prior.get(path)),
+      : paths.filter((path) =>
+          // Incremental audits cover the native catalog only during admission recovery.
+          audited && !validPath(path)
+            ? audited.has(path)
+            : changes.has(path) || !this.retainableProjection(this.prior.get(path)),
         );
   }
 

@@ -143,6 +143,27 @@ async function prepareInventory(
   return { draft, paths, beforeHints };
 }
 
+/** Full audits retain the existing cadence; recovery additionally authenticates
+ * the native catalog once, before compatible retained projections regain admission.
+ * Ordinary incremental jobs never byte-audit unrelated originals. */
+async function auditCandidateSources(
+  ports: CandidatePorts,
+  state: GenerationReconciliationState,
+  work: ReconciliationWork,
+  draft: ReconciliationInventory,
+  paths: readonly string[],
+): Promise<Awaited<ReturnType<typeof auditExistingSources>> | undefined> {
+  if (!state.generation) return undefined;
+  const recovery = state.attachmentAdmissionDeferred && !draft.attachmentAdmissionDeferred;
+  if (!work.full && !recovery) return undefined;
+  return auditExistingSources(work.full ? paths : paths.filter((path) => !validPath(path)), draft, {
+    provider: ports.provider,
+    requireScope: ports.requireScope,
+    retired: () => ports.retired(work.revision),
+    attachmentsEnabled: !!ports.attachments,
+  });
+}
+
 async function prepareCandidate(
   ports: CandidatePorts,
   state: GenerationReconciliationState,
@@ -164,22 +185,7 @@ async function prepareCandidate(
   ports.requireScope();
   if (!prepared || ports.retired(revision)) return null;
   const { draft, paths, beforeHints } = prepared;
-  // A periodic full-content audit must still authenticate every source at
-  // the accepted 30-second query-driven boundary.  Reading a multi-GiB real
-  // corpus serially made that safety check occupy a large fraction of active
-  // time, so unchanged generations use a small bounded read/hash window.
-  // Only changed/new sources enter the parse/extraction path below.  This is
-  // not sampling: every admitted path is byte-read and compared with its
-  // authenticated generation before verifiedAt advances.
-  const audit =
-    full && state.generation
-      ? await auditExistingSources(paths, draft, {
-          provider: ports.provider,
-          requireScope: ports.requireScope,
-          retired: () => ports.retired(revision),
-          attachmentsEnabled: !!ports.attachments,
-        })
-      : undefined;
+  const audit = await auditCandidateSources(ports, state, work, draft, paths);
   if (audit === null || ports.retired(revision)) return null;
   const targets = draft.targets(paths, full, changes, audit?.changed);
   // Sources parsed in this run need a second byte check before publication.
