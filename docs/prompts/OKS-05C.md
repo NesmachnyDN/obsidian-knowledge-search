@@ -25,3 +25,7 @@ Apply AGENTS.md, SECURITY.md, docs/SPEC.md (CAP-02/03/06/07/08/09/10 and AC-02/0
 - Modified or deleted source before commit or source open denies visibility; failed/incomplete publications never appear as ready. Cold restart cannot adopt corrupt generation.
 - `npm test`, `npm run test:python`, `npm run typecheck`, `npm run build`, `npm run licenses`, `npm run test:package`, `npm run benchmark:standalone`, `git diff --check`, real host Standalone and Advanced offline tests must be executed and results attached to PR (failed gates called out, not faked).
 - Before merge: separate-session independent review of full pinned diff at exact HEAD and exact-HEAD CI; leave Draft if absent.
+
+## Prospective P0 refinement (2026-12-08)
+
+The historical 4 GiB worker plus 2.5 GiB reserve remains mandatory for extraction/ingest and other heavy operations in this envelope. For future identity-only implementation, [ADR-0027 P0 identity-only admission separation](../adr/0027-practical-mvp-first.md#p0-identity-only-admission-separation) supersedes the shared identity admission requirement only: 2 GiB MemoryMax, 4.5 GiB host MemAvailable and unchanged 2.5 GiB reserve, enforced by the supervisor and isolated identity-only entry point. All other controls, exact identity and historical evidence remain; this is not retrospective acceptance or authorization to execute extraction under the lighter budget. Follow the prospective ADR acceptance and standard SDD after independent normative review.

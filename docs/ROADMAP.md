@@ -145,6 +145,10 @@ A source-level comparison with MIT-licensed [david46liu/obsidian-knowledge-ai at
 
 **Incremental acceptance evidence:** (1) model-free cold install and offline basic search; (2) model profile/change/check synthetics, incompatible embeddings rejected and no unexpected network; (3) deferred-index event storms, rename/delete/cancel/restart, zero stale/unauthorized citations; (4) 06H scope and history isolation with actual accepted generation API; (5) only separately measured improvements for summaries/rewrites/neighbors. Maintain original Gate A/B/C partition and independent exact-HEAD SDD reviews. 06H.1 design is already integrated; this reference study does not accept any runtime capability. ADR-0019 and POLICY.1–3 govern note-level eligibility versus explicit authorization, role-specific provider admission, consent, exact source versions and inherited derivative restrictions. POLICY.4 remains a separate deferred hypothesis, not automatic fallback.
 
+## P0 basic operational recovery (2026-12-08)
+
+The maintainer-approved [#167 P0 plan](https://github.com/NesmachnyDN/obsidian-knowledge-search/issues/167#issuecomment-7504480120) takes priority over optional AI, #283 and non-blocking breadth while operational adoption is blocked. No roadmap phase renumbering. Following the merged resilience increment #284, the next bounded dependency is independent DOCS_ONLY acceptance of [ADR-0027 identity-only admission separation](adr/0027-practical-mvp-first.md#p0-identity-only-admission-separation), then a separate bounded implementation under AC-09 and associated source/reuse/lifecycle/format gates. Preserve actual compatible extraction runtime and projections; qualify operation separation, negative cases, incremental recovery and measured normal-load resources before independently accepted integration. Apply PAR after each merge and verified post-merge CI. Controlled real adoption requires applicable separate permission and operational evidence; no P0 closure or AI continuation merely from green CI.
+
 ## Phase exits
 
 - Foundation (00–01B): design and protocol tested; no unresolved blocker to the next slice.
