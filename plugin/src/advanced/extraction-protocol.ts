@@ -9,6 +9,7 @@ import {
   type IngestSource,
   type IngestStatus,
 } from './protocol';
+import { RuntimeAdmissionError } from './runtime-admission';
 import { isDigest, isRecord } from '../standalone/source-contracts';
 
 import {
@@ -22,7 +23,11 @@ export const EXTRACTION_MAX_RESPONSE = 64 * 1024 * 1024;
 export const EXTRACTION_MAX_BLOCKS = 65536;
 export type { ExtractionProfile } from '../standalone/document-formats';
 export type RuntimeIdentity = Readonly<{ buildId: string; runtimeId: string }>;
-export type ExtractionConfig = { enabled: boolean; interpreter: string; entry: string };
+export type ExtractionConfig = {
+  enabled: boolean;
+  interpreter: string;
+  entry: string;
+};
 export type ExtractionRequest = {
   protocolVersion: typeof EXTRACTION_VERSION;
   requestId: string;
@@ -177,7 +182,7 @@ export function identityRequest(req: IdentityRequest): Buffer {
     bad();
   return canonicalFrame(req, MAX_REQUEST);
 }
-export function parseIdentityFrame(frame: Buffer, req: IdentityRequest): RuntimeIdentity {
+function decodeIdentityReply(frame: Buffer, req: IdentityRequest) {
   identityRequest(req);
   const v = decodeFrame(frame, 1024);
   if (
@@ -187,8 +192,22 @@ export function parseIdentityFrame(frame: Buffer, req: IdentityRequest): Runtime
     v.operation !== 'identity'
   )
     bad();
+  return v;
+}
+
+// Only the packaged identity bootstrap can emit a bound v5 failure with EX_TEMPFAIL.
+const IDENTITY_PRESSURE_EXIT = 75;
+export function parseIdentityFrame(
+  frame: Buffer,
+  req: IdentityRequest,
+  exitCode: number | null = 0,
+): RuntimeIdentity {
+  if (exitCode !== 0 && exitCode !== IDENTITY_PRESSURE_EXIT) throw new IngestError('ADVANCED_EXIT');
+  const v = decodeIdentityReply(frame, req);
   if (v.status === 'failed' && v.buildId === null && v.runtimeId === null)
-    throw new IngestError('ADVANCED_RESOURCE_REFUSED');
-  if (v.status !== 'ok' || !isDigest(v.buildId) || !isDigest(v.runtimeId)) bad();
+    throw exitCode === IDENTITY_PRESSURE_EXIT
+      ? new RuntimeAdmissionError('pressure')
+      : new IngestError('ADVANCED_RESOURCE_REFUSED');
+  if (exitCode !== 0 || v.status !== 'ok' || !isDigest(v.buildId) || !isDigest(v.runtimeId)) bad();
   return Object.freeze({ buildId: v.buildId, runtimeId: v.runtimeId });
 }

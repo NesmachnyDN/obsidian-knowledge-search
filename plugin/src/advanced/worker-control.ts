@@ -55,3 +55,9 @@ export async function stopUnit(unit: string): Promise<void> {
     throw new IngestError('ADVANCED_UNAVAILABLE');
   }
 }
+
+/** Non-identity operations retain the historical successful-exit requirement. */
+export function successfulWorkerOutput(output: Buffer, code: number | null): Buffer {
+  if (code !== 0) throw new IngestError('ADVANCED_EXIT');
+  return output;
+}

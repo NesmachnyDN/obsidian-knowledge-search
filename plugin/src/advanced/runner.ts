@@ -45,7 +45,14 @@ import type { IngestionConfig } from '../search/settings';
 import type { TrustedVaultRoot } from './source';
 import { ExtractionSession } from './extraction-session';
 import { workerArguments, type WorkerLifetime } from './worker-command';
-import { localEnv, runSystemctl, unitState, stopped, stopUnit } from './worker-control';
+import {
+  localEnv,
+  runSystemctl,
+  unitState,
+  stopped,
+  stopUnit,
+  successfulWorkerOutput,
+} from './worker-control';
 
 const UNIT_LIMIT = 120000;
 const MAX_STDERR = 16384;
@@ -143,7 +150,8 @@ export class AdvancedIngestRunner {
       validRequest(request);
       return {
         payload: canonicalFrame(request, MAX_REQUEST),
-        parse: (b: Buffer) => parseIngestFrame(b, request),
+        parse: (b: Buffer, code: number | null) =>
+          parseIngestFrame(successfulWorkerOutput(b, code), request),
       };
     });
   }
@@ -256,7 +264,7 @@ export class AdvancedIngestRunner {
         };
         return {
           payload: identityRequest(request),
-          parse: (b: Buffer) => parseIdentityFrame(b, request),
+          parse: (b: Buffer, code: number | null) => parseIdentityFrame(b, request, code),
         };
       },
       1024,
@@ -277,7 +285,7 @@ export class AdvancedIngestRunner {
   private async runDocument<R>(
     config: ExtractionConfig,
     deadlineMs: number,
-    prepare: () => { payload: Buffer; parse: (b: Buffer) => R },
+    prepare: () => { payload: Buffer; parse: (b: Buffer, code: number | null) => R },
     maxResponse = MAX_RESPONSE,
     lifetime: 'one-shot' | 'identity-only' = 'one-shot',
   ): Promise<R> {
@@ -367,7 +375,7 @@ export class AdvancedIngestRunner {
       const reply = await this.exchange(
         job,
         payload,
-        (b) => parseModelFrame(b, request),
+        (b, code) => parseModelFrame(successfulWorkerOutput(b, code), request),
         deadlineMs + 5000,
       );
       if (job.retired || job.controller.signal.aborted) throw new ModelError('MODEL_CANCELLED');
@@ -393,7 +401,7 @@ export class AdvancedIngestRunner {
   private exchange<R>(
     job: Job,
     payload: Buffer,
-    parse: (value: Buffer) => R,
+    parse: (value: Buffer, code: number | null) => R,
     deadlineMs: number,
     maxResponse = MAX_RESPONSE,
   ): Promise<R> {
@@ -402,7 +410,7 @@ export class AdvancedIngestRunner {
       let output = Buffer.alloc(0),
         stderr = 0,
         finished = false;
-      const done = (failure?: IngestError) => {
+      const done = (failure?: IngestError, code: number | null = null) => {
         if (finished) return;
         finished = true;
         clearTimeout(timer);
@@ -410,7 +418,7 @@ export class AdvancedIngestRunner {
         if (failure) reject(failure);
         else {
           try {
-            resolve(parse(output));
+            resolve(parse(output, code));
           } catch (error) {
             reject(
               error instanceof IngestError ? error : new IngestError('ADVANCED_PROTOCOL_INVALID'),
@@ -447,9 +455,7 @@ export class AdvancedIngestRunner {
           done(new IngestError('ADVANCED_PROTOCOL_INVALID'));
         }
       });
-      child.once('close', (code: number | null) =>
-        done(code === 0 ? undefined : new IngestError('ADVANCED_EXIT')),
-      );
+      child.once('close', (code: number | null) => done(undefined, code));
       child.stdin.on('error', () => done(new IngestError('ADVANCED_EXIT')));
       child.stdin.end(payload);
     });

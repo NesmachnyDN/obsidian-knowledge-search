@@ -72,6 +72,30 @@ test('P1 runtime identity reply is bound to the exact nonce and carries no sourc
     buildId: reply.buildId,
     runtimeId: reply.runtimeId,
   });
+  const { RuntimeAdmissionError } = await import('../plugin/src/advanced/runtime-admission');
+  const failed = { ...base, status: 'failed', buildId: null, runtimeId: null };
+  const failedFrame = canonicalFrame(failed, 1024);
+  assert.throws(
+    () => parseIdentityFrame(failedFrame, req, 75),
+    (error) => error instanceof RuntimeAdmissionError && error.reason === 'pressure',
+  );
+  assert.throws(
+    () => parseIdentityFrame(failedFrame, req),
+    (error) =>
+      !(error instanceof RuntimeAdmissionError) && /ADVANCED_RESOURCE_REFUSED/.test(String(error)),
+  );
+  for (const code of [1, null]) {
+    assert.throws(() => parseIdentityFrame(failedFrame, req, code), /ADVANCED_EXIT/);
+  }
+  for (const invalid of [
+    canonicalFrame({ ...failed, requestId: 'd'.repeat(48) }, 1024),
+    canonicalFrame({ ...failed, reason: 'pressure' }, 1024),
+    canonicalFrame(reply, 1024),
+    Buffer.alloc(1025, 65),
+    Buffer.alloc(0),
+  ]) {
+    assert.throws(() => parseIdentityFrame(invalid, req, 75), /ADVANCED_PROTOCOL_INVALID/);
+  }
   for (const invalid of [
     { ...reply, requestId: 'd'.repeat(48) },
     { ...reply, source: 'untrusted' },

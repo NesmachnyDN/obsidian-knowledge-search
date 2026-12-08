@@ -28,6 +28,10 @@ IDENTITY_CODE = frozenset(
 )
 
 
+class ResourcePressure(ValueError):
+    """Confirmed temporary reserve refusal, never an identity proof."""
+
+
 def require(condition):
     if not condition:
         raise ValueError("identity admission rejected")
@@ -59,16 +63,18 @@ def resource_preflight():
         except OSError:
             continue
         raise ValueError("network isolation ineffective")
-    available, units = proc_fields("/proc/meminfo")["MemAvailable"].split()
-    require(units == "kB" and int(available) * 1024 >= MEMORY + RESERVE)
-    disk = os.statvfs("/tmp")
-    require(disk.f_bavail * disk.f_frsize >= 1024**3)
     require(
         all(
             os.environ.get(key) == "1"
             for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE")
         )
     )
+    available, units = proc_fields("/proc/meminfo")["MemAvailable"].split()
+    require(units == "kB" and available.isdecimal())
+    disk = os.statvfs("/tmp")
+    require(disk.f_bavail >= 0 and disk.f_frsize > 0)
+    if int(available) * 1024 < MEMORY + RESERVE or disk.f_bavail * disk.f_frsize < 1024**3:
+        raise ResourcePressure("identity reserve unavailable")
 
 
 def trusted_path(path, directory=False):
@@ -209,7 +215,14 @@ def main():
     try:
         require(len(sys.argv) == 2)
         check_deadline(request["deadlineUnixMs"])
-        resource_preflight()
+        try:
+            resource_preflight()
+        except ResourcePressure:
+            # Keep the canonical v5 failure frame; systemd --wait conveys
+            # EX_TEMPFAIL only for a confirmed worker-side reserve refusal.
+            check_deadline(request["deadlineUnixMs"])
+            write_reply(reply)
+            return os.EX_TEMPFAIL
         identity = extraction_identity(Path(sys.argv[1]))
         check_deadline(request["deadlineUnixMs"])
         require(set(identity) == {"buildId", "runtimeId"})

@@ -98,6 +98,7 @@ export async function nativeTextEngine(
   texts: string[],
   verify: AttachmentPort['verify'],
   withCard = false,
+  attachmentIdentity = IDENTITY,
 ) {
   const vault = join(parent, 'vault');
   await mkdir(vault, { mode: 0o700 });
@@ -127,6 +128,7 @@ export async function nativeTextEngine(
     parse: async (path, raw) => ({
       ...document(path, Buffer.from(raw).toString('utf8').split('\n')),
       scopeId: reader.rootId,
+      attachmentIdentity,
     }),
     projectionCompatibility: async () => () => true,
     verify,
