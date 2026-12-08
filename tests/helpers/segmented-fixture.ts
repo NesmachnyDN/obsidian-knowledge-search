@@ -98,6 +98,7 @@ export async function nativeTextEngine(
   texts: string[],
   verify: AttachmentPort['verify'],
   withCard = false,
+  attachmentIdentity = IDENTITY,
 ) {
   const vault = join(parent, 'vault');
   await mkdir(vault, { mode: 0o700 });
@@ -127,12 +128,13 @@ export async function nativeTextEngine(
     parse: async (path, raw) => ({
       ...document(path, Buffer.from(raw).toString('utf8').split('\n')),
       scopeId: reader.rootId,
+      attachmentIdentity,
     }),
     projectionCompatibility: async () => () => true,
     verify,
     close: async () => {},
   };
-  const open = async (overrides: Partial<AttachmentPort> = {}, provider = reader) =>
+  const open = async (overrides: Partial<AttachmentPort> = {}, provider = reader, now = Date.now) =>
     new StandaloneEngine(
       provider,
       await GenerationStore.open(join(parent, 'index'), provider.rootId),
@@ -141,7 +143,7 @@ export async function nativeTextEngine(
         close: async () => {},
       },
       undefined,
-      undefined,
+      now,
       { ...defaultPort, ...overrides },
       withCard ? (_card, target) => target : undefined,
     );

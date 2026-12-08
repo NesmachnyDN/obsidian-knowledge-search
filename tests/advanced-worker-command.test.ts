@@ -47,3 +47,21 @@ test('worker argv mutation cannot change a subsequent launch policy', () => {
   first.splice(0, first.length, '--property=MemoryMax=infinity');
   assert.deepEqual(workerArguments(unit, interpreter, entry, 'one-shot'), original);
 });
+
+test('identity-only selects fixed packaged entry and never launches extraction entry', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const expected =
+    `${prefix.replace('MemoryMax=4G', 'MemoryMax=2G')}\n--property=RuntimeMaxSec=120s\n${suffix}`.split(
+      '\n',
+    );
+  expected.push(
+    interpreter,
+    '-I',
+    '-B',
+    '-S',
+    '-c',
+    await readFile('engine/control/identity_bootstrap.py', 'utf8'),
+    entry,
+  );
+  assert.deepEqual(workerArguments(unit, interpreter, entry, 'identity-only'), expected);
+});

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { StandaloneError } from '../plugin/src/standalone/contracts';
+import { SOURCE_FULL_AUDIT_INTERVAL_MS } from '../plugin/src/standalone/shared';
 import { BoundedVaultReader } from '../plugin/src/standalone/source';
 import {
   captureHardSearchScope,
@@ -193,3 +194,56 @@ for (const stop of ['cancel', 'scope retirement'] as const) {
     });
   });
 }
+
+test('admitted identity keeps compatible projections searchable during heavy refusal', async () => {
+  await fixture(async (parent) => {
+    const f = await nativeTextEngine(parent, ['stabletoken'], async () => {}, true);
+    f.paths.push('b.txt');
+    await writeFile(join(f.vault, 'b.txt'), 'obsoletetoken');
+    await f.engine.start();
+    await f.engine.whenIdle();
+    await f.engine.close();
+    let heavy = false;
+    let now = Date.now();
+    const calls: string[] = [];
+    const engine = await f.open(
+      {
+        parse: async (...args: Parameters<AttachmentPort['parse']>) => {
+          calls.push(args[0]);
+          if (!heavy) throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
+          return f.defaultPort.parse(...args);
+        },
+      },
+      f.reader,
+      () => now,
+    );
+    try {
+      await writeFile(join(f.vault, 'b.txt'), 'updatedtoken');
+      f.paths.push('new.txt');
+      await writeFile(join(f.vault, 'new.txt'), 'freshtoken');
+      await writeFile(join(f.vault, 'card.md'), 'markdowntoken');
+      await engine.start();
+      await engine.whenIdle();
+      assert.equal(engine.status().attachmentCoverage?.txt.ok, 1);
+      assert.equal(engine.status().attachmentCoverage?.txt.unavailable, 2);
+      assert.equal((await engine.search(search('stabletoken'))).hits[0]?.sourceId, 'a.txt');
+      assert.equal((await engine.search(search('obsoletetoken'))).hits.length, 0);
+      assert.equal((await engine.search(search('freshtoken'))).hits.length, 0);
+      assert.equal((await engine.search(search('markdowntoken'))).hits[0]?.sourceId, 'card.md');
+      assert.equal(calls.includes('a.txt'), false);
+      heavy = true;
+      calls.length = 0;
+      now += SOURCE_FULL_AUDIT_INTERVAL_MS + 1;
+      await engine.search(search('stabletoken'));
+      await engine.whenIdle();
+      assert.equal(engine.status().attachmentCoverage?.txt.ok, 3);
+      assert.equal(engine.status().attachmentCoverage?.txt.unavailable, 0);
+      assert.deepEqual(calls.sort(), ['b.txt', 'new.txt']);
+      assert.equal((await engine.search(search('updatedtoken'))).hits[0]?.sourceId, 'b.txt');
+      assert.equal((await engine.search(search('freshtoken'))).hits[0]?.sourceId, 'new.txt');
+    } finally {
+      await engine.close();
+      f.abort.abort();
+    }
+  });
+});
