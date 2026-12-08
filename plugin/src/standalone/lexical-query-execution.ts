@@ -26,11 +26,9 @@ import { collectVerifiedEvidence, finalizeEvidenceHits } from './search-evidence
 import type { SegmentedGeneration, SegmentedGenerationStore } from './segmented-generation';
 import type { SourceProvider } from './source';
 import type { EngineState } from './engine-contracts';
+import { SOURCE_FULL_AUDIT_INTERVAL_MS } from './shared';
 
 type Generation = IndexGeneration | SegmentedGeneration;
-
-// Query-driven bounded audit, independent of live evidence hash verification.
-const SOURCE_FULL_AUDIT_INTERVAL_MS = 30_000;
 
 /** Narrow engine-owned capabilities for one immutable lexical generation. */
 export type LexicalExecutionCapabilities = Readonly<{
@@ -47,6 +45,7 @@ export type LexicalExecutionCapabilities = Readonly<{
   snapshotCurrent: () => boolean;
   generationIdentityCurrent: () => boolean;
   unavailableAttachments: () => Iterable<string>;
+  attachmentAdmissionDeferred: () => boolean;
   previousHints: () => readonly string[] | null;
   verifiedAt: () => number;
   now: () => number;
@@ -230,7 +229,11 @@ function finishLexicalQuery(
 }
 
 type Admission =
-  | { ok: true; generation: Generation; unavailableFormats: boolean | undefined }
+  | {
+      ok: true;
+      generation: Generation;
+      unavailableFormats: boolean | undefined;
+    }
   | { ok: false; error: string; keepGeneration: boolean };
 
 function admitLexicalQuery(
@@ -267,7 +270,10 @@ function planLexicalCandidates(
   const query = prepareLexicalQuery(request);
   const selection = prepareLexicalSelection(request);
   const { scope, folderAllows, predicates } = selection;
-  const nativeCurrent = () => capabilities.current() && capabilities.snapshotCurrent();
+  const nativeCurrent = () =>
+    capabilities.current() &&
+    capabilities.snapshotCurrent() &&
+    !capabilities.attachmentAdmissionDeferred();
   const authority: AttachmentAuthority = {
     current: nativeCurrent,
     allows: (path) => nativeCurrent() && capabilities.hardAllows(path),
@@ -283,8 +289,10 @@ function planLexicalCandidates(
       : new Map();
   const cardFilter = predicates.length > 0 || request.metadata !== undefined;
   const attachmentAdmitted = (sourceId: string) =>
-    !cardFilter ||
-    filterAttachmentCards(cardIndex.get(sourceId) ?? [], predicates, request.metadata).length > 0;
+    !capabilities.attachmentAdmissionDeferred() &&
+    (!cardFilter ||
+      filterAttachmentCards(cardIndex.get(sourceId) ?? [], predicates, request.metadata).length >
+        0);
   const { candidates, segmented: segmentedDocs } = collectLexicalCandidates({
     documents: gen.documents,
     metadata: request.metadata,

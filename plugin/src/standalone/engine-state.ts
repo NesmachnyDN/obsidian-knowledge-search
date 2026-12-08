@@ -4,7 +4,10 @@ import type { AttachmentCoverage, EngineState } from './engine-contracts';
 import { segmentedAttachment, type SegmentedAttachmentSource } from './segmented-generation';
 
 type ProjectedDocument = SourceVersion | SegmentedAttachmentSource;
-type ProjectedGeneration = { generationId: string; documents: readonly ProjectedDocument[] };
+type ProjectedGeneration = {
+  generationId: string;
+  documents: readonly ProjectedDocument[];
+};
 const emptyCoverage = () => ({
   ok: 0,
   partial: 0,
@@ -18,6 +21,7 @@ function projectAttachmentCoverage(
   documents: readonly ProjectedDocument[],
   unavailableAttachments: Iterable<string>,
   scopeRetired: boolean,
+  attachmentAdmissionDeferred: boolean,
 ): AttachmentCoverage {
   const result: AttachmentCoverage = {
     pdf: emptyCoverage(),
@@ -30,7 +34,8 @@ function projectAttachmentCoverage(
     ocr: 'unavailable',
   };
   for (const doc of documents) {
-    if (doc.sourceType !== 'markdown') result[doc.sourceType][doc.extractionStatus]++;
+    if (doc.sourceType !== 'markdown')
+      result[doc.sourceType][attachmentAdmissionDeferred ? 'unavailable' : doc.extractionStatus]++;
   }
   if (!scopeRetired) {
     for (const path of unavailableAttachments) {
@@ -51,6 +56,7 @@ export function projectEngineState(input: {
   busy: boolean;
   scopeRetired: boolean;
   unavailableAttachments?: Iterable<string>;
+  attachmentAdmissionDeferred?: boolean;
 }): EngineState {
   return {
     status: input.status,
@@ -74,6 +80,7 @@ export function projectEngineState(input: {
             input.generation?.documents ?? [],
             input.unavailableAttachments,
             input.scopeRetired,
+            input.attachmentAdmissionDeferred === true,
           ),
         }
       : {}),

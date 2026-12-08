@@ -759,20 +759,31 @@ test('persisted native projections migrate on runtime identity change and reuse 
       await restart(next);
       assert.equal(extracts, 1);
       assert.equal(current.status().generationId, migrated);
+      let admitted = false;
       await restart({
-        projectionCompatibility: async () => {
-          throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
-        },
-        parse: async () => {
-          throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
+        ...next,
+        projectionCompatibility: async (...args) => {
+          if (!admitted) throw new StandaloneError('ATTACHMENT_UNAVAILABLE');
+          return next.projectionCompatibility!(...args);
         },
       });
       assert.equal(current.status().error, 'ATTACHMENT_UNAVAILABLE');
       assert.equal(current.status().attachmentCoverage?.txt.unavailable, 1);
+      assert.equal(current.status().attachmentCoverage?.txt.ok, 0);
+      assert.equal(current.status().generationId, migrated);
+      assert.equal(extracts, 1);
       assert.equal((await current.search(search('migration needle'))).hits.length, 0);
       assert.equal((await current.search(search('a.txt'))).hits[0]?.sourceId, 'card.md');
-      await restart(next);
-      assert.equal(extracts, 2);
+      await writeFile(join(vault, 'card.md'), '[[a.txt]] updated card');
+      current.changed('card.md');
+      await current.whenIdle();
+      assert.equal((await current.search(search('updated card'))).hits[0]?.sourceId, 'card.md');
+      assert.equal((await current.search(search('migration needle'))).hits.length, 0);
+      admitted = true;
+      current.reconcile();
+      await current.whenIdle();
+      assert.equal(current.status().status, 'ready');
+      assert.equal(extracts, 1);
       assert.equal((await current.search(search('migration needle'))).hits[0]?.sourceId, 'a.txt');
       assert.equal(await readFile(join(vault, 'a.txt'), 'utf8'), 'migration needle');
     } finally {

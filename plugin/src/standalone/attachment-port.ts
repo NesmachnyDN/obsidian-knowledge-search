@@ -10,7 +10,9 @@ import {
   type AttachmentExtractor,
 } from './attachment-extraction';
 import { attachmentDocument, type AttachmentSourceVersion } from './native-document';
-import { canonical } from '../advanced/protocol';
+import { canonical, IngestError } from '../advanced/protocol';
+import { retryableRuntimeRefusal } from '../advanced/runtime-admission';
+import { SOURCE_FULL_AUDIT_INTERVAL_MS } from './shared';
 import type { ExtractionConfig } from '../advanced/extraction-protocol';
 import type { TrustedVaultRoot } from '../advanced/source';
 import { AdvancedIngestRunner } from '../advanced/runner';
@@ -171,8 +173,11 @@ export function createVerifiedAttachmentPort(
   pluginId: string,
   config: ExtractionConfig,
   runner = new AdvancedIngestRunner(),
+  now = () => performance.now(),
 ): AttachmentPort {
   const exact = Object.freeze({ ...config });
+  let retryAt = 0;
+  let ambiguousRetryUsed = false;
   let port: AttachmentPort | undefined,
     closed = false,
     failed = false,
@@ -195,6 +200,7 @@ export function createVerifiedAttachmentPort(
       return admission.then((value) =>
         live() ? value : Promise.reject(new StandaloneError('SOURCE_CHANGED')),
       );
+    if (now() < retryAt) return Promise.reject(new IngestError('ADVANCED_RESOURCE_REFUSED'));
     let drain: Promise<void> | undefined;
     const retire = () => {
       drain ??= runner.stop();
@@ -217,7 +223,13 @@ export function createVerifiedAttachmentPort(
         port = created;
         return created;
       } catch (error) {
-        if (!signal?.aborted && !closed && authority.current()) failed = true;
+        if (!signal?.aborted && !closed && authority.current()) {
+          const retry = retryableRuntimeRefusal(error, ambiguousRetryUsed);
+          if (!runner.blocked && retry) {
+            if (retry === 'unknown') ambiguousRetryUsed = true;
+            retryAt = now() + SOURCE_FULL_AUDIT_INTERVAL_MS;
+          } else failed = true;
+        }
         throw error;
       } finally {
         signal?.removeEventListener('abort', retire);

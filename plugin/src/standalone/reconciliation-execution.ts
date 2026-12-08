@@ -136,7 +136,7 @@ async function prepareInventory(
   ports.requireScope();
   if (ports.retired(revision)) return null;
   const previous = state.generation?.documents ?? [];
-  const compatible = await attachmentCompatibility(previous, ports.attachments, authority, signal);
+  const compatible = await attachmentCompatibility(paths, ports.attachments, authority, signal);
   ports.requireScope();
   if (ports.retired(revision)) return null;
   const draft = new ReconciliationInventory(paths, previous, unavailable, compatible);
@@ -219,9 +219,11 @@ function publishGeneration(
   ports: ReconciliationExecutionPorts,
   state: GenerationReconciliationState,
   unavailable: Set<string>,
+  attachmentAdmissionDeferred: boolean,
 ): (published: IndexGeneration | SegmentedGeneration) => void {
   return (published) => {
     if (!ports.scopeCurrent()) return;
+    state.attachmentAdmissionDeferred = attachmentAdmissionDeferred;
     state.publish(published, unavailable);
     ports.recordState('degraded', 'COMMIT_FINALIZING');
   };
@@ -236,7 +238,8 @@ function recordOutcome(
 ): void {
   if (ports.paused()) ports.recordState('degraded', 'CANCEL_DEFERRED');
   else if (revision !== state.currentRevision) ports.recordState('degraded', 'RECONCILING');
-  else if (unavailable.size) ports.recordState('degraded', 'ATTACHMENT_UNAVAILABLE');
+  else if (unavailable.size || state.attachmentAdmissionDeferred)
+    ports.recordState('degraded', 'ATTACHMENT_UNAVAILABLE');
   else if (
     allowedDocuments.some(
       (doc) =>
@@ -304,6 +307,12 @@ export async function executeReconciliation(
       ports.hardScope,
       ports.generationAllowed,
     );
+    const onPublish = publishGeneration(
+      ports,
+      state,
+      unavailable,
+      draft.attachmentAdmissionDeferred,
+    );
     const publish =
       state.recoveryNeedsPublication ||
       candidateId === null ||
@@ -315,13 +324,9 @@ export async function executeReconciliation(
           ? await segmented.commit(
               allowedDocuments,
               publicationFence(ports, state, revision),
-              publishGeneration(ports, state, unavailable),
+              onPublish,
             )
-          : await ports.store.commit(
-              next!,
-              publicationFence(ports, state, revision),
-              publishGeneration(ports, state, unavailable),
-            );
+          : await ports.store.commit(next!, publicationFence(ports, state, revision), onPublish);
         ports.requireScope();
         state.retainOutcome(outcome.generation, unavailable);
         state.maintenanceWarning = outcome.maintenanceWarning;
@@ -330,6 +335,7 @@ export async function executeReconciliation(
       }
     }
     if (ports.stopped()) return;
+    state.attachmentAdmissionDeferred = draft.attachmentAdmissionDeferred;
     state.unavailableAttachments = unavailable;
     state.versionHints = afterHints;
     state.verifiedAt = ports.now();

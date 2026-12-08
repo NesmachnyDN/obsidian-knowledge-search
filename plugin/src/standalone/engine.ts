@@ -409,6 +409,7 @@ export class StandaloneEngine {
           this.reconciliation.isCurrent(captured.generation, captured.revision),
         generationIdentityCurrent: () => this.generation === captured.generation,
         unavailableAttachments: () => this.reconciliation.unavailableAttachments,
+        attachmentAdmissionDeferred: () => this.reconciliation.attachmentAdmissionDeferred,
         previousHints: () => this.reconciliation.versionHints,
         verifiedAt: () => this.reconciliation.verifiedAt,
         now: () => this.now(),
@@ -433,6 +434,7 @@ export class StandaloneEngine {
       current: (captured) =>
         this.scopeCurrent() &&
         !this.lifecycle.stopped &&
+        !this.reconciliation.attachmentAdmissionDeferred &&
         this.reconciliation.isCurrent(captured.generation, captured.revision) &&
         !this.lifecycle.publicationUncertain(),
     };

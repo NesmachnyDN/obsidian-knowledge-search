@@ -2,7 +2,6 @@
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
-import { readFile, statfs } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   modelRequest,
@@ -12,6 +11,7 @@ import {
   type ModelRequest,
 } from './model-protocol';
 import { checkedPath } from './health';
+import { checkHostResources, RuntimeAdmissionError } from './runtime-admission';
 import {
   extractionRequest,
   parseExtractionFrame,
@@ -46,9 +46,6 @@ import { workerArguments, type WorkerLifetime } from './worker-command';
 const exec = promisify(execFile);
 const UNIT_LIMIT = 120000;
 const MAX_STDERR = 16384;
-const RESOURCE_MEMORY = 4 * 1024 ** 3;
-const FREE_RESERVE = (5 * 1024 ** 3) / 2;
-const FREE_DISK = 1024 ** 3;
 const WHITELIST_ENV = ['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'] as const;
 const localEnv = (): NodeJS.ProcessEnv => {
   const env: NodeJS.ProcessEnv = {
@@ -100,18 +97,19 @@ async function stopUnit(unit: string): Promise<void> {
   }
 }
 async function resourceAdmission(): Promise<void> {
-  if (process.platform !== 'linux') throw new IngestError('ADVANCED_RESOURCE_REFUSED');
-  const controllers = (await readFile('/sys/fs/cgroup/cgroup.controllers', 'utf8')).split(/\s+/);
-  if (!['memory', 'cpu', 'pids'].every((x) => controllers.includes(x)))
-    throw new IngestError('ADVANCED_RESOURCE_REFUSED');
-  const mem = (await readFile('/proc/meminfo', 'utf8')).match(/^MemAvailable:\s*(\d+)\s*kB/m);
-  if (!mem || Number(mem[1]) * 1024 < RESOURCE_MEMORY + FREE_RESERVE)
-    throw new IngestError('ADVANCED_RESOURCE_REFUSED');
-  const root = await statfs('/tmp', { bigint: true });
-  if (root.bavail * root.bsize < BigInt(FREE_DISK))
-    throw new IngestError('ADVANCED_RESOURCE_REFUSED');
+  await checkHostResources();
   // Verify user manager exists before creating a transient unit.
   await runSystemctl(['show-environment']);
+}
+async function documentAdmission(config: ExtractionConfig): Promise<void> {
+  try {
+    await resourceAdmission();
+    await checkedPath(config.interpreter, true);
+    await checkedPath(config.entry, false);
+  } catch (error) {
+    if (error instanceof RuntimeAdmissionError) throw error;
+    throw new RuntimeAdmissionError('configuration');
+  }
 }
 
 type Job = {
@@ -311,13 +309,7 @@ export class AdvancedIngestRunner {
     };
     this.running = job;
     try {
-      try {
-        await resourceAdmission();
-        await checkedPath(config.interpreter, true);
-        await checkedPath(config.entry, false);
-      } catch {
-        throw new IngestError('ADVANCED_RESOURCE_REFUSED');
-      }
+      await documentAdmission(config);
       if (job.retired || job.controller.signal.aborted) throw new IngestError('ADVANCED_CANCELLED');
       const { payload, parse } = prepare();
       launchWorker(job, config.interpreter, config.entry, 'one-shot');

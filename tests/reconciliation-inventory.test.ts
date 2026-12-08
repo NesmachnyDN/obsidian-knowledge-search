@@ -4,6 +4,8 @@ import {
   ReconciliationInventory,
   auditExistingSources,
 } from '../plugin/src/standalone/reconciliation-inventory';
+import type { AttachmentSourceVersion } from '../plugin/src/standalone/native-document';
+import { extractReconciliationTargets } from '../plugin/src/standalone/reconciliation-extraction';
 import { parseMarkdown } from '../plugin/src/standalone/markdown';
 import { hash, StandaloneError } from '../plugin/src/standalone/contracts';
 
@@ -89,4 +91,85 @@ test('unreadable Markdown remains fail closed even when optional attachments are
   f.ports.attachmentsEnabled = true;
   await assert.rejects(auditExistingSources(f.paths, f.draft, f.ports), /SOURCE_CHANGED/);
   assert.deepEqual(f.reads, f.paths.slice(0, 4));
+});
+
+test('deferred admission retains unchanged originals but removes modified and deleted projections without extraction', async () => {
+  const sources = new Map([
+    ['same.txt', bytes('same')],
+    ['changed.txt', bytes('new')],
+    ['new.txt', bytes('new')],
+  ]);
+  const previous = ['same.txt', 'changed.txt', 'deleted.txt'].map(
+    (path): AttachmentSourceVersion => ({
+      sourceId: path,
+      vaultRelativePath: path,
+      sha256: hash(bytes(path === 'same.txt' ? 'same' : 'old')),
+      sourceType: 'txt',
+      scopeId: rootId,
+      extractionStatus: 'empty',
+      profileId: 'oks-txt-native-v1',
+      properties: [],
+      wikiLinks: [],
+      diagnostics: [],
+      blocks: [],
+      pageCount: null,
+      attachmentIdentity: {
+        schema: 'oks-p1-attachment-cache-v1',
+        profileId: 'oks-txt-native-v1',
+        optionsDigest: hash('options'),
+        buildId: hash('build'),
+        runtimeId: hash('runtime'),
+      },
+    }),
+  );
+  const paths = [...sources.keys()];
+  const unavailable = new Set<string>();
+  const draft = new ReconciliationInventory(paths, previous, unavailable, null);
+  const provider = {
+    rootId,
+    list: async () => paths,
+    versionHints: async () => paths,
+    read: async (path: string) => sources.get(path)!,
+  };
+  const requireScope = () => {};
+  const retired = () => false;
+  const audit = await auditExistingSources(paths, draft, {
+    provider,
+    requireScope,
+    retired,
+    attachmentsEnabled: true,
+  });
+  assert.deepEqual([...audit!.changed], ['changed.txt', 'new.txt']);
+  let attempts = 0;
+  const unexpected = async (): Promise<never> => {
+    attempts++;
+    throw Error('unexpected extraction');
+  };
+  const authority = { current: () => true, allows: () => true };
+  const result = await extractReconciliationTargets(
+    [...audit!.changed],
+    draft,
+    unavailable,
+    new AbortController(),
+    authority,
+    authority.current,
+    {
+      provider,
+      parser: { parse: unexpected, close: async () => {} },
+      attachments: {
+        parse: unexpected,
+        verify: unexpected,
+        projectionCompatibility: unexpected,
+        close: async () => {},
+      },
+      segmentedStore: () => null,
+      requireScope,
+      retired,
+      yieldJob: async () => {},
+    },
+  );
+  assert.equal(result, true);
+  assert.equal(attempts, 0);
+  assert.deepEqual(draft.documents(), [previous[0]]);
+  assert.deepEqual([...unavailable], ['changed.txt', 'new.txt']);
 });

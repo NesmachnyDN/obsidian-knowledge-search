@@ -13,19 +13,19 @@ export function currentProjection(
     !!document && (document.sourceType !== 'markdown' || document.profileId === MARKDOWN_PROFILE)
   );
 }
-/** Admit only the current extraction runtime, not historical cache identity.
- * An unavailable runtime must not prevent Basic reconciliation. */
+/** Null means admission is unknown, not that any stored identity is compatible.
+ * Retention and search eligibility are separate in this case. */
 export async function attachmentCompatibility(
-  previous: readonly MixedInput[],
+  paths: readonly string[],
   port: AttachmentPort | undefined,
   authority: AttachmentAuthority,
   signal: AbortSignal | undefined,
-): Promise<AttachmentCompatibility> {
-  if (port && signal && previous.some((doc) => doc.sourceType !== 'markdown')) {
+): Promise<AttachmentCompatibility | null> {
+  if (port && signal && paths.some((path) => !validPath(path))) {
     try {
       return await port.projectionCompatibility(authority, signal);
     } catch {
-      // Incompatible or unavailable attachments will enter the normal parse/failure path.
+      return null;
     }
   }
   return () => false;
@@ -40,7 +40,7 @@ export class ReconciliationInventory {
     paths: readonly string[],
     previous: readonly MixedInput[],
     private readonly unavailable: Set<string>,
-    private readonly compatibleAttachment: AttachmentCompatibility = () => false,
+    private readonly compatibleAttachment: AttachmentCompatibility | null = () => false,
   ) {
     const live = new Set(paths);
     this.prior = new Map(previous.map((doc) => [doc.sourceId, doc]));
@@ -49,20 +49,26 @@ export class ReconciliationInventory {
     this.blocks = [...this.prior.values()].reduce((count, doc) => count + mixedBlockCount(doc), 0);
   }
 
+  get attachmentAdmissionDeferred(): boolean {
+    return this.compatibleAttachment === null;
+  }
+
   previous(path: string): MixedInput | undefined {
     return this.prior.get(path);
   }
 
-  private current(document: MixedInput | undefined): boolean {
+  private retainableProjection(document: MixedInput | undefined): boolean {
     return (
       !!document &&
       currentProjection(document) &&
-      (document.sourceType === 'markdown' || this.compatibleAttachment(document))
+      (document.sourceType === 'markdown' ||
+        this.attachmentAdmissionDeferred ||
+        this.compatibleAttachment?.(document) === true)
     );
   }
 
   reusable(document: MixedInput | undefined, digest: string | null): boolean {
-    return document?.sha256 === digest && this.current(document);
+    return document?.sha256 === digest && this.retainableProjection(document);
   }
 
   removePreviousBlocks(previous: MixedInput | undefined): void {
@@ -97,7 +103,9 @@ export class ReconciliationInventory {
       ? audited
         ? [...audited]
         : paths
-      : paths.filter((path) => changes.has(path) || !this.current(this.prior.get(path)));
+      : paths.filter(
+          (path) => changes.has(path) || !this.retainableProjection(this.prior.get(path)),
+        );
   }
 
   documents(): MixedInput[] {

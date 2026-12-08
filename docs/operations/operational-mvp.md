@@ -106,6 +106,9 @@ Check, in order:
 One malformed or unsupported attachment must not block search over the remaining ready corpus. Do not hide incomplete coverage by removing a problematic source from acceptance data.
 `ATTACHMENT_UNAVAILABLE` means the attachment route itself is unavailable; document-specific failed/unsupported extraction with a live route is reported as `EVIDENCE_INCOMPLETE`. Both keep the index visibly degraded without misrepresenting the underlying cause.
 
+When native runtime admission cannot be established, reconciliation retains authenticated, unchanged attachment projections but excludes their evidence from search and navigation until current admission succeeds. Coverage marks the retained attachments unavailable, not ready. Markdown remains usable; modified, deleted or excluded originals cannot reuse obsolete projections. Recovery rechecks the exact runtime identity and source bytes before reusing a retained projection. Confirmed host resource pressure permits a demand-driven retry no sooner than the existing 30-second audit interval. A configuration refusal is terminal for that port; an ambiguous worker refusal permits one retry. There is no background retry timer or lower resource guard. Inspect RAM, disk and configuration before restarting or rebuilding; do not rebuild just because admission was refused.
+
+
 ## Zero cloud inference cost
 
 The operational local lexical/document profile does not require embeddings, reranking, generation or cloud synchronization of derived indexes. Keep all AI-provider roles disabled for this profile. Offline acceptance must show local indexing and search continue without provider requests. Development-tool usage is separate from plugin runtime inference cost.
