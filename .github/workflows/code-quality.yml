@@ -4,6 +4,16 @@ on:
     branches: [develop]
   push:
     branches: [develop]
+  workflow_dispatch:
+    inputs:
+      expected_head:
+        description: Exact develop commit to recover
+        required: true
+        type: string
+      previous_develop_sha:
+        description: Verified previous develop SHA (single-commit squash only)
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -14,6 +24,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Verify manual recovery target and exact base
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ inputs.expected_head }}
+          QUALITY_BASE: ${{ inputs.previous_develop_sha }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/develop
+          test "$EXPECTED_HEAD" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -n "$QUALITY_BASE"
+          test "$(git rev-list --parents -n 1 "$GITHUB_SHA")" = "$GITHUB_SHA $QUALITY_BASE"
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
@@ -25,5 +47,5 @@ jobs:
       - run: python -m pip install --require-hashes -r config/quality/requirements.txt
       - name: Enforce exact-base engineering quality ratchet
         env:
-          QUALITY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          QUALITY_BASE: ${{ github.event.pull_request.base.sha || github.event.before || inputs.previous_develop_sha }}
         run: python scripts/code_quality.py --base "$QUALITY_BASE"
