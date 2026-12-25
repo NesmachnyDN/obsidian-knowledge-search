@@ -159,3 +159,10 @@ The maintainer-approved [#167 P0 plan](https://github.com/NesmachnyDN/obsidian-k
 
 
 No branch, PR, task ID or numeric metric is evidence by itself. Before each next slice reconcile the roadmap with current implementation and review. Production vault indexing must wait for maintainer approval and stability checks.
+
+## External reference: Knowledge Wiki (2026-12-06)
+
+[Search-consumer assessment](research/anthropic-knowledge-wiki.md) records
+optional evidence and comparison scenarios within P1.4/P1.5 and 06H.1–3.
+Retain current ADR-0027/0028 sequencing, independent Basic Search and existing
+CAP/AC; no new milestone or prerequisite, producer dependency or gate waiver.
